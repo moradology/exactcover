@@ -739,3 +739,13 @@ fn nested_polygons_add_with_cap() {
     ]];
     assert!((cell00(&with_hole) - 0.75).abs() < 1e-12);
 }
+
+#[test]
+fn one_cell_window_at_2_pow_52_rows_keeps_full_coverage() {
+    let r0 = (1u64 << 52) + 1;
+    let r = r0 as f64;
+    let cov =
+        try_rasterize_exact_coverage(&[sq(0.0, r, 1.0, r + 1.0)], &[], &[], 0, r0 as usize, 1, 1)
+            .unwrap();
+    assert_eq!(cov, vec![1.0]);
+}

@@ -728,14 +728,13 @@ fn accumulate_edge_exact(
         if seg_dy == 0.0 {
             continue;
         }
-        let mid_y = 0.5 * (ay + by);
-        let r = mid_y.floor() as i64;
+        let r = containing_cell(ay, by);
         if r < r0 || r >= r1 {
             continue;
         }
         let row_idx = (r - r0) as usize;
         let mid_x = 0.5 * (ax + bx);
-        let c = mid_x.floor() as i64;
+        let c = containing_cell(ax, bx);
         if c < c0 {
             // Segment lies strictly to the left of the window: contributes -seg_dy to every cell in this row.
             run_delta[row_idx * stride_delta] += -seg_dy;
@@ -746,6 +745,16 @@ fn accumulate_edge_exact(
         }
         // If c >= c1, segment lies strictly to the right of the window: zero contribution to [c0, c1).
     }
+}
+
+/// Index of the unit cell containing the segment between coordinates `a` and `b` (both within
+/// one cell). The midpoint can round onto a neighbouring integer at large magnitudes (e.g.
+/// `2^52 + 0.5`), so the result is clamped to the cells the endpoints actually span.
+fn containing_cell(a: f64, b: f64) -> i64 {
+    let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+    let min_cell = lo.floor() as i64;
+    let max_cell = ((hi.ceil() as i64) - 1).max(min_cell);
+    ((0.5 * (lo + hi)).floor() as i64).clamp(min_cell, max_cell)
 }
 
 /// Default cap on the number of cells in one [`try_rasterize_exact_coverage`] window
