@@ -82,3 +82,19 @@ jobs:
             echo "unexpected files in package" >&2
             exit 1
           fi
+
+  fuzz:
+    name: fuzz smoke
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+      - run: cargo check --manifest-path fuzz/Cargo.toml
+      - run: cargo install cargo-fuzz --locked
+      - name: polygon_ingest (30s)
+        run: cargo fuzz run polygon_ingest -- -max_total_time=30 -rss_limit_mb=2048 -timeout=10
+      - name: coverage_plane (30s)
+        run: cargo fuzz run coverage_plane -- -max_total_time=30 -rss_limit_mb=2048 -timeout=10

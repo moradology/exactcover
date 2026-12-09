@@ -62,6 +62,7 @@ let labels = burn_zones_to_grid_with(&grid, &features, mode, |lon, lat| {
   `serde_json`-free core (coverage, burning, histograms, geodesics, polygon masks).
 - MSRV: Rust 1.88. CI covers x86_64 and aarch64 Linux, and `wasm32-unknown-unknown` with and
   without default features.
+- Fuzzing: `cargo +nightly fuzz run polygon_ingest` / `coverage_plane` (see `fuzz/`).
 
 ## What this is not
 
