@@ -1998,3 +1998,33 @@ fn cross_crs_mercator_point_to_geographic_grid() {
     expected[2 * 4 + 2] = 7;
     assert_eq!(data, expected);
 }
+
+#[test]
+fn exact_fractional_keeps_tiny_positive_coverage() {
+    let affine = utm_grid(0.0, 1.0, 1.0);
+    let side = 2f64.powi(-20);
+    let f = feat(
+        ZoneGeometry::Polygon(vec![rect(0.25, 0.25, 0.25 + side, 0.25 + side)]),
+        vec![],
+    );
+    let out = burn_zones_to_grid(
+        &BurnGrid {
+            affine,
+            width: 1,
+            height: 1,
+            geographic: false,
+        },
+        std::slice::from_ref(&f),
+        BurnMode::ExactFractional {
+            attribute: None,
+            num_classes: 0,
+            class_map: None,
+            max_bytes: None,
+        },
+    )
+    .unwrap();
+    let BurnedLabels::FractionalF32 { data, .. } = out else {
+        panic!("expected FractionalF32");
+    };
+    assert_eq!(data, vec![2f32.powi(-40)]);
+}

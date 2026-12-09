@@ -8,9 +8,8 @@ use std::collections::HashMap;
 
 use crate::affine::Affine2D;
 use crate::coverage::{
-    COV_EPS, GridProjector, MAX_COVERAGE_WINDOW_CELLS, PixelBoundsAcc, RasterWindow, ToGrid,
-    TouchedPolicy, TouchedRasterizer, collect_shifted_polygon_rings,
-    for_each_polygon_coverage_tile,
+    GridProjector, MAX_COVERAGE_WINDOW_CELLS, PixelBoundsAcc, RasterWindow, ToGrid, TouchedPolicy,
+    TouchedRasterizer, collect_shifted_polygon_rings, for_each_polygon_coverage_tile,
 };
 use crate::error::Error;
 use crate::zone::{ZoneFeature, ZoneGeometry, ZoneValue};
@@ -610,7 +609,7 @@ impl<'a> BurnContext<'a> {
                         for (lr, cov_row) in cov.chunks_exact(tw).enumerate() {
                             let dst_row = plane_offset + (tr0 + lr) * width + tc0;
                             for (lc, &c) in cov_row.iter().enumerate() {
-                                if c > COV_EPS {
+                                if c > 0.0 {
                                     let dst = &mut data[dst_row + lc];
                                     *dst = (*dst + c as f32).min(1.0);
                                 }

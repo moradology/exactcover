@@ -2081,8 +2081,7 @@ pub(crate) fn collect_shifted_polygon_rings(
         let mut outer_ok = true;
         for ring_idx in 0..ring_count {
             let rpx = project_ring(ring_idx, shift);
-            let degenerate =
-                rpx.len() < 3 || (require_positive_area && ring_area_px(&rpx) <= COV_EPS);
+            let degenerate = rpx.len() < 3 || (require_positive_area && ring_area_px(&rpx) <= 0.0);
             if degenerate {
                 if ring_idx == 0 {
                     // Never promote a hole ring to exterior when outer ring is degenerate/clipped.
