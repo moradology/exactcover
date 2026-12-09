@@ -81,7 +81,7 @@ pub use self::coverage::{
     wgs84_authalic_q, wgs84_geographic_cell_area_m2, wgs84_lonlat_segment_length_m,
     wgs84_radii_and_cos,
 };
-pub use self::error::{Error, Result};
+pub use self::error::{Error, ErrorKind, Result};
 pub use self::histogram::{
     AscendingBins, Binner, HistDtype, ParseHistDtypeError, bin_edges, bin_of, sorted_bin_ranges,
     unsorted_counts, unsorted_weighted_counts,

@@ -39,6 +39,26 @@ pub enum Error {
     },
 }
 
+/// High-level cause classification for [`Error`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ErrorKind {
+    /// Malformed or invalid caller input.
+    InvalidInput,
+    /// A configured size / allocation cap was exceeded.
+    LimitExceeded,
+}
+
+impl Error {
+    /// Classify this error into a high-level [`ErrorKind`] cause.
+    pub fn kind(&self) -> ErrorKind {
+        match self {
+            Self::AllocationLimitExceeded { .. } => ErrorKind::LimitExceeded,
+            _ => ErrorKind::InvalidInput,
+        }
+    }
+}
+
 /// Crate-wide result alias.
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 

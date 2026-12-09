@@ -55,6 +55,7 @@ fn feat(geom: ZoneGeometry, props: Vec<(&str, ZoneValue)>) -> ZoneFeature {
         id: None,
         properties,
         geometry: geom,
+        srid: None,
     }
 }
 

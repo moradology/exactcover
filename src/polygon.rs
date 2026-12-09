@@ -43,6 +43,13 @@ pub struct PolygonMask {
     pub points: Vec<(f64, f64)>,
     /// Precomputed `[min_lon, min_lat, max_lon, max_lat]` for fast bounding-box rejection.
     pub bbox: [f64; 4],
+    /// Raw `[min_x, min_y, max_x, max_y]` of the incoming coordinates in their source system,
+    /// exact before the round trip through WGS84 (equals [`Self::bbox`] when no transform was
+    /// supplied).
+    pub raw_bbox: [f64; 4],
+    /// `true` when the incoming coordinates went through a caller-supplied source-to-WGS84
+    /// transform (`from_geojson_with` / `from_zone_geometry_with`).
+    pub coord_crs_projected: bool,
 }
 
 struct MaskBuilder<'a> {
@@ -51,6 +58,7 @@ struct MaskBuilder<'a> {
     crs_hint: &'static str,
     total_vertices: usize,
     total_rings: usize,
+    raw_bounds: [f64; 4],
     polygons: Vec<Polygon>,
     lines: Vec<Vec<(f64, f64)>>,
     points: Vec<(f64, f64)>,
@@ -64,6 +72,12 @@ impl<'a> MaskBuilder<'a> {
             crs_hint,
             total_vertices: 0,
             total_rings: 0,
+            raw_bounds: [
+                f64::INFINITY,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                f64::NEG_INFINITY,
+            ],
             polygons: Vec::new(),
             lines: Vec::new(),
             points: Vec::new(),
@@ -88,6 +102,10 @@ impl<'a> MaskBuilder<'a> {
                 self.label
             )));
         }
+        self.raw_bounds[0] = self.raw_bounds[0].min(x);
+        self.raw_bounds[1] = self.raw_bounds[1].min(y);
+        self.raw_bounds[2] = self.raw_bounds[2].max(x);
+        self.raw_bounds[3] = self.raw_bounds[3].max(y);
         if let Some(f) = self.transform {
             let (lo, la) = f(x, y).unwrap_or((f64::NAN, f64::NAN));
             if !lo.is_finite() || !la.is_finite() {
@@ -195,7 +213,13 @@ impl<'a> MaskBuilder<'a> {
     }
 
     fn finish(self) -> Result<(PolygonMask, [f64; 4]), Error> {
-        PolygonMask::finalize_parts(self.polygons, self.lines, self.points)
+        PolygonMask::finalize_parts(
+            self.polygons,
+            self.lines,
+            self.points,
+            self.raw_bounds,
+            self.transform.is_some(),
+        )
     }
 }
 
@@ -262,6 +286,8 @@ impl PolygonMask {
             lines: Vec::new(),
             points: Vec::new(),
             bbox: [0.0; 4],
+            raw_bbox: [0.0; 4],
+            coord_crs_projected: false,
         }
     }
 
@@ -352,6 +378,8 @@ impl PolygonMask {
         polygons: Vec<Polygon>,
         lines: Vec<Vec<(f64, f64)>>,
         points: Vec<(f64, f64)>,
+        raw_bounds: [f64; 4],
+        coord_crs_projected: bool,
     ) -> Result<(Self, [f64; 4]), Error> {
         let mut min_x = f64::INFINITY;
         let mut min_y = f64::INFINITY;
@@ -393,12 +421,19 @@ impl PolygonMask {
             ));
         }
         let bbox = [min_x, min_y, max_x, max_y];
+        let raw_bbox = if raw_bounds.iter().all(|v| v.is_finite()) {
+            raw_bounds
+        } else {
+            bbox
+        };
         Ok((
             Self {
                 polygons,
                 lines,
                 points,
                 bbox,
+                raw_bbox,
+                coord_crs_projected,
             },
             bbox,
         ))

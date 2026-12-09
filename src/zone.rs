@@ -109,6 +109,9 @@ pub struct ZoneFeature {
     pub properties: BTreeMap<String, ZoneValue>,
     /// Feature geometry.
     pub geometry: ZoneGeometry,
+    /// Optional source spatial reference id (e.g. from a GeoParquet / FlatGeobuf header) of
+    /// `geometry`'s coordinates. Informational; burning/stat routines take explicit CRS mappings.
+    pub srid: Option<u32>,
 }
 
 impl ZoneFeature {
@@ -118,7 +121,15 @@ impl ZoneFeature {
             id: None,
             properties: BTreeMap::new(),
             geometry,
+            srid: None,
         }
+    }
+
+    /// Builder: attach a source spatial reference id.
+    #[must_use]
+    pub fn with_srid(mut self, srid: u32) -> Self {
+        self.srid = Some(srid);
+        self
     }
 
     /// Builder: attach a property.

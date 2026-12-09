@@ -1000,6 +1000,8 @@ fn exact_grid_line_stats_propagates_geodesic_measurement_error() {
         lines: vec![vec![(1.0, 0.0), (1.0, 1e305)]],
         points: Vec::new(),
         bbox: [0.0, 0.0, 2.0, 1e305],
+        raw_bbox: [0.0, 0.0, 2.0, 1e305],
+        coord_crs_projected: false,
     };
     let data = vec![10.0_f32; 4];
     let opts = StatsOptions::default();
