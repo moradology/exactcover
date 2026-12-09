@@ -1,11 +1,15 @@
 //! GeoJSON geometry parsing, CRS extraction, and ray-casting / ALL_TOUCHED polygon masking.
 
 use crate::error::Error;
+#[cfg(feature = "json")]
 use crate::geojson::{
     GeoJsonError, GeoJsonKind, GeoJsonLimits, GeoJsonMode, GeoJsonVisitor, walk_geojson,
 };
-use crate::zone::{ZoneGeometry, ZoneValue};
+use crate::zone::ZoneGeometry;
+#[cfg(feature = "json")]
+use crate::zone::ZoneValue;
 
+#[cfg(feature = "json")]
 impl From<GeoJsonError> for Error {
     fn from(e: GeoJsonError) -> Self {
         Self::BadRequest(e.0)
@@ -223,17 +227,20 @@ impl<'a> MaskBuilder<'a> {
     }
 }
 
+#[cfg(feature = "json")]
 enum MaskTarget {
     Point,
     Line,
     Ring,
 }
 
+#[cfg(feature = "json")]
 struct MaskGeoJsonVisitor<'a> {
     builder: MaskBuilder<'a>,
     target: MaskTarget,
 }
 
+#[cfg(feature = "json")]
 impl GeoJsonVisitor for MaskGeoJsonVisitor<'_> {
     type Error = Error;
 
@@ -291,16 +298,19 @@ impl PolygonMask {
         }
     }
 
+    /// Whether the mask holds no polygons, lines or points.
     pub fn is_empty(&self) -> bool {
         self.polygons.is_empty() && self.lines.is_empty() && self.points.is_empty()
     }
 
+    #[cfg(feature = "json")]
     /// Parse a GeoJSON `Geometry`, `Feature`, or `FeatureCollection` whose coordinates are WGS84
     /// `(lon, lat)` degrees (`|lon| <= 360`, `|lat| <= 90`). Returns the mask and its bbox.
     pub fn from_geojson(val: &serde_json::Value) -> Result<(Self, [f64; 4]), Error> {
         Self::from_geojson_impl(val, None)
     }
 
+    #[cfg(feature = "json")]
     /// Like [`Self::from_geojson`], but coordinates are in an arbitrary source system and
     /// `to_lonlat` maps each `(x, y)` to WGS84 `(lon, lat)` (`None` rejects the geometry).
     pub fn from_geojson_with(
@@ -310,6 +320,7 @@ impl PolygonMask {
         Self::from_geojson_impl(val, Some(&to_lonlat))
     }
 
+    #[cfg(feature = "json")]
     fn from_geojson_impl(
         val: &serde_json::Value,
         transform: ToLonLat<'_>,
@@ -621,6 +632,7 @@ impl PolygonMask {
         Ok(())
     }
 
+    /// Whether `(lon, lat)` lies inside any polygon (inside its outer ring and outside its holes).
     #[inline(always)]
     pub fn contains(&self, lon: f64, lat: f64) -> bool {
         if lon < self.bbox[0] || lon > self.bbox[2] || lat < self.bbox[1] || lat > self.bbox[3] {
@@ -640,6 +652,7 @@ impl PolygonMask {
     }
 }
 
+#[cfg(feature = "json")]
 /// Convert a typed FlatGeobuf/zone attribute value into a `serde_json::Value`.
 pub fn zone_value_to_json(val: &ZoneValue) -> serde_json::Value {
     match val {
@@ -657,11 +670,13 @@ pub fn zone_value_to_json(val: &ZoneValue) -> serde_json::Value {
     }
 }
 
+#[cfg(feature = "json")]
 /// Serialize a [`ZoneGeometry`] to RFC 7946 GeoJSON, leaving coordinates unchanged.
 pub fn zone_geometry_to_geojson(geom: &ZoneGeometry) -> serde_json::Value {
     zone_geometry_to_geojson_impl(geom, &|x, y| (x, y))
 }
 
+#[cfg(feature = "json")]
 /// Serialize a [`ZoneGeometry`] to GeoJSON, mapping every `(x, y)` through `to_lonlat`
 /// (e.g. to reproject to WGS84).
 pub fn zone_geometry_to_geojson_with(
@@ -671,6 +686,7 @@ pub fn zone_geometry_to_geojson_with(
     zone_geometry_to_geojson_impl(geom, &to_lonlat)
 }
 
+#[cfg(feature = "json")]
 fn zone_geometry_to_geojson_impl(
     geom: &ZoneGeometry,
     to_lonlat: &dyn Fn(f64, f64) -> (f64, f64),
@@ -721,5 +737,5 @@ fn zone_geometry_to_geojson_impl(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "json"))]
 mod tests;

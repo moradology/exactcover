@@ -131,17 +131,23 @@ pub enum WeightedGeom<'a> {
     /// For a clipped polygon, prepare the area model with [`PixelAreaModel::for_polygon`]
     /// while polygon-only coverage and the projected rings are available.
     Polygon {
+        /// Per-pixel ground-area model over the window.
         area_model: &'a PixelAreaModel,
+        /// Exact polygon area in squared pixels (including any part outside the raster), used
+        /// to derive `masked_pixels` / `valid_percent`; `None` when unknown.
         total_area_px: Option<f64>,
     },
+    /// Linear zone weighted by physical clipped length.
     Line {
         /// Per-cell physical line lengths in metres (length `win_w * win_h`).
         line_len_m: &'a [f64],
     },
+    /// Point zone weighted by point count.
     Point,
 }
 
 impl WeightedGeom<'_> {
+    /// The [`ZonalGeomKind`] of this geometry.
     #[inline]
     pub fn kind(&self) -> ZonalGeomKind {
         match self {
@@ -151,6 +157,7 @@ impl WeightedGeom<'_> {
         }
     }
 
+    /// Total polygon area in squared pixels, for polygon zones that carry one.
     #[inline]
     pub fn total_poly_area_px(&self) -> Option<f64> {
         match self {
@@ -167,28 +174,37 @@ impl WeightedGeom<'_> {
 /// pixel-space coverage.
 #[derive(Debug, Clone)]
 pub enum PreparedZonalGeom {
+    /// Areal zone weighted by fractional coverage and ground area.
     Polygon {
+        /// Per-pixel ground-area model over the window.
         area_model: PixelAreaModel,
+        /// Exact polygon area in squared pixels (including any part outside the raster), used
+        /// to derive `masked_pixels` / `valid_percent`; `None` when unknown.
         total_area_px: Option<f64>,
     },
+    /// Linear zone weighted by physical clipped length.
     Line {
         /// Per-cell physical line lengths in metres (length `win_w * win_h`).
         line_len_m: Vec<f64>,
     },
+    /// Point zone weighted by point count.
     Point,
 }
 
 impl PreparedZonalGeom {
+    /// The [`ZonalGeomKind`] of this geometry.
     #[inline]
     pub fn kind(&self) -> ZonalGeomKind {
         self.as_weighted_geom().kind()
     }
 
+    /// Total polygon area in squared pixels, for polygon zones that carry one.
     #[inline]
     pub fn total_poly_area_px(&self) -> Option<f64> {
         self.as_weighted_geom().total_poly_area_px()
     }
 
+    /// Borrow as a [`WeightedGeom`] for the weighted reducers.
     #[inline]
     pub fn as_weighted_geom(&self) -> WeightedGeom<'_> {
         match self {
@@ -215,12 +231,20 @@ impl PreparedZonalGeom {
 /// publish pixel coverage as metres.
 #[derive(Debug, Clone, Copy)]
 pub struct WeightedStatsParams<'a> {
+    /// Row-major per-pixel coverage weights (`win_w * win_h` long), e.g. from
+    /// [`crate::rasterize_exact_coverage`].
     pub cov: &'a [f64],
+    /// Window width in pixels.
     pub win_w: usize,
+    /// Window height in pixels.
     pub win_h: usize,
+    /// Geometry kind and its physical measures.
     pub geom: WeightedGeom<'a>,
+    /// Weight by ground area (polygons) or physical length (lines) instead of raw coverage.
     pub area_weighted: bool,
+    /// Band description copied into the output (omitted when empty).
     pub description: &'a str,
+    /// Statistics selection and options.
     pub opts: &'a StatsOptions,
 }
 
@@ -800,6 +824,7 @@ impl Default for StreamingZonalAcc {
 }
 
 impl StreamingZonalAcc {
+    /// Create an empty accumulator.
     pub fn new() -> Self {
         Self {
             valid_pixels: 0,
@@ -821,6 +846,7 @@ impl StreamingZonalAcc {
         }
     }
 
+    /// Clear all accumulated state so the accumulator can be reused.
     #[inline]
     pub fn reset(&mut self) {
         self.valid_pixels = 0;
@@ -841,17 +867,23 @@ impl StreamingZonalAcc {
         self.max_v_all = f64::NEG_INFINITY;
     }
 
+    /// Record masked (nodata / non-finite) pixels: `all_count` over the whole window and
+    /// `in_set_count` among pixels in the pixel set (coverage above [`PIXEL_SET_EPS`]).
     #[inline(always)]
     pub fn push_masked(&mut self, all_count: usize, in_set_count: usize) {
         self.masked_pixels_all += all_count;
         self.masked_pixels += in_set_count;
     }
 
+    /// Push one pixel value `v` with coverage `cov`, statistic weight `weight` and covered ground
+    /// area `area_m2`; `in_pixel_set` marks pixels counted by pixel-set statistics. Non-finite
+    /// values are recorded as masked.
     #[inline(always)]
     pub fn push(&mut self, v: f64, cov: f64, weight: f64, area_m2: f64, in_pixel_set: bool) {
         self.push_with_length(v, cov, weight, area_m2, 0.0, in_pixel_set);
     }
 
+    /// [`Self::push`] that also accumulates a physical line length `length_m` (metres).
     #[inline(always)]
     pub fn push_with_length(
         &mut self,
@@ -900,6 +932,10 @@ impl StreamingZonalAcc {
         }
     }
 
+    /// Finish into the zonal statistics JSON object (`min`, `max`, `mean`, `count`, `sum`,
+    /// `std`, `valid_percent`, `masked_pixels`, `valid_pixels` and geometry measures).
+    /// `total_geom_area_px` is the zone's full polygon area used for `masked_pixels` when no
+    /// pixel is valid; `description` is copied in when non-empty.
     pub fn finalize_json(
         &self,
         geom_kind: ZonalGeomKind,

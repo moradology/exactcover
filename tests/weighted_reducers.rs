@@ -1,3 +1,7 @@
+//! Weighted zonal reducer integration tests.
+
+#![cfg(feature = "json")]
+
 use exactcover::{
     HistDtype, StatsOptions, WeightedGeom, WeightedStatsParams,
     compute_typed_weighted_f64_band_stats,

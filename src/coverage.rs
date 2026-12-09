@@ -65,10 +65,14 @@ pub const COV_EPS: f64 = 1e-12;
 /// `1e-9..1e-8 px²` CRS round-trip residue on aligned boundaries never admits neighbor pixels.
 pub const PIXEL_SET_EPS: f64 = 1e-6;
 
+/// Dominant geometry dimension of a zone, which selects the zonal weighting scheme.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ZonalGeomKind {
+    /// Areal zone: pixels weighted by fractional coverage.
     Polygon,
+    /// Linear zone: pixels weighted by clipped line length.
     Line,
+    /// Point zone: each containing pixel weighted by point count.
     Point,
 }
 
@@ -179,19 +183,36 @@ pub enum PixelAreaModel {
     PerRow(Vec<f64>),
     /// Separable `col_widths[dx] * row_factors[dy]` exact area (m²) for non-uniform 1D geographic grids (`O(win_w + win_h)`).
     Separable {
+        /// Per-column width factor, `win_w` long.
         col_widths: Vec<f64>,
+        /// Per-row factor, `win_h` long.
         row_factors: Vec<f64>,
     },
     /// Per-cell exact WGS84 ellipsoidal quad area (m²) for curvilinear / general non-affine grids.
-    PerCell { vals: Vec<f64>, win_w: usize },
+    PerCell {
+        /// Row-major per-cell area (m²), `win_w * win_h` long.
+        vals: Vec<f64>,
+        /// Window width in cells (row stride of `vals`).
+        win_w: usize,
+    },
     /// Ground area of the clipped polygon in each cell, already integrated over its coverage.
-    Covered { vals: Vec<f64>, win_w: usize },
+    Covered {
+        /// Row-major covered ground area (m²) per cell, `win_w * win_h` long.
+        vals: Vec<f64>,
+        /// Window width in cells (row stride of `vals`).
+        win_w: usize,
+    },
     /// Coarse `N × N` bilinearly interpolated lattice for large projected polygons.
     Lattice {
+        /// Lattice nodes along x.
         nx: usize,
+        /// Lattice nodes along y.
         ny: usize,
+        /// Row-major lattice node areas (m²), `nx * ny` long.
         vals: Vec<f64>,
+        /// Window width in cells the lattice spans.
         win_w: usize,
+        /// Window height in cells the lattice spans.
         win_h: usize,
     },
 }
@@ -327,6 +348,7 @@ impl PixelAreaModel {
         Self::PerRow(rows)
     }
 
+    /// Whether every pixel in the window has the same area ([`PixelAreaModel::Constant`]).
     #[inline(always)]
     pub fn is_constant(&self) -> bool {
         matches!(self, Self::Constant(_))
@@ -1444,12 +1466,15 @@ pub fn polygon_total_area_px(polys_px: &[Vec<Vec<(f64, f64)>>]) -> f64 {
 pub struct PlanarParts {
     multi: bool,
     shifted: bool,
+    /// One unshifted pixel-space copy per polygon part (empty for single-part geometries).
     pub polys_px: Vec<Vec<Vec<(f64, f64)>>>,
     /// The grid's [`lon_period_px`], passed on to [`polygon_union_area_px`].
     pub lon_period_px: Option<f64>,
 }
 
 impl PlanarParts {
+    /// Start collecting for a geometry with `parts` polygon parts on a grid whose longitude
+    /// period is `lon_period_px` columns (see [`lon_period_px`]).
     pub fn new(parts: usize, lon_period_px: Option<f64>) -> Self {
         Self {
             multi: parts > 1,
@@ -1490,33 +1515,48 @@ impl PlanarParts {
         !self.shifted
     }
 }
+
+/// A [`PolygonMask`] projected into pixel space, with its clamped raster window
+/// `[c0, c1) × [r0, r1)`. Returned by [`project_mask_to_grid`] / [`project_mask_to_grid_with`].
 #[derive(Debug)]
 pub struct ProjectedMaskWindow {
+    /// Pixel-space polygons, including antimeridian-shifted copies.
     pub polys_px: Vec<Vec<Vec<(f64, f64)>>>,
     /// One unshifted copy per polygon part, for [`polygon_union_area_px`].
     pub planar: PlanarParts,
+    /// Exact total area of the polygon parts in squared pixels (one copy per part).
     pub poly_area_px: f64,
+    /// Pixel-space polylines, including antimeridian-shifted copies.
     pub lines_px: Vec<Vec<(f64, f64)>>,
+    /// Pixel-space points (`NaN` for points that failed to project).
     pub pts_px: Vec<(f64, f64)>,
+    /// First column of the clamped window.
     pub c0: usize,
+    /// One past the last column of the clamped window.
     pub c1: usize,
+    /// First row of the clamped window.
     pub r0: usize,
+    /// One past the last row of the clamped window.
     pub r1: usize,
+    /// Whether the geometry extends beyond the raster and was clamped.
     pub clipped_outside: bool,
 }
 
 impl ProjectedMaskWindow {
+    /// Whether the clamped window contains no pixels.
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.c1 <= self.c0 || self.r1 <= self.r0
     }
 
+    /// Larger of the window's width and height in pixels.
     #[inline]
     pub fn max_dim(&self) -> usize {
         (self.c1 - self.c0).max(self.r1 - self.r0)
     }
 }
 
+/// Highest-dimension geometry kind present in `pm`: polygons, else lines, else points.
 #[inline]
 pub fn geom_kind_for_mask(pm: &PolygonMask) -> ZonalGeomKind {
     if !pm.polygons.is_empty() {
@@ -1528,6 +1568,9 @@ pub fn geom_kind_for_mask(pm: &PolygonMask) -> ZonalGeomKind {
     }
 }
 
+#[cfg(feature = "json")]
+/// Insert the geometry-measure fields (`area` / `length` / `count`) a zonal result carries for an
+/// empty intersection of a zone of kind `geom_kind`.
 #[inline]
 pub fn insert_empty_geom_fields(
     geom_kind: ZonalGeomKind,
@@ -1573,6 +1616,8 @@ type Pt = (f64, f64);
 pub(crate) struct GridProjector<'a> {
     crs_to_pixel: Affine2D,
     to_grid: ToGrid<'a>,
+    /// Read by the zonal reducers (`json` feature).
+    #[cfg_attr(not(feature = "json"), allow(dead_code))]
     pub(crate) is_geo: bool,
     lon_span: Option<(f64, f64)>,
     lon_span_eps: f64,

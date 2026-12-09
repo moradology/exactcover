@@ -19,7 +19,9 @@ use std::ops::Range;
 /// The type numpy builds equal-width bin edges in: float32 for float32 data, float64 for any other.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HistDtype {
+    /// Edges computed in `f32`.
     Float32,
+    /// Edges computed in `f64`.
     Float64,
 }
 
@@ -59,6 +61,7 @@ impl HistDtype {
         }
     }
 
+    /// numpy dtype name: `"float32"` or `"float64"`.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Float32 => "float32",
@@ -238,6 +241,7 @@ pub struct AscendingBins<'a> {
 }
 
 impl<'a> AscendingBins<'a> {
+    /// Walk the ascending bin `edges` (`n + 1` edges for `n` bins) from the first bin.
     pub fn new(edges: &'a [f64]) -> Self {
         Self { edges, bin: 0 }
     }
@@ -265,6 +269,7 @@ pub struct Binner<'a> {
 }
 
 impl<'a> Binner<'a> {
+    /// Prepare a binner over ascending bin `edges` (`n + 1` edges for `n` bins).
     pub fn new(edges: &'a [f64]) -> Self {
         let n = edges.len().saturating_sub(1);
         let span = if n > 0 { edges[n] - edges[0] } else { 0.0 };
@@ -276,6 +281,7 @@ impl<'a> Binner<'a> {
         Self { edges, n, scale }
     }
 
+    /// The bin of `v` with numpy semantics (last bin closed), or `None` outside the edges.
     #[inline]
     pub fn bin_of(&self, v: f64) -> Option<usize> {
         let (e, n) = (self.edges, self.n);

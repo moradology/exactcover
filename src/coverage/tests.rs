@@ -67,6 +67,7 @@ fn translated_unit_cell_keeps_its_orientation_and_coverage() {
     }
 }
 
+#[cfg(feature = "json")]
 #[test]
 fn rotated_ifd_longitude_wrap_reaches_bottom_row() {
     let ifd = test_ifd(2, 2, Affine2D::from_gdal([178.0, 0.1, 2.0, 2.0, 0.0, -1.0]));
@@ -402,6 +403,7 @@ fn densify_ring_lonlat_with_matches_cog_grids() {
     assert!(out_none[1].0.is_nan() && out_none[1].1.is_nan());
 }
 
+#[cfg(feature = "json")]
 #[test]
 fn rasterize_all_touched_empty_oob_hole_and_bitset_parity() {
     let bbox = [0.0, 0.0, 10.0, 10.0];
@@ -451,12 +453,14 @@ fn rasterize_all_touched_empty_oob_hole_and_bitset_parity() {
     }
 }
 
+#[cfg(feature = "json")]
 fn mask_from_geom(gtype: &str, coords: serde_json::Value) -> PolygonMask {
     PolygonMask::from_geojson(&serde_json::json!({ "type": gtype, "coordinates": coords }))
         .unwrap()
         .0
 }
 
+#[cfg(feature = "json")]
 fn touched_cells(mask: &[bool], width: usize) -> Vec<(usize, usize)> {
     mask.iter()
         .enumerate()
@@ -464,6 +468,7 @@ fn touched_cells(mask: &[bool], width: usize) -> Vec<(usize, usize)> {
         .collect()
 }
 
+#[cfg(feature = "json")]
 #[test]
 fn rasterize_all_touched_wraps_antimeridian_lines_and_points() {
     // [0, 360] geographic grid covering longitudes 200..260 (equivalent to -160..-100).
@@ -492,6 +497,7 @@ fn rasterize_all_touched_wraps_antimeridian_lines_and_points() {
     assert_eq!(touched_cells(&line_mask, 60), expected);
 }
 
+#[cfg(feature = "json")]
 #[test]
 fn rasterize_all_touched_densifies_curved_crs_lines() {
     // Constant-latitude parallel (lat=70°, lon=-30..30) in a spherical north polar stereographic

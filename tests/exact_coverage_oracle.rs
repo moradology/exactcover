@@ -4,6 +4,8 @@
 //! coverage fractions in sixteenths (`k / 16.0`) for every cell, catching weight leakage between
 //! adjacent cells that total-area checks miss.
 
+#![cfg(feature = "json")]
+
 use exactcover::{
     PixelAreaModel, StatsOptions, WeightedGeom, WeightedStatsParams,
     compute_weighted_f64_band_stats_with_params, rasterize_exact_coverage,

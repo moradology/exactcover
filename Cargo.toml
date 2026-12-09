@@ -9,11 +9,23 @@ description = "Exact analytical (exactextract-style) sub-pixel polygon coverage,
 readme = "README.md"
 keywords = ["zonal-stats", "gis", "raster", "exactextract", "rasterize"]
 categories = ["science::geo", "algorithms", "mathematics"]
+include = ["/src/**/*.rs", "/Cargo.toml", "/README.md", "/LICENSE"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
-serde_json = "1"
+serde_json = { version = "1", optional = true }
 thiserror = "2"
+
+[features]
+default = ["json"]
+# JSON output (zonal statistics objects, GeoJSON parsing/emission) via `serde_json`.
+json = ["dep:serde_json"]
 
 [lints.rust]
 unsafe_code = "forbid"
 unreachable_pub = "warn"
+missing_docs = "warn"
+missing_debug_implementations = "warn"

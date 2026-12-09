@@ -24,14 +24,20 @@ const MAX_GEOM_COLLECTION_LEAVES: usize = 64;
 /// Overlap resolution rule when multiple features cover the same pixel in discrete burn modes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BurnMerge {
+    /// The last feature in input order wins.
     #[default]
     Last,
+    /// The first feature in input order wins; later features never overwrite a burned pixel.
     First,
+    /// The largest burned label wins.
     MaxClassId,
+    /// The smallest burned label wins.
     MinClassId,
 }
 
 impl BurnMerge {
+    /// Canonical lowercase name (`"last"`, `"first"`, `"max_class_id"`, `"min_class_id"`),
+    /// accepted back by [`str::parse`].
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Last => "last",
@@ -81,26 +87,41 @@ impl std::str::FromStr for BurnMerge {
 pub enum BurnMode<'a> {
     /// Burn constant value `fill_value` into pixels covered by any feature (binary mask).
     Constant {
+        /// Value burned into covered pixels.
         fill_value: i32,
+        /// Value of pixels no feature covers.
         background: i32,
+        /// GDAL `ALL_TOUCHED=TRUE`: burn every pixel a geometry touches, not just those whose
+        /// centre it contains.
         all_touched: bool,
     },
     /// Burn integer class ID read from feature property `attribute` (with optional string->ID map).
     ClassId {
+        /// Feature property holding the class.
         attribute: &'a str,
+        /// Optional map from string property values to class IDs; numeric values are used as-is.
         class_map: Option<&'a HashMap<String, i32>>,
+        /// Value of pixels no feature covers.
         background: i32,
+        /// GDAL `ALL_TOUCHED=TRUE` pixel selection (see [`BurnMode::Constant`]).
         all_touched: bool,
+        /// Rule for pixels covered by several features.
         merge: BurnMerge,
     },
     /// Burn 1-based sequential instance IDs (`1..=N`, `0` = background) for instance/panoptic masks.
-    InstanceId { all_touched: bool, merge: BurnMerge },
+    InstanceId {
+        /// GDAL `ALL_TOUCHED=TRUE` pixel selection (see [`BurnMode::Constant`]).
+        all_touched: bool,
+        /// Rule for pixels covered by several features.
+        merge: BurnMerge,
+    },
     /// Burn exact sub-pixel fractional area weights `[0.0 ..= 1.0]` per class into a `(K, H, W)` f32 tensor.
     ExactFractional {
         /// `None` => `K = 1` single foreground coverage plane.
         attribute: Option<&'a str>,
         /// Must be `>= 1` when `attribute` is `Some`; ignored (forced to `1`) when `None`.
         num_classes: usize,
+        /// Optional map from string property values to class indices `0..num_classes`.
         class_map: Option<&'a HashMap<String, usize>>,
         /// Defaults to [`DEFAULT_MAX_BURN_BYTES`].
         max_bytes: Option<usize>,
@@ -108,6 +129,8 @@ pub enum BurnMode<'a> {
 }
 
 impl BurnMode<'_> {
+    /// Canonical lowercase mode name (`"constant"`, `"class_id"`, `"instance_id"`,
+    /// `"exact_fractional"`).
     pub const fn as_str(&self) -> &'static str {
         match self {
             Self::Constant { .. } => "constant",
@@ -127,21 +150,33 @@ impl std::fmt::Display for BurnMode<'_> {
 /// Output tensor produced by [`burn_zones_to_grid`] and [`burn_zone_iter_to_grid`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum BurnedLabels {
+    /// Row-major `(H, W)` `i32` labels from [`BurnMode::Constant`] / [`BurnMode::ClassId`].
     I32 {
+        /// Row-major labels, `width * height` long.
         data: Vec<i32>,
+        /// Grid width in pixels.
         width: u32,
+        /// Grid height in pixels.
         height: u32,
     },
+    /// Row-major `(H, W)` `u32` instance IDs from [`BurnMode::InstanceId`].
     U32 {
+        /// Row-major instance IDs, `width * height` long.
         data: Vec<u32>,
+        /// Grid width in pixels.
         width: u32,
+        /// Grid height in pixels.
         height: u32,
     },
     /// `(K, H, W)` plane-major `f32` fractional coverage tensor with values in `[0.0, 1.0]`.
     FractionalF32 {
+        /// Plane-major coverage, `classes * height * width` long.
         data: Vec<f32>,
+        /// Number of class planes `K`.
         classes: usize,
+        /// Grid width in pixels.
         width: u32,
+        /// Grid height in pixels.
         height: u32,
     },
 }

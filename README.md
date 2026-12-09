@@ -55,6 +55,14 @@ let labels = burn_zones_to_grid_with(&grid, &features, mode, |lon, lat| {
 .unwrap();
 ```
 
+## Features and support
+
+- `json` *(default)*: GeoJSON parsing/emission and the JSON-producing statistics modules
+  (`band_stats`, `reducers`) via `serde_json`. Build with `default-features = false` for a
+  `serde_json`-free core (coverage, burning, histograms, geodesics, polygon masks).
+- MSRV: Rust 1.88. CI covers x86_64 and aarch64 Linux, and `wasm32-unknown-unknown` with and
+  without default features.
+
 ## What this is not
 
 No GeoTIFF reader, no FlatGeobuf/GeoParquet reader, and no built-in CRS database (pair with `pure-proj` or `proj` via the `*_with` closures if you need reprojection). Multi-threaded scanline fan-out is disabled on `wasm32`.
