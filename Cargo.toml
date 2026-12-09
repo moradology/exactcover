@@ -1,0 +1,19 @@
+[package]
+name = "exactcover"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+repository = "https://github.com/moradology/exactcover"
+description = "Exact analytical (exactextract-style) sub-pixel polygon coverage, WGS84 authalic area weighting, zonal statistics and vector-to-raster burning. Pure Rust, WASM-ready."
+readme = "README.md"
+keywords = ["zonal-stats", "gis", "raster", "exactextract", "rasterize"]
+categories = ["science::geo", "algorithms", "mathematics"]
+
+[dependencies]
+serde_json = "1"
+thiserror = "2"
+
+[lints.rust]
+unsafe_code = "forbid"
+unreachable_pub = "warn"
