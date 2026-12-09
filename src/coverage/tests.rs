@@ -523,3 +523,213 @@ fn rasterize_all_touched_densifies_curved_crs_lines() {
         "densified curved-CRS line must touch projected midpoint pixel ({cc}, {cr})"
     );
 }
+
+// ---- Issue #1 regressions: window allocation guard ----
+
+#[test]
+fn hostile_window_is_rejected_before_allocation() {
+    let poly = vec![sq(0.0, 0.0, 1.0, 1.0)];
+    let huge = u32::MAX as usize;
+    let err = try_rasterize_exact_coverage(&poly, &[], &[], 0, 0, huge, huge).unwrap_err();
+    assert!(matches!(err, Error::WindowTooLarge { .. }), "{err:?}");
+    assert_eq!(err.kind(), crate::ErrorKind::LimitExceeded);
+
+    // `usize` overflow of `win_w * win_h` is an error, not a wrap or a panic.
+    let err = try_rasterize_exact_coverage(&poly, &[], &[], 0, 0, usize::MAX, 2).unwrap_err();
+    assert!(matches!(err, Error::WindowTooLarge { .. }), "{err:?}");
+
+    // The infallible entry point returns an empty plane instead of allocating.
+    assert!(rasterize_exact_coverage(&poly, &[], &[], 0, 0, huge, huge).is_empty());
+}
+
+#[test]
+fn window_origin_overflow_is_rejected() {
+    let poly = vec![sq(0.0, 0.0, 1.0, 1.0)];
+    for (c0, r0) in [(usize::MAX, 0), (0, usize::MAX), (usize::MAX - 2, 0)] {
+        let err = try_rasterize_exact_coverage(&poly, &[], &[], c0, r0, 4, 4).unwrap_err();
+        assert!(matches!(err, Error::BadRequest(_)), "{err:?}");
+    }
+    // Lines/points into a caller buffer: a hostile window is a no-op, not a panic.
+    let mut cov = vec![0.0; 16];
+    rasterize_lines_and_points_into(
+        &[vec![(0.0, 0.5), (4.0, 0.5)]],
+        &[(1.5, 1.5)],
+        false,
+        usize::MAX,
+        0,
+        4,
+        4,
+        &mut cov,
+    );
+    assert_eq!(cov, [0.0; 16]);
+}
+
+#[test]
+fn custom_cell_limit_is_honoured() {
+    let poly = vec![sq(0.0, 0.0, 1.0, 1.0)];
+    assert!(try_rasterize_exact_coverage_with_limit(&poly, &[], &[], 0, 0, 4, 4, 16).is_ok());
+    let err = try_rasterize_exact_coverage_with_limit(&poly, &[], &[], 0, 0, 4, 5, 16).unwrap_err();
+    assert!(matches!(
+        err,
+        Error::WindowTooLarge {
+            width: 4,
+            height: 5,
+            max_cells: 16
+        }
+    ));
+}
+
+#[test]
+fn geodesic_line_lengths_reject_hostile_window() {
+    let huge = u32::MAX as usize;
+    let res = rasterize_line_geodesic_lengths_m_with(
+        &[vec![(0.0, 0.5), (1.0, 0.5)]],
+        0,
+        0,
+        huge,
+        huge,
+        |x, y| (x, y),
+    );
+    assert!(matches!(res, Err(Error::WindowTooLarge { .. })));
+}
+
+#[test]
+fn all_touched_mask_with_overflowing_dims_is_empty() {
+    let geom =
+        crate::ZoneGeometry::Polygon(vec![vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 0.0]]]);
+    let (pm, _) = PolygonMask::from_zone_geometry(&geom).unwrap();
+    assert!(
+        pm.rasterize_all_touched(usize::MAX, 2, [0.0, 0.0, 1.0, 1.0], false)
+            .is_empty()
+    );
+}
+
+#[test]
+fn empty_geometry_skips_scratch_planes() {
+    ZONAL_SCRATCH.with(|c| *c.borrow_mut() = ZonalScratch::new());
+    let cov = try_rasterize_exact_coverage(&[], &[], &[], 0, 0, 300, 300).unwrap();
+    assert_eq!(cov.len(), 300 * 300);
+    assert!(cov.iter().all(|&v| v == 0.0));
+    // Degenerate polygons (rings with < 3 vertices) also never touch the scratch planes.
+    let degenerate = vec![vec![vec![(0.0, 0.0), (1.0, 1.0)]]];
+    try_rasterize_exact_coverage(&degenerate, &[], &[], 0, 0, 300, 300).unwrap();
+    ZONAL_SCRATCH.with(|c| {
+        let st = c.borrow();
+        assert_eq!(st.area.capacity(), 0);
+        assert_eq!(st.run_delta.capacity(), 0);
+    });
+}
+
+#[test]
+fn tiled_coverage_matches_whole_window() {
+    let poly = vec![vec![
+        (1.3, 0.7),
+        (37.9, 4.2),
+        (30.1, 29.8),
+        (6.4, 21.5),
+        (1.3, 0.7),
+    ]];
+    let polys = vec![poly];
+    let (c0, r0, w, h) = (1, 0, 37, 31);
+    let whole = rasterize_exact_coverage(&polys, &[], &[], c0, r0, w, h);
+    let mut stitched = vec![f64::NAN; w * h];
+    for_each_polygon_coverage_tile(&polys, (c0, r0, w, h), 50, |tc0, tr0, tw, th, cov| {
+        assert!(tw * th <= 50);
+        for (lr, row) in cov.chunks_exact(tw).enumerate() {
+            let dst = (tr0 - r0 + lr) * w + (tc0 - c0);
+            stitched[dst..dst + tw].copy_from_slice(row);
+        }
+    })
+    .unwrap();
+    assert_eq!(whole, stitched);
+}
+
+// ---- Issue #1 regressions: no small-coverage cutoff; serial == threaded ----
+
+#[test]
+fn tiny_polygon_keeps_exact_coverage_in_serial_and_threaded_paths() {
+    let side = 2.0_f64.powi(-20);
+    let expected = side * side; // 2^-40 ≈ 9.09e-13
+    let poly = vec![sq(2.25, 3.5, 2.25 + side, 3.5 + side)];
+
+    // Serial: small window.
+    let serial = rasterize_exact_coverage(&poly, &[], &[], 0, 0, 8, 8);
+    // Threaded: window large enough to take the multi-threaded scanline path.
+    let (w, h) = (256, 256);
+    assert!(w * h >= THREADED_SCAN_MIN_CELLS && h >= THREADED_SCAN_MIN_ROWS);
+    let threaded = rasterize_exact_coverage(&poly, &[], &[], 0, 0, w, h);
+
+    let s = serial[3 * 8 + 2];
+    let t = threaded[3 * w + 2];
+    assert!((s - expected).abs() <= expected * 1e-9, "serial {s:e}");
+    assert!((t - expected).abs() <= expected * 1e-9, "threaded {t:e}");
+    assert_eq!(s.to_bits(), t.to_bits());
+    assert!((serial.iter().sum::<f64>() - expected).abs() <= expected * 1e-9);
+    assert!((threaded.iter().sum::<f64>() - expected).abs() <= expected * 1e-9);
+}
+
+#[test]
+fn serial_and_threaded_scans_agree_on_a_large_window() {
+    let poly = vec![vec![
+        (3.3, 2.1),
+        (250.7, 17.9),
+        (201.2, 240.4),
+        (12.6, 199.5),
+        (3.3, 2.1),
+    ]];
+    let polys = vec![poly];
+    let (w, h) = (256, 256);
+    let threaded = rasterize_exact_coverage(&polys, &[], &[], 0, 0, w, h);
+    // Rows rasterized one at a time never take the threaded path.
+    for row in [0usize, 1, 17, 100, 199, 240, 255] {
+        let serial_row = rasterize_exact_coverage(&polys, &[], &[], 0, row, w, 1);
+        assert_eq!(
+            &threaded[row * w..(row + 1) * w],
+            &serial_row[..],
+            "row {row}"
+        );
+    }
+}
+
+// ---- Issue #1 regressions: overlapping polygons use capped addition ----
+
+fn cell00(polys: &[Vec<Vec<(f64, f64)>>]) -> f64 {
+    rasterize_exact_coverage(polys, &[], &[], 0, 0, 2, 2)[0]
+}
+
+#[test]
+fn identical_overlapping_polygons_add_with_cap() {
+    let quarter = sq(0.0, 0.0, 0.5, 0.5);
+    assert!((cell00(std::slice::from_ref(&quarter)) - 0.25).abs() < 1e-15);
+    // Documented capped-additive semantics: 0.25 + 0.25, not the 0.25 union.
+    assert!((cell00(&[quarter.clone(), quarter.clone()]) - 0.5).abs() < 1e-15);
+    // Saturates at 1.0.
+    let five = vec![quarter; 5];
+    assert_eq!(cell00(&five), 1.0);
+}
+
+#[test]
+fn partially_overlapping_polygons_add_with_cap() {
+    // Strips x ∈ [0, 0.4] and [0.2, 0.6]: union 0.6, capped sum 0.8.
+    let a = sq(0.0, 0.0, 0.4, 1.0);
+    let b = sq(0.2, 0.0, 0.6, 1.0);
+    assert!((cell00(&[a.clone(), b.clone()]) - 0.8).abs() < 1e-12);
+    // Order-independent.
+    assert!((cell00(&[b, a]) - 0.8).abs() < 1e-12);
+}
+
+#[test]
+fn nested_polygons_add_with_cap() {
+    let outer_half = sq(0.0, 0.0, 1.0, 0.5);
+    let inner_quarter = sq(0.25, 0.0, 0.75, 0.5);
+    // Inner (0.25) nested in outer (0.5): capped sum 0.75 (union would be 0.5).
+    assert!((cell00(&[outer_half, inner_quarter.clone()]) - 0.75).abs() < 1e-12);
+    // Nested inside a full cell saturates at 1.0.
+    assert_eq!(cell00(&[sq(0.0, 0.0, 1.0, 1.0), inner_quarter]), 1.0);
+    // A hole is not an overlap: it subtracts from its own polygon.
+    let with_hole = vec![vec![
+        sq(0.0, 0.0, 1.0, 1.0).remove(0),
+        sq(0.25, 0.25, 0.75, 0.75).remove(0),
+    ]];
+    assert!((cell00(&with_hole) - 0.75).abs() < 1e-12);
+}

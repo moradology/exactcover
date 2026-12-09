@@ -6,7 +6,7 @@ Dependencies: `serde_json` and `thiserror`. Builds for `wasm32-unknown-unknown`.
 
 ## What it does
 
-- **Analytical coverage (`rasterize_exact_coverage`)**: scanline Green's-theorem fractional coverage per pixel for polygons with holes, multipolygons, lines, and points, plus union areas that count overlaps once.
+- **Analytical coverage (`rasterize_exact_coverage`)**: scanline Green's-theorem fractional coverage per pixel for polygons with holes, multipolygons, lines, and points, plus union areas that count overlaps once. Coverage is exact (no small-value cutoff); separate polygons in one call combine by capped addition (`min(1, a + b)`), which equals the union for non-overlapping parts. Windows are size-checked before allocation (`try_rasterize_exact_coverage`).
 - **WGS84 ellipsoidal area weighting**: authalic zone integrals (`wgs84_authalic_q`, `wgs84_geographic_cell_area_m2`), Karney geodesic line lengths (`wgs84_lonlat_segment_length_m`), and antimeridian longitude wrapping (`ring_lon_shifts`, `lon_period_px`).
 - **Zonal reducers & histograms**: coverage- and area-weighted `BandStats`, `BandStatsAcc`, `StreamingZonalAcc`, type-7 quantiles, and `BandHistogram` / `Binner`.
 - **Label burning (`burn_zones_to_grid`)**: constant, class-ID, instance-ID, and fractional-coverage modes with `last`/`first`/`min`/`max` overlap rules.

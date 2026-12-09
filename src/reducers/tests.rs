@@ -1,5 +1,6 @@
 use super::*;
 use crate::affine::Affine2D;
+use crate::coverage::rasterize_exact_coverage;
 use crate::coverage::{ring_area_px, wgs84_geographic_cell_area_m2, wgs84_radii_and_cos};
 
 /// Local tangent-plane `(x, y)` metres to `(lon, lat)` degrees about `(lon0, lat0)` at `(x0, y0)`.

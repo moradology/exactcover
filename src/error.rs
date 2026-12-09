@@ -37,6 +37,16 @@ pub enum Error {
         /// Configured cap in bytes.
         max_bytes: usize,
     },
+    /// A raster window's cell count overflows `usize` or exceeds the configured cap.
+    #[error("raster window {width}x{height} exceeds cap of {max_cells} cells")]
+    WindowTooLarge {
+        /// Requested window width in cells.
+        width: usize,
+        /// Requested window height in cells.
+        height: usize,
+        /// Configured cap on `width * height`.
+        max_cells: usize,
+    },
 }
 
 /// High-level cause classification for [`Error`].
@@ -53,7 +63,9 @@ impl Error {
     /// Classify this error into a high-level [`ErrorKind`] cause.
     pub fn kind(&self) -> ErrorKind {
         match self {
-            Self::AllocationLimitExceeded { .. } => ErrorKind::LimitExceeded,
+            Self::AllocationLimitExceeded { .. } | Self::WindowTooLarge { .. } => {
+                ErrorKind::LimitExceeded
+            }
             _ => ErrorKind::InvalidInput,
         }
     }

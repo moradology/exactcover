@@ -10,8 +10,8 @@ use crate::band_stats::{
 };
 use crate::coverage::{
     COV_EPS, GridProjector, PIXEL_SET_EPS, PixelAreaModel, PlanarParts, ToGrid, ZonalGeomKind,
-    lon_period_px, polygon_total_area_px, polygon_union_area_px, rasterize_exact_coverage,
-    rasterize_line_geodesic_lengths_m, rasterize_lines_and_points_into, snap_near_int,
+    lon_period_px, polygon_total_area_px, polygon_union_area_px, rasterize_line_geodesic_lengths_m,
+    rasterize_lines_and_points_into, snap_near_int, try_rasterize_exact_coverage,
 };
 use crate::histogram::{HistDtype, sorted_bin_ranges};
 use crate::polygon::PolygonMask;
@@ -1198,7 +1198,7 @@ fn exact_grid_polygon_stats_with<T>(
             GridGeo::Mapped { grid_to_lonlat, .. } => grid_to_lonlat(x, y),
         }
     };
-    let mut cov = rasterize_exact_coverage(&polys_px, &[], &[], 0, 0, win_w, win_h);
+    let mut cov = try_rasterize_exact_coverage(&polys_px, &[], &[], 0, 0, win_w, win_h)?;
     let geom = match geom_kind {
         ZonalGeomKind::Polygon => {
             let base = match geo {

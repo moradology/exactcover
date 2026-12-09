@@ -71,15 +71,16 @@ pub use self::burn::{
     burn_zones_to_grid_with,
 };
 pub use self::coverage::{
-    COV_EPS, GridDesc, PIXEL_SET_EPS, PixelAreaModel, PlanarParts, ProjectedMaskWindow,
-    SegmentBoundary, ZonalGeomKind, densify_ring_lonlat_with, finite_points_bounds,
-    geo_point_lon_shift, geo_ring_lon_shifts, geom_kind_for_mask, insert_empty_geom_fields,
-    lon_period_px, polygon_total_area_px, polygon_union_area_px, project_mask_to_grid,
-    project_mask_to_grid_with, rasterize_exact_coverage, rasterize_line_geodesic_lengths_m,
-    rasterize_line_geodesic_lengths_m_with, rasterize_lines_and_points_into, ring_area_px,
-    ring_lon_shifts, ring_signed_area, snap_near_int, visit_densified_lonlat, visit_segment_cells,
-    wgs84_authalic_q, wgs84_geographic_cell_area_m2, wgs84_lonlat_segment_length_m,
-    wgs84_radii_and_cos,
+    COV_EPS, GridDesc, MAX_COVERAGE_WINDOW_CELLS, PIXEL_SET_EPS, PixelAreaModel, PlanarParts,
+    ProjectedMaskWindow, SegmentBoundary, ZonalGeomKind, densify_ring_lonlat_with,
+    finite_points_bounds, geo_point_lon_shift, geo_ring_lon_shifts, geom_kind_for_mask,
+    insert_empty_geom_fields, lon_period_px, polygon_total_area_px, polygon_union_area_px,
+    project_mask_to_grid, project_mask_to_grid_with, rasterize_exact_coverage,
+    rasterize_line_geodesic_lengths_m, rasterize_line_geodesic_lengths_m_with,
+    rasterize_lines_and_points_into, ring_area_px, ring_lon_shifts, ring_signed_area,
+    snap_near_int, try_rasterize_exact_coverage, try_rasterize_exact_coverage_with_limit,
+    visit_densified_lonlat, visit_segment_cells, wgs84_authalic_q, wgs84_geographic_cell_area_m2,
+    wgs84_lonlat_segment_length_m, wgs84_radii_and_cos,
 };
 pub use self::error::{Error, ErrorKind, Result};
 pub use self::histogram::{

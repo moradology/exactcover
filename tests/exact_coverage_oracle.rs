@@ -206,11 +206,26 @@ fn zonal_weighted_reducers_match_exact_bitmap_with_nodata_stripe_and_off_raster(
     let got_masked_px = stats["masked_pixels"].as_f64().unwrap();
     let got_valid_pct = stats["valid_percent"].as_f64().unwrap();
 
-    assert!((got_count - exp_count).abs() < 1e-10, "count: got={got_count} exp={exp_count}");
-    assert!((got_sum - exp_sum).abs() < 1e-9, "sum: got={got_sum} exp={exp_sum}");
-    assert!((got_mean - exp_mean).abs() < 1e-10, "mean: got={got_mean} exp={exp_mean}");
-    assert_eq!(got_valid_px, exp_valid_px as f64, "valid_pixels must be exact without rounding");
-    assert_eq!(got_masked_px, exp_masked_px as f64, "masked_pixels must be exact without rounding");
+    assert!(
+        (got_count - exp_count).abs() < 1e-10,
+        "count: got={got_count} exp={exp_count}"
+    );
+    assert!(
+        (got_sum - exp_sum).abs() < 1e-9,
+        "sum: got={got_sum} exp={exp_sum}"
+    );
+    assert!(
+        (got_mean - exp_mean).abs() < 1e-10,
+        "mean: got={got_mean} exp={exp_mean}"
+    );
+    assert_eq!(
+        got_valid_px, exp_valid_px as f64,
+        "valid_pixels must be exact without rounding"
+    );
+    assert_eq!(
+        got_masked_px, exp_masked_px as f64,
+        "masked_pixels must be exact without rounding"
+    );
     assert!(
         (got_valid_pct - exp_valid_pct).abs() < 1e-6,
         "valid_percent: got={got_valid_pct} exp={exp_valid_pct}"

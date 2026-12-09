@@ -726,10 +726,70 @@ fn accumulate_edge_exact(
     }
 }
 
+/// Default cap on the number of cells in one [`try_rasterize_exact_coverage`] window
+/// (`8192 × 8192`).
+///
+/// Polygon coverage needs three `f64` planes per window (the output plus two scratch planes), so
+/// this bounds the transient allocation at roughly 1.5 GiB. Larger areas should be processed as
+/// stitched subwindows, which produce bit-identical results.
+pub const MAX_COVERAGE_WINDOW_CELLS: usize = 1 << 26;
+
+/// Largest window origin + extent accepted on either axis (`2^53`), so every cell index is an
+/// exactly representable `f64` and `i64` arithmetic on window bounds cannot overflow.
+const MAX_WINDOW_COORD: u64 = 1 << 53;
+
+/// Validate a coverage window and return its cell count, without allocating.
+fn checked_window_cells(
+    c0: usize,
+    r0: usize,
+    win_w: usize,
+    win_h: usize,
+    max_cells: usize,
+) -> Result<usize, Error> {
+    let too_large = || Error::WindowTooLarge {
+        width: win_w,
+        height: win_h,
+        max_cells,
+    };
+    let n_px = win_w.checked_mul(win_h).ok_or_else(too_large)?;
+    if n_px > max_cells {
+        return Err(too_large());
+    }
+    let fits = |origin: usize, extent: usize| {
+        origin
+            .checked_add(extent)
+            .is_some_and(|end| end as u64 <= MAX_WINDOW_COORD)
+    };
+    if !fits(c0, win_w) || !fits(r0, win_h) {
+        return Err(Error::BadRequest(format!(
+            "coverage window origin ({c0}, {r0}) + extent ({win_w}, {win_h}) exceeds 2^53"
+        )));
+    }
+    Ok(n_px)
+}
+
 /// Rasterize exact analytical coverage fractions `∈ [0.0, 1.0]` for a collection of polygons
 /// (each polygon = `[outer_ring, hole1, ...]`, coordinates in native pixel space), optional
 /// polylines (weighted by clipped segment length per cell, clamped to `1.0`), and optional
 /// points (weight `1.0` at the containing pixel) over window `[c0..c0+win_w) × [r0..r0+win_h)`.
+///
+/// This is the infallible legacy entry point. It applies the same window validation as
+/// [`try_rasterize_exact_coverage`] (default cap [`MAX_COVERAGE_WINDOW_CELLS`]) and returns an
+/// **empty** vector, without allocating, when the window is rejected. Prefer
+/// [`try_rasterize_exact_coverage`] to observe the error.
+///
+/// # Coverage semantics
+///
+/// * Cell coverage is exact: no small-value cutoff is applied, so a polygon of area
+///   `2⁻⁴⁰ px²` yields `≈ 9.09e-13` in its cell. Consumers that want to ignore floating-point
+///   residue should threshold themselves (see [`COV_EPS`] / [`PIXEL_SET_EPS`]).
+/// * Holes subtract from their own polygon's outer ring.
+/// * Separate polygons in `polygons_px` are combined by **capped addition**: each polygon's
+///   per-cell coverage is clamped to `[0, 1]`, then added to the running cell value, which is
+///   clamped to `1.0`. For non-overlapping parts (any OGC-valid `MultiPolygon`) this equals the
+///   exact union. For overlapping parts it over-counts the overlap up to the `1.0` cap: two
+///   identical quarter-cell polygons give `0.5`, not `0.25`. Dissolve overlapping inputs first
+///   if true union coverage is needed.
 pub fn rasterize_exact_coverage(
     polygons_px: &[Vec<Vec<(f64, f64)>>],
     lines_px: &[Vec<(f64, f64)>],
@@ -739,23 +799,121 @@ pub fn rasterize_exact_coverage(
     win_w: usize,
     win_h: usize,
 ) -> Vec<f64> {
-    let n_px = win_w * win_h;
+    try_rasterize_exact_coverage(polygons_px, lines_px, points_px, c0, r0, win_w, win_h)
+        .unwrap_or_default()
+}
+
+/// Fallible [`rasterize_exact_coverage`] with the default [`MAX_COVERAGE_WINDOW_CELLS`] cap.
+///
+/// Returns [`Error::WindowTooLarge`] when `win_w × win_h` overflows or exceeds the cap, and
+/// [`Error::BadRequest`] when the window origin plus extent exceeds `2^53` on either axis. Both
+/// checks happen before any allocation.
+pub fn try_rasterize_exact_coverage(
+    polygons_px: &[Vec<Vec<(f64, f64)>>],
+    lines_px: &[Vec<(f64, f64)>],
+    points_px: &[(f64, f64)],
+    c0: usize,
+    r0: usize,
+    win_w: usize,
+    win_h: usize,
+) -> Result<Vec<f64>, Error> {
+    try_rasterize_exact_coverage_with_limit(
+        polygons_px,
+        lines_px,
+        points_px,
+        c0,
+        r0,
+        win_w,
+        win_h,
+        MAX_COVERAGE_WINDOW_CELLS,
+    )
+}
+
+/// [`try_rasterize_exact_coverage`] with a caller-chosen cap on `win_w × win_h` cells.
+#[allow(clippy::too_many_arguments)]
+pub fn try_rasterize_exact_coverage_with_limit(
+    polygons_px: &[Vec<Vec<(f64, f64)>>],
+    lines_px: &[Vec<(f64, f64)>],
+    points_px: &[(f64, f64)],
+    c0: usize,
+    r0: usize,
+    win_w: usize,
+    win_h: usize,
+    max_cells: usize,
+) -> Result<Vec<f64>, Error> {
+    let n_px = checked_window_cells(c0, r0, win_w, win_h, max_cells)?;
     let mut cov = vec![0.0_f64; n_px];
     if n_px == 0 {
-        return cov;
+        return Ok(cov);
     }
+    rasterize_polygons_into(polygons_px, c0, r0, win_w, win_h, &mut cov);
+    rasterize_lines_and_points_into(
+        lines_px,
+        points_px,
+        !polygons_px.is_empty(),
+        c0,
+        r0,
+        win_w,
+        win_h,
+        &mut cov,
+    );
+    Ok(cov)
+}
+
+/// Whether `poly` has at least one ring that can contribute coverage.
+fn polygon_has_area(poly: &[Vec<(f64, f64)>]) -> bool {
+    poly.iter().any(|ring| ring.len() >= 3)
+}
+
+/// Fold one row of `run_delta` prefix sums plus boundary-cell area into `cov_row`, using capped
+/// addition. Shared by the serial and threaded scans so both produce identical results.
+#[inline]
+fn scan_coverage_row(delta_row: &[f64], area_row: &[f64], cov_row: &mut [f64]) {
+    let mut prefix = 0.0_f64;
+    for ((cov, &delta), &area) in cov_row.iter_mut().zip(delta_row).zip(area_row) {
+        prefix += delta;
+        let v = (prefix + area).clamp(0.0, 1.0);
+        if v > 0.0 {
+            *cov = (*cov + v).min(1.0);
+        }
+    }
+}
+
+/// Minimum window size (cells) for the multi-threaded scanline pass.
+const THREADED_SCAN_MIN_CELLS: usize = 65_536;
+/// Minimum window height (rows) for the multi-threaded scanline pass.
+const THREADED_SCAN_MIN_ROWS: usize = 16;
+
+/// Accumulate exact polygon coverage into `cov` (length `win_w * win_h`, already validated).
+fn rasterize_polygons_into(
+    polygons_px: &[Vec<Vec<(f64, f64)>>],
+    c0: usize,
+    r0: usize,
+    win_w: usize,
+    win_h: usize,
+    cov: &mut [f64],
+) {
+    // Skip the two scratch planes entirely when no polygon can contribute coverage.
+    if !polygons_px.iter().any(|poly| polygon_has_area(poly)) {
+        return;
+    }
+    let n_px = cov.len();
     let c0_i = c0 as i64;
     let r0_i = r0 as i64;
     let stride_delta = win_w + 1;
+    let n_delta = win_h * stride_delta;
 
     ZONAL_SCRATCH.with(|cell| {
         let mut st = cell.borrow_mut();
         st.area.resize(n_px, 0.0);
-        st.run_delta.resize(win_h * stride_delta, 0.0);
+        st.run_delta.resize(n_delta, 0.0);
 
         for poly in polygons_px {
+            if !polygon_has_area(poly) {
+                continue;
+            }
             st.area[..n_px].fill(0.0);
-            st.run_delta[..win_h * stride_delta].fill(0.0);
+            st.run_delta[..n_delta].fill(0.0);
 
             for (ring_idx, ring) in poly.iter().enumerate() {
                 if ring.len() < 3 {
@@ -780,7 +938,7 @@ pub fn rasterize_exact_coverage(
                         &finite_ring
                     };
                 let sa = ring_signed_area(eff_ring);
-                if !sa.is_finite() || sa.abs() < 1e-18 {
+                if !sa.is_finite() || sa == 0.0 {
                     continue;
                 }
                 // Outer ring (ring_idx == 0) must be positively oriented (CCW: sa > 0);
@@ -806,55 +964,33 @@ pub fn rasterize_exact_coverage(
 
             // Single linear scanline pass per row: combine prefix run with boundary cell area.
             let area_slice = &st.area[..n_px];
-            let delta_slice = &st.run_delta[..win_h * stride_delta];
-            let serial_scan = |cov: &mut [f64]| {
-                for row in 0..win_h {
-                    let d_off = row * stride_delta;
-                    let a_off = row * win_w;
-                    let mut prefix = 0.0_f64;
-                    for col in 0..win_w {
-                        prefix += delta_slice[d_off + col];
-                        let v = (prefix + area_slice[a_off + col]).clamp(0.0, 1.0);
-                        if v > 1e-12 {
-                            cov[a_off + col] = (cov[a_off + col] + v).min(1.0);
-                        }
-                    }
+            let delta_slice = &st.run_delta[..n_delta];
+            let scan_rows = |row_start: usize, cov_rows: &mut [f64]| {
+                for (r, cov_row) in cov_rows.chunks_exact_mut(win_w).enumerate() {
+                    let row = row_start + r;
+                    scan_coverage_row(
+                        &delta_slice[row * stride_delta..row * stride_delta + win_w],
+                        &area_slice[row * win_w..(row + 1) * win_w],
+                        cov_row,
+                    );
                 }
             };
-            #[cfg(not(target_arch = "wasm32"))]
-            if n_px >= 65_536 && win_h >= 16 {
+            let threaded = cfg!(not(target_arch = "wasm32"))
+                && n_px >= THREADED_SCAN_MIN_CELLS
+                && win_h >= THREADED_SCAN_MIN_ROWS;
+            if threaded {
                 let threads = std::thread::available_parallelism()
                     .map(|p| p.get().clamp(2, 8))
                     .unwrap_or(4);
                 let rows_per = win_h.div_ceil(threads);
                 std::thread::scope(|s| {
                     for (ci, cov_chunk) in cov.chunks_mut(rows_per * win_w).enumerate() {
-                        let r_start = ci * rows_per;
-                        let n_rows = cov_chunk.len() / win_w;
-                        s.spawn(move || {
-                            for r in 0..n_rows {
-                                let row = r_start + r;
-                                let d_off = row * stride_delta;
-                                let a_off = row * win_w;
-                                let c_off = r * win_w;
-                                let mut prefix = 0.0_f64;
-                                for col in 0..win_w {
-                                    prefix += delta_slice[d_off + col];
-                                    let v = (prefix + area_slice[a_off + col]).clamp(0.0, 1.0);
-                                    if v > 1e-12 {
-                                        cov_chunk[c_off + col] =
-                                            (cov_chunk[c_off + col] + v).min(1.0);
-                                    }
-                                }
-                            }
-                        });
+                        s.spawn(move || scan_rows(ci * rows_per, cov_chunk));
                     }
                 });
             } else {
-                serial_scan(&mut cov);
+                scan_rows(0, cov);
             }
-            #[cfg(target_arch = "wasm32")]
-            serial_scan(&mut cov);
         }
 
         // Shrink oversized thread-local scratch buffers so blocking pool threads never retain
@@ -870,19 +1006,41 @@ pub fn rasterize_exact_coverage(
             st.t_breaks = Vec::new();
         }
     });
+}
 
-    rasterize_lines_and_points_into(
-        lines_px,
-        points_px,
-        !polygons_px.is_empty(),
-        c0,
-        r0,
-        win_w,
-        win_h,
-        &mut cov,
-    );
-
-    cov
+/// Visit exact polygon coverage over `[c0..c0+win_w) × [r0..r0+win_h)` in row-major tiles of at
+/// most `max_tile_cells` cells, so arbitrarily large (already-validated) output windows can be
+/// burned without one huge coverage plane. `visit(tc0, tr0, tw, th, cov)` receives each tile's
+/// origin, size and coverage. Results are identical to a single whole-window rasterization.
+pub(crate) fn for_each_polygon_coverage_tile(
+    polygons_px: &[Vec<Vec<(f64, f64)>>],
+    (c0, r0, win_w, win_h): (usize, usize, usize, usize),
+    max_tile_cells: usize,
+    mut visit: impl FnMut(usize, usize, usize, usize, &[f64]),
+) -> Result<(), Error> {
+    if win_w == 0 || win_h == 0 || !polygons_px.iter().any(|p| polygon_has_area(p)) {
+        return Ok(());
+    }
+    let max_tile_cells = max_tile_cells.max(1);
+    let cols = win_w.min(max_tile_cells);
+    let rows = (max_tile_cells / cols).clamp(1, win_h);
+    for ty in (0..win_h).step_by(rows) {
+        for tx in (0..win_w).step_by(cols) {
+            let (tw, th) = (cols.min(win_w - tx), rows.min(win_h - ty));
+            let cov = try_rasterize_exact_coverage_with_limit(
+                polygons_px,
+                &[],
+                &[],
+                c0 + tx,
+                r0 + ty,
+                tw,
+                th,
+                max_tile_cells,
+            )?;
+            visit(c0 + tx, r0 + ty, tw, th, &cov);
+        }
+    }
+    Ok(())
 }
 
 /// Rasterize pixel-space polylines and points into an existing `cov` buffer over
@@ -902,7 +1060,10 @@ pub fn rasterize_lines_and_points_into(
     win_h: usize,
     cov: &mut [f64],
 ) {
-    if win_w == 0 || win_h == 0 || cov.len() < win_w * win_h {
+    let Ok(n_px) = checked_window_cells(c0, r0, win_w, win_h, usize::MAX) else {
+        return;
+    };
+    if n_px == 0 || cov.len() < n_px {
         return;
     }
     let c0_i = c0 as i64;
@@ -973,7 +1134,9 @@ fn for_each_clipped_line_cell_segment(
 /// mapping.
 ///
 /// Returns [`Error::InvalidGeometry`] if any clipped cell-edge endpoint maps to a non-finite
-/// `(lon, lat)` coordinate or produces a non-finite segment length.
+/// `(lon, lat)` coordinate or produces a non-finite segment length, and
+/// [`Error::WindowTooLarge`] / [`Error::BadRequest`] (before allocating) for a window that
+/// [`try_rasterize_exact_coverage`] would reject.
 pub fn rasterize_line_geodesic_lengths_m_with<F>(
     lines_px: &[Vec<(f64, f64)>],
     c0: usize,
@@ -985,7 +1148,8 @@ pub fn rasterize_line_geodesic_lengths_m_with<F>(
 where
     F: FnMut(f64, f64) -> (f64, f64),
 {
-    let mut len_m = vec![0.0_f64; win_w * win_h];
+    let n_px = checked_window_cells(c0, r0, win_w, win_h, MAX_COVERAGE_WINDOW_CELLS)?;
+    let mut len_m = vec![0.0_f64; n_px];
     if win_w == 0 || win_h == 0 || lines_px.is_empty() {
         return Ok(len_m);
     }
@@ -1688,16 +1852,23 @@ impl<F: FnMut(usize, usize)> TouchedRasterizer<F> {
             win_h,
             ..
         } = self.window;
-        let cov = rasterize_exact_coverage(polys_px, &[], &[], c0, r0, win_w, win_h);
-        for lr in 0..win_h {
-            let row = r0 + lr;
-            let base = lr * win_w;
-            for lc in 0..win_w {
-                if cov[base + lc] > 0.0 {
-                    (self.emit)(c0 + lc, row);
+        let emit = &mut self.emit;
+        // Tiling keeps each coverage plane under the cap; tiles stitch to the whole-window result.
+        // Ignore sub-`COV_EPS` floating-point residue along aligned boundaries.
+        let _ = for_each_polygon_coverage_tile(
+            polys_px,
+            (c0, r0, win_w, win_h),
+            MAX_COVERAGE_WINDOW_CELLS,
+            |tc0, tr0, tw, _th, cov| {
+                for (lr, cov_row) in cov.chunks_exact(tw).enumerate() {
+                    for (lc, &c) in cov_row.iter().enumerate() {
+                        if c > COV_EPS {
+                            emit(tc0 + lc, tr0 + lr);
+                        }
+                    }
                 }
-            }
-        }
+            },
+        );
         if matches!(self.policy, TouchedPolicy::Burn) {
             for poly in polys_px {
                 for ring in poly {
@@ -2006,7 +2177,10 @@ impl PolygonMask {
         is_geo: bool,
         to_grid: ToGrid<'_>,
     ) -> Vec<bool> {
-        let mut mask = vec![false; w * h];
+        let Some(n) = w.checked_mul(h) else {
+            return Vec::new();
+        };
+        let mut mask = vec![false; n];
         let Some(proj) = GridProjector::from_bbox(bbox, w, h, is_geo, to_grid) else {
             return mask;
         };

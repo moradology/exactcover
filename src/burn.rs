@@ -8,8 +8,9 @@ use std::collections::HashMap;
 
 use crate::affine::Affine2D;
 use crate::coverage::{
-    COV_EPS, GridProjector, PixelBoundsAcc, RasterWindow, ToGrid, TouchedPolicy, TouchedRasterizer,
-    collect_shifted_polygon_rings, rasterize_exact_coverage,
+    COV_EPS, GridProjector, MAX_COVERAGE_WINDOW_CELLS, PixelBoundsAcc, RasterWindow, ToGrid,
+    TouchedPolicy, TouchedRasterizer, collect_shifted_polygon_rings,
+    for_each_polygon_coverage_tile,
 };
 use crate::error::Error;
 use crate::zone::{ZoneFeature, ZoneGeometry, ZoneValue};
@@ -565,20 +566,23 @@ impl<'a> BurnContext<'a> {
                 if projected.polys_px.is_empty() {
                     return Ok(());
                 }
-                let cov =
-                    rasterize_exact_coverage(&projected.polys_px, &[], &[], c0, r0, win_w, win_h);
                 let plane_offset = class_idx * (width * height);
-                for lr in 0..win_h {
-                    let dst_row = plane_offset + (r0 + lr) * width + c0;
-                    let src_row = lr * win_w;
-                    for lc in 0..win_w {
-                        let c = cov[src_row + lc];
-                        if c > COV_EPS {
-                            let dst = &mut data[dst_row + lc];
-                            *dst = (*dst + c as f32).min(1.0);
+                for_each_polygon_coverage_tile(
+                    &projected.polys_px,
+                    (c0, r0, win_w, win_h),
+                    MAX_COVERAGE_WINDOW_CELLS,
+                    |tc0, tr0, tw, _th, cov| {
+                        for (lr, cov_row) in cov.chunks_exact(tw).enumerate() {
+                            let dst_row = plane_offset + (tr0 + lr) * width + tc0;
+                            for (lc, &c) in cov_row.iter().enumerate() {
+                                if c > COV_EPS {
+                                    let dst = &mut data[dst_row + lc];
+                                    *dst = (*dst + c as f32).min(1.0);
+                                }
+                            }
                         }
-                    }
-                }
+                    },
+                )?;
             }
             (
                 BurnTarget::I32 {
