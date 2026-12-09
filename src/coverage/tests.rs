@@ -749,3 +749,10 @@ fn one_cell_window_at_2_pow_52_rows_keeps_full_coverage() {
             .unwrap();
     assert_eq!(cov, vec![1.0]);
 }
+
+#[test]
+fn tall_rectangle_first_cell_is_not_erased_by_edge_cutoff() {
+    let h = (1u64 << 51) as f64;
+    let cov = try_rasterize_exact_coverage(&[sq(0.0, 0.0, 1.0, h)], &[], &[], 0, 0, 1, 1).unwrap();
+    assert_eq!(cov, vec![1.0]);
+}

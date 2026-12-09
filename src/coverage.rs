@@ -717,7 +717,7 @@ fn accumulate_edge_exact(
     for k in 0..t_breaks.len() - 1 {
         let ta = t_breaks[k];
         let tb = t_breaks[k + 1];
-        if tb - ta <= 1e-15 {
+        if tb <= ta {
             continue;
         }
         let ax = x0 + ta * dx_total;
