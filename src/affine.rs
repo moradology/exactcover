@@ -122,15 +122,28 @@ impl Affine2D {
                 f,
             });
         }
-        let det = self.a * self.e - self.b * self.d;
+        let scale = self
+            .a
+            .abs()
+            .max(self.b.abs())
+            .max(self.d.abs())
+            .max(self.e.abs());
+        if scale == 0.0 {
+            return None;
+        }
+        let na = self.a / scale;
+        let nb = self.b / scale;
+        let nd = self.d / scale;
+        let ne = self.e / scale;
+        let det = na * ne - nb * nd;
         if !det.is_finite() || det.abs() < 1e-30 {
             return None;
         }
         let inv = 1.0 / det;
-        let a = self.e * inv;
-        let b = -self.b * inv;
-        let d = -self.d * inv;
-        let e = self.a * inv;
+        let a = (ne * inv) / scale;
+        let b = (-nb * inv) / scale;
+        let d = (-nd * inv) / scale;
+        let e = (na * inv) / scale;
         let c = -(a * self.c + b * self.f);
         let f = -(d * self.c + e * self.f);
         [a, b, c, d, e, f]
@@ -174,10 +187,35 @@ mod tests {
                 .is_none()
         );
         assert!(
+            Affine2D::from_matrix([1e-16, 2e-16, 0.0, 2e-16, 4e-16, 0.0])
+                .invert()
+                .is_none()
+        );
+        assert!(
             Affine2D::from_matrix([f64::NAN, 0.0, 0.0, 0.0, 1.0, 0.0])
                 .invert()
                 .is_none()
         );
+        let subnormal = f64::MIN_POSITIVE * 0.25;
+        assert!(
+            Affine2D::from_matrix([0.0, -subnormal, 0.0, subnormal, 0.0, 0.0])
+                .invert()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn invert_handles_small_and_large_scale_rotations() {
+        for scale in [1e-16, 1e-200, 1e200] {
+            let t = Affine2D::from_matrix([0.0, -scale, 0.0, scale, 0.0, 0.0]);
+            let inv = t.invert().expect("well-conditioned rotation must invert");
+            let (x, y) = t.forward(3.25, 7.5);
+            let (c, r) = inv.forward(x, y);
+            assert!(
+                (c - 3.25).abs() < 1e-12 && (r - 7.5).abs() < 1e-12,
+                "scale={scale}: got ({c}, {r})"
+            );
+        }
     }
 
     #[test]

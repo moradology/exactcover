@@ -288,6 +288,16 @@ mod grid_constructor_consistency_tests {
     }
 
     #[test]
+    fn new_accepts_well_conditioned_small_scale_rotated_grid() {
+        let rotated = Affine2D::from_matrix([0.0, -1e-16, 0.0, 1e-16, 0.0, 0.0]);
+        let g = Grid::new(rotated, 4, 4, GridKind::Planar).unwrap();
+        assert_eq!(g.affine(), rotated);
+        let (x, y) = g.affine().forward(1.5, 2.5);
+        let (c, r) = g.inverse().forward(x, y);
+        assert!((c - 1.5).abs() < 1e-12 && (r - 2.5).abs() < 1e-12);
+    }
+
+    #[test]
     fn new_still_rejects_zero_scale() {
         let zero = Affine2D {
             a: 0.0,
