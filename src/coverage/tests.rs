@@ -1,7 +1,32 @@
 use super::*;
+use crate::error::ErrorKind;
+use crate::grid::GridKind;
+use crate::zone::ZoneGeometry;
 
 fn sq(x0: f64, y0: f64, x1: f64, y1: f64) -> Vec<Vec<(f64, f64)>> {
     vec![vec![(x0, y0), (x1, y0), (x1, y1), (x0, y1), (x0, y0)]]
+}
+
+/// Exact coverage over `[c0, c0 + w) × [r0, r0 + h)` for pixel-space geometry.
+fn rasterize(
+    polys: &[Vec<Vec<(f64, f64)>>],
+    lines: &[Vec<(f64, f64)>],
+    pts: &[(f64, f64)],
+    (c0, r0, w, h): (usize, usize, usize, usize),
+) -> Vec<f64> {
+    try_rasterize_exact_coverage(polys, lines, pts, c0, r0, w, h).unwrap()
+}
+
+fn polys_only(polys: &[Vec<Vec<(f64, f64)>>], window: (usize, usize, usize, usize)) -> Vec<f64> {
+    rasterize(polys, &[], &[], window)
+}
+
+fn zone_square(x0: f64, y0: f64, x1: f64, y1: f64) -> ZoneGeometry {
+    ZoneGeometry::Polygon(vec![vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0]]])
+}
+
+fn mask(geom: &ZoneGeometry) -> PolygonMask {
+    PolygonMask::from_geometry(geom).unwrap()
 }
 
 #[test]
@@ -22,17 +47,14 @@ fn far_line_endpoints_preserve_whole_pixel_lengths() {
     let a = (0.0, 0.5);
     let b = (2.0_f64.powi(50), 0.5);
     for line in [vec![a, b], vec![b, a]] {
-        assert_eq!(
-            rasterize_exact_coverage(&[], &[line], &[], 0, 0, 4, 1),
-            [1.0; 4]
-        );
+        assert_eq!(rasterize(&[], &[line], &[], (0, 0, 4, 1)), [1.0; 4]);
     }
 }
 
 #[test]
 fn clipping_keeps_exact_diagonal_on_grid_corners() {
     let line = vec![(-2.0, -2.0), (2.5, 2.5)];
-    let cov = rasterize_exact_coverage(&[], &[line], &[], 0, 0, 2, 2);
+    let cov = rasterize(&[], &[line], &[], (0, 0, 2, 2));
     assert_eq!(cov, [2.0_f64.sqrt(), 0.0, 0.0, 2.0_f64.sqrt()]);
 }
 
@@ -60,28 +82,81 @@ fn translated_unit_cell_keeps_its_orientation_and_coverage() {
         let a = origin as f64;
         let poly = sq(a, a, a + 1.0, a + 1.0);
         assert_eq!(ring_area_px(&poly[0]), 1.0);
-        assert_eq!(
-            rasterize_exact_coverage(&[poly], &[], &[], origin, origin, 1, 1),
-            [1.0]
-        );
+        assert_eq!(polys_only(&[poly], (origin, origin, 1, 1)), [1.0]);
     }
 }
 
-#[cfg(feature = "json")]
 #[test]
-fn rotated_ifd_longitude_wrap_reaches_bottom_row() {
-    let ifd = test_ifd(2, 2, Affine2D::from_gdal([178.0, 0.1, 2.0, 2.0, 0.0, -1.0]));
-    let pm = mask_from_geom("Point", serde_json::json!([-178.95, 0.5]));
-    let window = project_mask_to_grid(&pm, &ifd, true).unwrap();
-    let (x, y) = window.pts_px[0];
+fn coverage_rasterize_public_api_matches_internal_rasterizer() {
+    // Square [0.5, 2.5] x [1, 3] with a hole [1, 2] x [1.5, 2.5], a line and a point.
+    let outer = vec![[0.5, 1.0], [2.5, 1.0], [2.5, 3.0], [0.5, 3.0]];
+    let hole = vec![[1.0, 1.5], [2.0, 1.5], [2.0, 2.5], [1.0, 2.5]];
+    let window = Window::new(0, 0, 4, 4);
+    let cov = Coverage::rasterize(&[vec![outer.clone(), hole.clone()]], &[], &[], window).unwrap();
+    assert_eq!(cov.window(), window);
+    assert_eq!(cov.at(0, 1), 0.5);
+    assert!((cov.sum() - 3.0).abs() < 1e-12, "{}", cov.sum());
+    let tuples = |r: &Vec<[f64; 2]>| r.iter().map(|&[x, y]| (x, y)).collect::<Vec<_>>();
+    let internal = polys_only(&[vec![tuples(&outer), tuples(&hole)]], (0, 0, 4, 4));
+    assert_eq!(cov.as_slice(), &internal[..]);
+
+    // Lines alone accumulate length; points alone count.
+    let lp = Coverage::rasterize(
+        &[],
+        &[vec![[0.0, 0.5], [4.0, 0.5]]],
+        &[],
+        Window::new(0, 0, 4, 1),
+    )
+    .unwrap();
+    assert_eq!(lp.into_vec(), [1.0; 4]);
+    let pts = Coverage::rasterize(
+        &[],
+        &[],
+        &[[1.5, 0.5], [1.25, 0.75]],
+        Window::new(0, 0, 4, 1),
+    )
+    .unwrap();
+    assert_eq!(pts.as_slice(), [0.0, 2.0, 0.0, 0.0]);
+
+    // Externally computed coverage is validated.
+    assert!(Coverage::new(Window::new(0, 0, 2, 1), vec![0.5, 1.0]).is_ok());
+    assert!(matches!(
+        Coverage::new(Window::new(0, 0, 2, 1), vec![0.5]),
+        Err(Error::LengthMismatch {
+            expected: 2,
+            actual: 1,
+            ..
+        })
+    ));
+    assert!(matches!(
+        Coverage::new(Window::new(0, 0, 2, 1), vec![0.5, f64::NAN]),
+        Err(Error::InvalidMeasure { .. })
+    ));
+}
+
+#[test]
+fn rotated_grid_longitude_wrap_reaches_bottom_row() {
+    // Longitude spans [178, 182.2] over the rotated grid's corners; -178.95° wraps to 181.05°.
+    let grid = Grid::new(
+        Affine2D::from_gdal([178.0, 0.1, 2.0, 2.0, 0.0, -1.0]),
+        2,
+        2,
+        GridKind::Geographic,
+    )
+    .unwrap();
+    let pm = mask(&ZoneGeometry::Point([-178.95, 0.5]))
+        .project(&grid)
+        .unwrap();
+    let (x, y) = pm.pts_px[0];
     assert!((x - 0.5).abs() < 1e-10 && (y - 1.5).abs() < 1e-10);
-    assert_eq!((window.c0, window.c1, window.r0, window.r1), (0, 2, 1, 2));
+    assert_eq!(pm.window(), Some(Window::new(0, 1, 2, 1)));
+    assert_eq!(pm.kind(), Some(GeomKind::Point));
 }
 
 #[test]
 fn union_area_counts_overlap_once_inside_the_window() {
     let polys = vec![sq(1.0, 1.0, 6.0, 6.0), sq(4.0, 4.0, 9.0, 9.0)];
-    let cov = rasterize_exact_coverage(&polys, &[], &[], 0, 0, 10, 10);
+    let cov = polys_only(&polys, (0, 0, 10, 10));
     let parts = polygon_total_area_px(&polys);
     assert_eq!(parts, 50.0);
     let union = polygon_union_area_px(&polys, parts, None, Some(&cov), 0, 0, 10, 10);
@@ -95,7 +170,7 @@ fn union_area_counts_overlap_once_inside_the_window() {
 fn union_area_counts_overlap_once_outside_the_window() {
     // Two identical 20x10 parts over a 10x10 window: the union is 200, not 400 or 300.
     let polys = vec![sq(0.0, 0.0, 20.0, 10.0), sq(0.0, 0.0, 20.0, 10.0)];
-    let cov = rasterize_exact_coverage(&polys, &[], &[], 0, 0, 10, 10);
+    let cov = polys_only(&polys, (0, 0, 10, 10));
     let union = polygon_union_area_px(
         &polys,
         polygon_total_area_px(&polys),
@@ -116,7 +191,7 @@ fn bounded_union_burn_matches_full_grid_at_fractional_edges() {
             vec![vec![(0.25, 0.5), (w as f64 - 0.75, 1.25), (3.75, h as f64)]],
             sq(1.25, 0.25, w as f64 - 1.5, 1.75),
         ];
-        let full = rasterize_exact_coverage(&polys, &[], &[], 0, 0, w, h);
+        let full = polys_only(&polys, (0, 0, w, h));
         let expected: f64 = full.iter().sum();
         assert!((sum_union_coverage(&polys, w, h) - expected).abs() < 1e-9);
     }
@@ -219,19 +294,62 @@ fn union_area_bounds_copies_for_a_multi_turn_part() {
 }
 
 #[test]
+fn projected_mask_area_px_folds_parts_a_turn_apart() {
+    // The same ground written as [-20, -10]° and [340, 350]° on a 0..360° grid: the union is
+    // one part's area, and both parts land on the same columns.
+    let grid = Grid::from_bbox([0.0, -90.0, 360.0, 90.0], 360, 180, GridKind::Geographic).unwrap();
+    let geom = ZoneGeometry::MultiPolygon(vec![
+        vec![vec![
+            [-20.0, 10.0],
+            [-10.0, 10.0],
+            [-10.0, 20.0],
+            [-20.0, 20.0],
+        ]],
+        vec![vec![
+            [340.0, 10.0],
+            [350.0, 10.0],
+            [350.0, 20.0],
+            [340.0, 20.0],
+        ]],
+    ]);
+    let pm = mask(&geom).project(&grid).unwrap();
+    assert_eq!(pm.window(), Some(Window::new(340, 70, 10, 10)));
+    assert!((pm.area_px() - 100.0).abs() < 1e-9, "{}", pm.area_px());
+    // Coverage combines the two copies by capped addition.
+    let cov = pm.coverage().unwrap();
+    assert!(cov.as_slice().iter().all(|&v| v == 1.0));
+    assert!(!pm.clipped_outside());
+
+    // The same geometry on a planar grid is measured as written.
+    let planar = Grid::from_bbox([0.0, -90.0, 360.0, 90.0], 360, 180, GridKind::Planar).unwrap();
+    let pm = mask(&geom).project(&planar).unwrap();
+    assert!((pm.area_px() - 200.0).abs() < 1e-9, "{}", pm.area_px());
+    assert!(pm.clipped_outside());
+}
+
+#[test]
 fn lon_period_px_needs_a_geographic_unrotated_grid() {
-    let aff = |a: f64, b: f64| Affine2D {
-        a,
-        b,
-        c: 0.0,
-        d: 0.0,
-        e: -1.0,
-        f: 0.0,
+    let grid = |a: f64, b: f64, kind: GridKind| {
+        let affine = Affine2D {
+            a,
+            b,
+            c: 0.0,
+            d: 0.0,
+            e: -1.0,
+            f: 0.0,
+        };
+        Grid::new(affine, 4, 4, kind).unwrap()
     };
-    assert_eq!(lon_period_px(&aff(0.5, 0.0), true), Some(720.0));
-    assert_eq!(lon_period_px(&aff(-0.5, 0.0), true), Some(720.0));
-    assert_eq!(lon_period_px(&aff(0.5, 0.0), false), None);
-    assert_eq!(lon_period_px(&aff(0.5, 0.1), true), None);
+    assert_eq!(
+        grid(0.5, 0.0, GridKind::Geographic).lon_period_px(),
+        Some(720.0)
+    );
+    assert_eq!(
+        grid(-0.5, 0.0, GridKind::Geographic).lon_period_px(),
+        Some(720.0)
+    );
+    assert_eq!(grid(0.5, 0.0, GridKind::Planar).lon_period_px(), None);
+    assert_eq!(grid(0.5, 0.1, GridKind::Geographic).lon_period_px(), None);
 }
 
 #[test]
@@ -242,24 +360,22 @@ fn planar_parts_keep_one_unshifted_copy_per_part() {
     let mut planar = PlanarParts::new(3, None);
     // Straddling part: shifts [0, 360]; the unshifted copy is reused.
     planar.add(
-        &[0.0, 360.0],
-        &[a.clone(), a360.clone()],
+        &[(0.0, a.clone()), (360.0, a360.clone())],
         |_| unreachable!(),
     );
     // Same part again: an identical copy, so the union counts it once.
-    planar.add(&[0.0, 360.0], &[a.clone(), a360], |_| unreachable!());
-    // Part only reachable shifted: projected again without the shift.
-    planar.add(&[360.0], &[w360], |s| {
-        assert_eq!(s, 0.0);
-        sq(-20.0, 0.0, -10.0, 10.0)
-    });
+    planar.add(&[(0.0, a.clone()), (360.0, a360)], |_| unreachable!());
+    // Part only reachable shifted: its single copy is already in the raster's longitude frame
+    // and is kept as is.
+    planar.add(&[(360.0, w360.clone())], |_| unreachable!());
     assert_eq!(planar.polys_px.len(), 3);
+    assert_eq!(planar.polys_px[2], w360);
     assert!(!planar.coverage_matches());
     let union = polygon_union_area_px(&planar.polys_px, 500.0, None, None, 0, 0, 10, 10);
     assert!((union - 300.0).abs() < 1e-9, "{union}");
 
     let mut single = PlanarParts::new(1, None);
-    single.add(&[0.0], &[a], |_| unreachable!());
+    single.add(&[(0.0, a)], |_| unreachable!());
     assert!(single.polys_px.is_empty());
     assert!(single.coverage_matches());
 }
@@ -271,13 +387,33 @@ fn planar_parts_align_mixed_periodic_longitude_frames() {
     // 100 px², not 200 px².
     let footprint = sq(340.0, 10.0, 350.0, 20.0);
     let mut planar = PlanarParts::new(2, None);
-    planar.add(&[360.0], std::slice::from_ref(&footprint), |_| {
+    planar.add(&[(360.0, footprint.clone())], |_| {
         sq(-20.0, 10.0, -10.0, 20.0)
     });
-    planar.add(&[0.0], &[footprint], |_| unreachable!());
+    planar.add(&[(0.0, footprint)], |_| unreachable!());
     assert_eq!(planar.polys_px.len(), 2);
     let union = polygon_union_area_px(&planar.polys_px, 200.0, None, None, 340, 10, 350, 20);
     assert!((union - 100.0).abs() < 1e-9, "expected 100.0, got {union}");
+}
+
+#[test]
+fn planar_parts_without_an_unshifted_copy_project_one() {
+    let a = sq(0.0, 0.0, 10.0, 10.0);
+    let b = sq(360.0, 0.0, 370.0, 10.0);
+    // Several copies, none unshifted: the part is projected without a shift.
+    let mut planar = PlanarParts::new(2, None);
+    planar.add(&[(360.0, b.clone()), (720.0, b)], |s| {
+        assert_eq!(s, 0.0);
+        a.clone()
+    });
+    assert_eq!(planar.polys_px, std::slice::from_ref(&a));
+    // No copies at all: also projected.
+    planar.add(&[], |s| {
+        assert_eq!(s, 0.0);
+        a.clone()
+    });
+    assert_eq!(planar.polys_px.len(), 2);
+    assert!(!planar.coverage_matches());
 }
 
 fn web_mercator_xy(lon_deg: f64, lat_deg: f64) -> (f64, f64) {
@@ -290,16 +426,8 @@ fn web_mercator_xy(lon_deg: f64, lat_deg: f64) -> (f64, f64) {
     )
 }
 
-fn test_ifd(width: u32, height: u32, p2c: Affine2D) -> GridDesc {
-    GridDesc {
-        width,
-        height,
-        pixel_to_crs: p2c,
-    }
-}
-
 #[test]
-fn ring_lon_shifts_matches_cog_grids() {
+fn lon_shifts_match_cog_grids() {
     // 0..360 geographic raster (1° pixels)
     let p2c_0_360 = Affine2D {
         a: 1.0,
@@ -309,7 +437,8 @@ fn ring_lon_shifts_matches_cog_grids() {
         e: -1.0,
         f: 90.0,
     };
-    let ifd_0_360 = test_ifd(360, 180, p2c_0_360);
+    let grid_0_360 = Grid::new(p2c_0_360, 360, 180, GridKind::Geographic).unwrap();
+    let proj_0_360 = GridProjector::new(&grid_0_360, None);
 
     let west_ring = [
         (-120.0, 30.0),
@@ -318,11 +447,11 @@ fn ring_lon_shifts_matches_cog_grids() {
         (-120.0, 40.0),
         (-120.0, 30.0),
     ];
-    assert_eq!(ring_lon_shifts(&west_ring, (0.0, 360.0)), vec![360.0]);
     assert_eq!(
-        geo_ring_lon_shifts(&west_ring, &ifd_0_360, true),
+        ring_lon_shifts_tol(&west_ring, (0.0, 360.0), 0.0),
         vec![360.0]
     );
+    assert_eq!(proj_0_360.lon_shifts(&west_ring), vec![360.0]);
 
     let prime_meridian_ring = [
         (-10.0, 10.0),
@@ -332,11 +461,11 @@ fn ring_lon_shifts_matches_cog_grids() {
         (-10.0, 10.0),
     ];
     assert_eq!(
-        ring_lon_shifts(&prime_meridian_ring, (0.0, 360.0)),
+        ring_lon_shifts_tol(&prime_meridian_ring, (0.0, 360.0), 0.0),
         vec![0.0, 360.0]
     );
     assert_eq!(
-        geo_ring_lon_shifts(&prime_meridian_ring, &ifd_0_360, true),
+        proj_0_360.lon_shifts(&prime_meridian_ring),
         vec![0.0, 360.0]
     );
 
@@ -349,13 +478,54 @@ fn ring_lon_shifts_matches_cog_grids() {
         e: -1000.0,
         f: 100_000.0,
     };
-    let ifd_merc = test_ifd(200, 200, p2c_merc);
-    assert_eq!(geo_ring_lon_shifts(&west_ring, &ifd_merc, false), vec![0.0]);
+    let grid_merc = Grid::new(p2c_merc, 200, 200, GridKind::Planar).unwrap();
+    assert_eq!(
+        GridProjector::new(&grid_merc, None).lon_shifts(&west_ring),
+        vec![0.0]
+    );
 }
 
 #[test]
-fn densify_ring_lonlat_with_matches_cog_grids() {
-    // 1. Projected Web Mercator grid (densify_lonlat = true)
+fn antimeridian_rule_uses_a_half_pixel_tolerance() {
+    // A pixel-centred global grid spanning [-180.125, 179.875] with 0.25° pixels.
+    let grid = Grid::from_bbox(
+        [-180.125, -90.0, 179.875, 90.0],
+        1440,
+        720,
+        GridKind::Geographic,
+    )
+    .unwrap();
+    let proj = GridProjector::new(&grid, None);
+    // A ring touching the seam at +180 is within half a pixel of the grid's east edge and is
+    // also replicated at -360, where it reaches the west edge.
+    let east = [(179.9, 0.0), (180.0, 0.0), (180.0, 1.0), (179.9, 1.0)];
+    assert_eq!(proj.lon_shifts(&east), vec![0.0, -360.0]);
+    // Strict overlap alone (no tolerance) drops the unshifted copy, which only touches the
+    // grid's east edge within the tolerance.
+    assert_eq!(
+        ring_lon_shifts_tol(&east, grid.lon_span().unwrap(), 0.0),
+        vec![-360.0]
+    );
+    // Points wrap into the span.
+    let (c, _) = proj.point_to_pixel(-179.0 + 360.0, 0.5).unwrap();
+    assert!((c - 4.5).abs() < 1e-9, "{c}");
+    // Planar grids never shift.
+    let planar = Grid::from_bbox(
+        [-180.125, -90.0, 179.875, 90.0],
+        1440,
+        720,
+        GridKind::Planar,
+    )
+    .unwrap();
+    let pp = GridProjector::new(&planar, None);
+    assert_eq!(pp.lon_shifts(&east), vec![0.0]);
+    let (c, _) = pp.point_to_pixel(181.0, 0.5).unwrap();
+    assert!((c - 1444.5).abs() < 1e-9, "{c}");
+}
+
+#[test]
+fn densify_target_with_transform_matches_cog_grids() {
+    // 1. Projected Web Mercator grid: straight lon/lat edges are densified in grid space.
     let p2c_merc = Affine2D {
         a: 1000.0,
         b: 0.0,
@@ -364,84 +534,93 @@ fn densify_ring_lonlat_with_matches_cog_grids() {
         e: -1000.0,
         f: 6_000_000.0,
     };
-    let c2p_merc = p2c_merc.invert().unwrap();
-    let ring_merc = [
-        (0.5, 45.0),
-        (1.0, 45.0),
-        (1.0, 45.5),
-        (0.5, 45.5),
-        (0.5, 45.0),
+    let grid = Grid::new(p2c_merc, 200, 200, GridKind::Planar).unwrap();
+    let merc = |lon: f64, lat: f64| Some(web_mercator_xy(lon, lat));
+    let proj = GridProjector::new(&grid, Some(&merc));
+    assert!(proj.has_transform());
+    let ring = [
+        [0.5, 45.0],
+        [1.0, 45.0],
+        [1.0, 45.5],
+        [0.5, 45.5],
+        [0.5, 45.0],
     ];
-    let closure_pts = densify_ring_lonlat_with(&ring_merc, true, ring_merc.len(), |lon, lat| {
-        let (sx, sy) = web_mercator_xy(lon, lat);
-        Some(c2p_merc.forward(sx, sy))
-    });
+    let densified = proj.densify_target(&ring, true);
     assert!(
-        closure_pts.len() > ring_merc.len(),
+        densified.len() > ring.len(),
         "projected ring should be densified"
     );
-    assert_eq!(
-        closure_pts.len(),
-        densify_ring_lonlat_with(&ring_merc, true, 2, |_, _| Some((0.0, 0.0))).len()
-    );
-    let undensified = densify_ring_lonlat_with(&ring_merc, false, ring_merc.len(), |lon, lat| {
-        let (sx, sy) = web_mercator_xy(lon, lat);
-        Some(c2p_merc.forward(sx, sy))
-    });
-    assert_eq!(undensified.len(), ring_merc.len());
-    assert_eq!(closure_pts.first(), undensified.first());
+    let first = web_mercator_xy(0.5, 45.0);
+    assert_eq!(densified.first(), Some(&first));
+    assert_eq!(densified.last(), Some(&first));
 
-    // 2. Returning None from project_lonlat emits (NaN, NaN)
-    let out_none = densify_ring_lonlat_with(&[(0.0, 0.0), (1.0, 0.0)], false, 2, |lon, _| {
-        if lon > 0.5 {
-            None
-        } else {
-            Some((1.0 + 1e-9, 2.0 - 1e-9))
-        }
-    });
-    assert_eq!(out_none[0], (1.0, 2.0));
-    assert!(out_none[1].0.is_nan() && out_none[1].1.is_nan());
+    // Without a transform the path is passed through unchanged.
+    let plain = GridProjector::new(&grid, None).densify_target(&ring, true);
+    assert_eq!(plain.len(), ring.len());
+    assert_eq!(plain[1], (1.0, 45.0));
+
+    // An open ring is closed by the densified walk; a line is not.
+    let open = &ring[..4];
+    let closed = proj.densify_target(open, true);
+    assert_eq!(closed.last(), Some(&first));
+    let line = proj.densify_target(open, false);
+    assert_eq!(line.last(), Some(&web_mercator_xy(0.5, 45.5)));
+
+    // 2. Vertices the transform rejects are dropped rather than emitted as NaN.
+    let half = |lon: f64, lat: f64| (lon <= 0.5).then_some((lon, lat));
+    let out =
+        GridProjector::new(&grid, Some(&half)).densify_target(&[[0.0, 0.0], [1.0, 0.0]], false);
+    assert_eq!(out, [(0.0, 0.0)]);
+
+    // 3. Snapping moves near-integer pixel coordinates onto the grid.
+    let unit = Grid::new(
+        Affine2D::from_gdal([0.0, 1.0, 0.0, 0.0, 0.0, 1.0]),
+        4,
+        4,
+        GridKind::Planar,
+    )
+    .unwrap();
+    let up = GridProjector::new(&unit, None);
+    let pts = [(1.0 + 1e-9, 2.0 - 1e-9), (1.25, 2.5)];
+    assert_eq!(
+        up.project_to_pixels(&pts, 0.0, true),
+        [(1.0, 2.0), (1.25, 2.5)]
+    );
+    assert_eq!(up.project_to_pixels(&pts, 0.0, false), pts);
 }
 
-#[cfg(feature = "json")]
 #[test]
 fn rasterize_all_touched_empty_oob_hole_and_bitset_parity() {
     let bbox = [0.0, 0.0, 10.0, 10.0];
+    let grid = |w, h| Grid::from_bbox(bbox, w, h, GridKind::Geographic).unwrap();
 
-    // 1. Empty mask & zero dimensions
+    // 1. Empty mask; zero-sized grids cannot be built.
     let empty = PolygonMask::empty();
     assert_eq!(
-        empty.rasterize_all_touched(4, 4, bbox, true),
+        empty.rasterize_all_touched(&grid(4, 4)).unwrap(),
         vec![false; 16]
     );
-    assert_eq!(empty.rasterize_all_touched_bits(4, 4, bbox, true).1, 0);
-    assert!(empty.rasterize_all_touched(0, 4, bbox, true).is_empty());
-    assert!(empty.rasterize_all_touched(4, 0, bbox, true).is_empty());
+    assert_eq!(empty.rasterize_all_touched_bits(&grid(4, 4)).unwrap().1, 0);
+    assert!(Grid::from_bbox(bbox, 0, 4, GridKind::Geographic).is_err());
+    assert!(Grid::from_bbox(bbox, 4, 0, GridKind::Geographic).is_err());
 
     // 2. Out-of-bounds polygon leaves mask all false
-    let (oob, _) = PolygonMask::from_geojson(&serde_json::json!({
-        "type": "Polygon",
-        "coordinates": [[[20.0, 20.0], [25.0, 20.0], [25.0, 25.0], [20.0, 25.0], [20.0, 20.0]]]
-    }))
-    .unwrap();
+    let oob = mask(&zone_square(20.0, 20.0, 25.0, 25.0));
     assert!(
-        oob.rasterize_all_touched(10, 10, bbox, true)
+        oob.rasterize_all_touched(&grid(10, 10))
+            .unwrap()
             .iter()
             .all(|&b| !b)
     );
-    assert_eq!(oob.rasterize_all_touched_bits(10, 10, bbox, true).1, 0);
+    assert_eq!(oob.rasterize_all_touched_bits(&grid(10, 10)).unwrap().1, 0);
 
     // 3. Multi-ring polygon with hole: hole center is false, bitset matches bool mask bit-for-bit
-    let (donut, _) = PolygonMask::from_geojson(&serde_json::json!({
-        "type": "Polygon",
-        "coordinates": [
-            [[1.0, 1.0], [9.0, 1.0], [9.0, 9.0], [1.0, 9.0], [1.0, 1.0]],
-            [[3.0, 3.0], [7.0, 3.0], [7.0, 7.0], [3.0, 7.0], [3.0, 3.0]]
-        ]
-    }))
-    .unwrap();
-    let bools = donut.rasterize_all_touched(10, 10, bbox, true);
-    let (bits, covered) = donut.rasterize_all_touched_bits(10, 10, bbox, true);
+    let donut = mask(&ZoneGeometry::Polygon(vec![
+        vec![[1.0, 1.0], [9.0, 1.0], [9.0, 9.0], [1.0, 9.0], [1.0, 1.0]],
+        vec![[3.0, 3.0], [7.0, 3.0], [7.0, 7.0], [3.0, 7.0], [3.0, 3.0]],
+    ]));
+    let bools = donut.rasterize_all_touched(&grid(10, 10)).unwrap();
+    let (bits, covered) = donut.rasterize_all_touched_bits(&grid(10, 10)).unwrap();
     // Center pixel (5, 5) is strictly inside the hole [3..7]x[3..7]
     assert!(!bools[5 * 10 + 5]);
     // Outer ring pixel (2, 2) is inside the donut
@@ -453,14 +632,6 @@ fn rasterize_all_touched_empty_oob_hole_and_bitset_parity() {
     }
 }
 
-#[cfg(feature = "json")]
-fn mask_from_geom(gtype: &str, coords: serde_json::Value) -> PolygonMask {
-    PolygonMask::from_geojson(&serde_json::json!({ "type": gtype, "coordinates": coords }))
-        .unwrap()
-        .0
-}
-
-#[cfg(feature = "json")]
 fn touched_cells(mask: &[bool], width: usize) -> Vec<(usize, usize)> {
     mask.iter()
         .enumerate()
@@ -468,13 +639,13 @@ fn touched_cells(mask: &[bool], width: usize) -> Vec<(usize, usize)> {
         .collect()
 }
 
-#[cfg(feature = "json")]
 #[test]
 fn rasterize_all_touched_wraps_antimeridian_lines_and_points() {
     // [0, 360] geographic grid covering longitudes 200..260 (equivalent to -160..-100).
-    let bbox_360 = [200.0, 20.0, 260.0, 50.0];
-    let pt = mask_from_geom("Point", serde_json::json!([-120.0, 35.0]));
-    let pt_mask = pt.rasterize_all_touched(60, 30, bbox_360, true);
+    let grid_360 =
+        Grid::from_bbox([200.0, 20.0, 260.0, 50.0], 60, 30, GridKind::Geographic).unwrap();
+    let pt = mask(&ZoneGeometry::Point([-120.0, 35.0]));
+    let pt_mask = pt.rasterize_all_touched(&grid_360).unwrap();
     // lon=-120 + 360 = 240 => col 40; lat=35 => row 15
     assert!(
         pt_mask[15 * 60 + 40],
@@ -483,21 +654,25 @@ fn rasterize_all_touched_wraps_antimeridian_lines_and_points() {
     assert_eq!(pt_mask.iter().filter(|&&b| b).count(), 1);
 
     // Full-period [0, 360] grid: point at 0° must burn only col 0 (not both col 0 and col 359).
-    let prime_pt = mask_from_geom("Point", serde_json::json!([0.0, 0.0]));
-    let full_mask = prime_pt.rasterize_all_touched(360, 180, [0.0, -90.0, 360.0, 90.0], true);
+    let prime_pt = mask(&ZoneGeometry::Point([0.0, 0.0]));
+    let full = Grid::from_bbox([0.0, -90.0, 360.0, 90.0], 360, 180, GridKind::Geographic).unwrap();
+    let full_mask = prime_pt.rasterize_all_touched(&full).unwrap();
     assert_eq!(touched_cells(&full_mask, 360), vec![(0, 90)]);
 
     // Horizontal line at lat=35.5° (row 14) from -150° to -110° => cols 10..=50.
-    let line = mask_from_geom(
-        "LineString",
-        serde_json::json!([[-150.0, 35.5], [-110.0, 35.5]]),
-    );
-    let line_mask = line.rasterize_all_touched(60, 30, bbox_360, true);
+    let line = mask(&ZoneGeometry::LineString(vec![
+        [-150.0, 35.5],
+        [-110.0, 35.5],
+    ]));
+    let line_mask = line.rasterize_all_touched(&grid_360).unwrap();
     let expected: Vec<(usize, usize)> = (10..=50).map(|c| (c, 14)).collect();
     assert_eq!(touched_cells(&line_mask, 60), expected);
+
+    // The same line on a planar grid is not wrapped and misses it.
+    let planar = Grid::from_bbox([200.0, 20.0, 260.0, 50.0], 60, 30, GridKind::Planar).unwrap();
+    assert!(touched_cells(&line.rasterize_all_touched(&planar).unwrap(), 60).is_empty());
 }
 
-#[cfg(feature = "json")]
 #[test]
 fn rasterize_all_touched_densifies_curved_crs_lines() {
     // Constant-latitude parallel (lat=70°, lon=-30..30) in a spherical north polar stereographic
@@ -514,14 +689,11 @@ fn rasterize_all_touched_densifies_curved_crs_lines() {
     let max_x = x0.max(x1).max(xm) + 50_000.0;
     let min_y = y0.min(y1).min(ym) - 50_000.0;
     let max_y = y0.max(y1).max(ym) + 50_000.0;
-    let (w, h) = (128, 128);
-    let polar_bbox = [min_x, min_y, max_x, max_y];
-    let arc = mask_from_geom(
-        "LineString",
-        serde_json::json!([[-30.0, 70.0], [30.0, 70.0]]),
-    );
-    let arc_mask = arc.rasterize_all_touched_with(w, h, polar_bbox, false, polar);
-    let proj = GridProjector::from_bbox(polar_bbox, w, h, false, None).unwrap();
+    let w = 128;
+    let grid = Grid::from_bbox([min_x, min_y, max_x, max_y], 128, 128, GridKind::Planar).unwrap();
+    let arc = mask(&ZoneGeometry::LineString(vec![[-30.0, 70.0], [30.0, 70.0]]));
+    let arc_mask = arc.rasterize_all_touched_with(&grid, polar).unwrap();
+    let proj = GridProjector::new(&grid, None);
     let (mc, mr) = proj.target_to_pixel(xm, ym);
     let (cc, cr) = (mc.floor() as usize, mr.floor() as usize);
     assert!(
@@ -538,14 +710,18 @@ fn hostile_window_is_rejected_before_allocation() {
     let huge = u32::MAX as usize;
     let err = try_rasterize_exact_coverage(&poly, &[], &[], 0, 0, huge, huge).unwrap_err();
     assert!(matches!(err, Error::WindowTooLarge { .. }), "{err:?}");
-    assert_eq!(err.kind(), crate::ErrorKind::LimitExceeded);
+    assert_eq!(err.kind(), ErrorKind::LimitExceeded);
 
     // `usize` overflow of `win_w * win_h` is an error, not a wrap or a panic.
     let err = try_rasterize_exact_coverage(&poly, &[], &[], 0, 0, usize::MAX, 2).unwrap_err();
     assert!(matches!(err, Error::WindowTooLarge { .. }), "{err:?}");
 
-    // The infallible entry point returns an empty plane instead of allocating.
-    assert!(rasterize_exact_coverage(&poly, &[], &[], 0, 0, huge, huge).is_empty());
+    // The public entry point rejects the window the same way instead of allocating.
+    let square = vec![vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]];
+    let err = Coverage::rasterize(&[square], &[], &[], Window::new(0, 0, huge, huge)).unwrap_err();
+    assert!(matches!(err, Error::WindowTooLarge { .. }), "{err:?}");
+    let err = Coverage::new(Window::new(0, 0, usize::MAX, 2), Vec::new()).unwrap_err();
+    assert!(matches!(err, Error::WindowTooLarge { .. }), "{err:?}");
 }
 
 #[test]
@@ -553,7 +729,8 @@ fn window_origin_overflow_is_rejected() {
     let poly = vec![sq(0.0, 0.0, 1.0, 1.0)];
     for (c0, r0) in [(usize::MAX, 0), (0, usize::MAX), (usize::MAX - 2, 0)] {
         let err = try_rasterize_exact_coverage(&poly, &[], &[], c0, r0, 4, 4).unwrap_err();
-        assert!(matches!(err, Error::BadRequest(_)), "{err:?}");
+        assert!(matches!(err, Error::InvalidInput(_)), "{err:?}");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
     }
     // Lines/points into a caller buffer: a hostile window is a no-op, not a panic.
     let mut cov = vec![0.0; 16];
@@ -583,6 +760,37 @@ fn custom_cell_limit_is_honoured() {
             max_cells: 16
         }
     ));
+
+    // The same cap through the public API and a projected mask.
+    let square = vec![vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]];
+    assert!(
+        Coverage::rasterize_with_limit(
+            std::slice::from_ref(&square),
+            &[],
+            &[],
+            Window::new(0, 0, 4, 4),
+            16
+        )
+        .is_ok()
+    );
+    assert!(matches!(
+        Coverage::rasterize_with_limit(&[square], &[], &[], Window::new(0, 0, 4, 5), 16),
+        Err(Error::WindowTooLarge { max_cells: 16, .. })
+    ));
+    let grid = Grid::from_bbox([0.0, 0.0, 8.0, 8.0], 8, 8, GridKind::Planar).unwrap();
+    let pm = mask(&zone_square(0.0, 0.0, 5.0, 4.0))
+        .project(&grid)
+        .unwrap();
+    assert_eq!(pm.window(), Some(Window::new(0, 4, 5, 4)));
+    assert!(matches!(
+        pm.coverage_with_limit(16),
+        Err(Error::WindowTooLarge {
+            width: 5,
+            height: 4,
+            max_cells: 16
+        })
+    ));
+    assert_eq!(pm.coverage_with_limit(20).unwrap().sum(), 20.0);
 }
 
 #[test]
@@ -597,17 +805,6 @@ fn geodesic_line_lengths_reject_hostile_window() {
         |x, y| (x, y),
     );
     assert!(matches!(res, Err(Error::WindowTooLarge { .. })));
-}
-
-#[test]
-fn all_touched_mask_with_overflowing_dims_is_empty() {
-    let geom =
-        crate::ZoneGeometry::Polygon(vec![vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 0.0]]]);
-    let (pm, _) = PolygonMask::from_zone_geometry(&geom).unwrap();
-    assert!(
-        pm.rasterize_all_touched(usize::MAX, 2, [0.0, 0.0, 1.0, 1.0], false)
-            .is_empty()
-    );
 }
 
 #[test]
@@ -637,7 +834,7 @@ fn tiled_coverage_matches_whole_window() {
     ]];
     let polys = vec![poly];
     let (c0, r0, w, h) = (1, 0, 37, 31);
-    let whole = rasterize_exact_coverage(&polys, &[], &[], c0, r0, w, h);
+    let whole = polys_only(&polys, (c0, r0, w, h));
     let mut stitched = vec![f64::NAN; w * h];
     for_each_polygon_coverage_tile(&polys, (c0, r0, w, h), 50, |tc0, tr0, tw, th, cov| {
         assert!(tw * th <= 50);
@@ -659,11 +856,11 @@ fn tiny_polygon_keeps_exact_coverage_in_serial_and_threaded_paths() {
     let poly = vec![sq(2.25, 3.5, 2.25 + side, 3.5 + side)];
 
     // Serial: small window.
-    let serial = rasterize_exact_coverage(&poly, &[], &[], 0, 0, 8, 8);
+    let serial = polys_only(&poly, (0, 0, 8, 8));
     // Threaded: window large enough to take the multi-threaded scanline path.
     let (w, h) = (256, 256);
     assert!(w * h >= THREADED_SCAN_MIN_CELLS && h >= THREADED_SCAN_MIN_ROWS);
-    let threaded = rasterize_exact_coverage(&poly, &[], &[], 0, 0, w, h);
+    let threaded = polys_only(&poly, (0, 0, w, h));
 
     let s = serial[3 * 8 + 2];
     let t = threaded[3 * w + 2];
@@ -685,10 +882,10 @@ fn serial_and_threaded_scans_agree_on_a_large_window() {
     ]];
     let polys = vec![poly];
     let (w, h) = (256, 256);
-    let threaded = rasterize_exact_coverage(&polys, &[], &[], 0, 0, w, h);
+    let threaded = polys_only(&polys, (0, 0, w, h));
     // Rows rasterized one at a time never take the threaded path.
     for row in [0usize, 1, 17, 100, 199, 240, 255] {
-        let serial_row = rasterize_exact_coverage(&polys, &[], &[], 0, row, w, 1);
+        let serial_row = polys_only(&polys, (0, row, w, 1));
         assert_eq!(
             &threaded[row * w..(row + 1) * w],
             &serial_row[..],
@@ -700,7 +897,7 @@ fn serial_and_threaded_scans_agree_on_a_large_window() {
 // ---- Issue #1 regressions: overlapping polygons use capped addition ----
 
 fn cell00(polys: &[Vec<Vec<(f64, f64)>>]) -> f64 {
-    rasterize_exact_coverage(polys, &[], &[], 0, 0, 2, 2)[0]
+    polys_only(polys, (0, 0, 2, 2))[0]
 }
 
 #[test]
@@ -758,37 +955,155 @@ fn tall_rectangle_first_cell_is_not_erased_by_edge_cutoff() {
 }
 
 #[test]
-fn planar_parts_mismatched_shifts_and_copies_do_not_panic() {
-    let a = sq(0.0, 0.0, 10.0, 10.0);
-    let b = sq(360.0, 0.0, 370.0, 10.0);
-    // Zero shift at index 2 but only two copies: falls back to projecting.
-    let mut planar = PlanarParts::new(2, None);
-    planar.add(&[360.0, 720.0, 0.0], &[b.clone(), b.clone()], |s| {
-        assert_eq!(s, 0.0);
-        a.clone()
-    });
-    assert_eq!(planar.polys_px.len(), 1);
-    // Empty copies with non-empty shifts.
-    planar.add(&[0.0, 360.0], &[], |_| a.clone());
-    assert_eq!(planar.polys_px.len(), 2);
+fn mask_missing_the_grid_has_no_window() {
+    let grid = Grid::from_bbox([0.0, 0.0, 10.0, 10.0], 10, 10, GridKind::Planar).unwrap();
+    let pm = mask(&zone_square(20.0, 20.0, 25.0, 25.0))
+        .project(&grid)
+        .unwrap();
+    assert_eq!(pm.window(), None);
+    assert!(pm.clipped_outside());
+    // The area still counts the part outside the grid; coverage is empty.
+    assert_eq!(pm.area_px(), 25.0);
+    let cov = pm.coverage().unwrap();
+    assert_eq!(cov.window(), Window::default());
+    assert!(cov.as_slice().is_empty());
+    assert!(pm.line_lengths_m().unwrap().is_empty());
+
+    // An empty mask projects to nothing.
+    let pm = PolygonMask::empty().project(&grid).unwrap();
+    assert_eq!(pm.window(), None);
+    assert_eq!(pm.kind(), None);
+    assert!(!pm.clipped_outside());
+    assert_eq!(pm.area_px(), 0.0);
+}
+
+// ---- Cell areas and projected-mask measures ----
+
+#[test]
+fn integrate_area_on_a_geographic_grid_uses_authalic_cell_areas() {
+    // 1° cells; a polygon covering [1, 3] x [1, 3] exactly.
+    let grid = Grid::from_bbox([0.0, 0.0, 4.0, 4.0], 4, 4, GridKind::Geographic).unwrap();
+    let pm = mask(&zone_square(1.0, 1.0, 3.0, 3.0))
+        .project(&grid)
+        .unwrap();
+    let w = pm.window().unwrap();
+    assert_eq!(w, Window::new(1, 1, 2, 2));
+    assert_eq!(pm.area_px(), 4.0);
+    let cells = CellAreas::geographic(&grid, w);
+    assert_eq!(cells.window(), Some(w));
+    assert!(!cells.is_constant(), "row areas vary with latitude");
+    match cells.view() {
+        CellAreasView::PerRow(rows) => assert_eq!(rows.len(), 2),
+        other => panic!("expected per-row areas, got {other:?}"),
+    }
+    // Row 1 spans latitudes [2, 3].
+    let row1 = wgs84_geographic_cell_area_m2(1.0, 2.0, 2.0, 3.0);
+    assert!((cells.at(0, 0) - row1).abs() <= row1 * 1e-12);
+
+    let covered = pm.integrate_area(&cells).unwrap();
+    assert_eq!(covered.window(), w);
+    let expected = wgs84_geographic_cell_area_m2(1.0, 3.0, 1.0, 3.0);
+    assert!(
+        (covered.total() - expected).abs() <= expected * 1e-9,
+        "{} vs {expected}",
+        covered.total()
+    );
+    for dy in 0..2 {
+        for dx in 0..2 {
+            let a = cells.at(dx, dy);
+            assert!((covered.at(dx, dy) - a).abs() <= a * 1e-9);
+        }
+    }
+
+    // Areas built for another window are rejected.
+    let err = pm
+        .integrate_area(&CellAreas::geographic(&grid, grid.window()))
+        .unwrap_err();
+    assert!(matches!(err, Error::WindowMismatch { .. }), "{err:?}");
+    // Areas from a caller mapping need the mapping again.
+    let mapped = CellAreas::from_mapping(&grid, w, |x, y| (x, y));
+    assert!(matches!(
+        pm.integrate_area(&mapped),
+        Err(Error::InvalidInput(_))
+    ));
+    let via_mapping = pm.integrate_area_with(&mapped, |x, y| (x, y)).unwrap();
+    assert!((via_mapping.total() - expected).abs() <= expected * 1e-3);
 }
 
 #[test]
-fn projected_mask_window_max_dim_saturates_on_inverted_window() {
-    let w = ProjectedMaskWindow {
-        polys_px: Vec::new(),
-        planar: PlanarParts::new(1, None),
-        poly_area_px: 0.0,
-        lines_px: Vec::new(),
-        pts_px: Vec::new(),
-        c0: 10,
-        c1: 3,
-        r0: 5,
-        r1: 9,
-        clipped_outside: false,
-    };
-    assert!(w.is_empty());
-    assert_eq!(w.max_dim(), 4);
-    let w2 = ProjectedMaskWindow { r0: 9, r1: 2, ..w };
-    assert_eq!(w2.max_dim(), 0);
+fn equal_area_cells_scale_coverage() {
+    // One grid unit is 100 m.
+    let grid = Grid::from_bbox([0.0, 0.0, 4.0, 4.0], 4, 4, GridKind::Planar).unwrap();
+    let cells = CellAreas::equal_area(&grid, 100.0).unwrap();
+    assert!(cells.is_constant());
+    assert_eq!(cells.window(), None);
+    assert_eq!(cells.view(), CellAreasView::Constant(10_000.0));
+    assert!(matches!(
+        CellAreas::equal_area(&grid, 0.0),
+        Err(Error::InvalidMeasure { .. })
+    ));
+    // Half of the cell at column 0 and the whole cell at column 1 of row 0.
+    let pm = mask(&zone_square(0.5, 3.0, 2.0, 4.0))
+        .project(&grid)
+        .unwrap();
+    let covered = pm.integrate_area(&cells).unwrap();
+    assert_eq!(covered.window(), Window::new(0, 0, 2, 1));
+    assert_eq!(covered.as_slice(), [5_000.0, 10_000.0]);
+}
+
+#[test]
+fn line_lengths_on_planar_and_geographic_grids() {
+    let line = mask(&ZoneGeometry::LineString(vec![[0.5, 0.5], [3.5, 0.5]]));
+
+    // Planar grid: lengths in grid units.
+    let planar = Grid::from_bbox([0.0, 0.0, 4.0, 4.0], 4, 4, GridKind::Planar).unwrap();
+    let pm = line.project(&planar).unwrap();
+    assert_eq!(pm.kind(), Some(GeomKind::Line));
+    assert_eq!(pm.window(), Some(Window::new(0, 3, 4, 1)));
+    assert_eq!(pm.line_lengths_m().unwrap(), [0.5, 1.0, 1.0, 0.5]);
+    assert_eq!(pm.coverage().unwrap().as_slice(), [0.5, 1.0, 1.0, 0.5]);
+    assert_eq!(pm.area_px(), 0.0);
+
+    // Geographic grid: geodesic metres per clipped span.
+    let geo = Grid::from_bbox([0.0, 0.0, 4.0, 4.0], 4, 4, GridKind::Geographic).unwrap();
+    let pm = line.project(&geo).unwrap();
+    let lengths = pm.line_lengths_m().unwrap();
+    let span = |a: f64, b: f64| wgs84_lonlat_segment_length_m(a, 0.5, b, 0.5).unwrap();
+    let expected = [
+        span(0.5, 1.0),
+        span(1.0, 2.0),
+        span(2.0, 3.0),
+        span(3.0, 3.5),
+    ];
+    for (got, want) in lengths.iter().zip(expected) {
+        assert!((got - want).abs() <= want * 1e-12, "{got} vs {want}");
+    }
+    // An explicit mapping replaces the identity; a non-finite one is rejected.
+    let doubled = pm.line_lengths_m_with(|x, y| (2.0 * x, y)).unwrap();
+    assert!((doubled[1] - span(2.0, 4.0)).abs() <= span(2.0, 4.0) * 1e-12);
+    assert!(matches!(
+        pm.line_lengths_m_with(|_, _| (f64::NAN, 0.0)),
+        Err(Error::InvalidGeometry(_))
+    ));
+}
+
+#[test]
+fn containing_cell_saturates_at_extreme_magnitudes() {
+    // Regression (fuzz): `ceil(-huge) as i64` saturates to `i64::MIN`; subtracting one overflowed.
+    assert_eq!(containing_cell(-1e300, -1e300), i64::MIN);
+    assert_eq!(containing_cell(f64::MIN, f64::MIN), i64::MIN);
+    assert_eq!(containing_cell(1e300, 1e300), i64::MAX);
+    assert_eq!(containing_cell(2.25, 2.75), 2);
+}
+
+#[test]
+fn coverage_with_huge_negative_coordinates_does_not_panic() {
+    let poly = vec![vec![
+        [-1e300, -1e300],
+        [1.0, -1e300],
+        [1.0, 1.0],
+        [-1e300, 1.0],
+    ]];
+    let cov = Coverage::rasterize(&[poly], &[], &[], Window::new(0, 0, 2, 2)).unwrap();
+    assert!(cov.as_slice().iter().all(|v| v.is_finite() && *v >= 0.0));
 }

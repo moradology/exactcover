@@ -15,10 +15,8 @@
 
 use arbitrary::Arbitrary;
 use exactcover::{
-    Affine2D, BurnGrid, BurnMode, BurnedLabels, Error, ErrorKind, GridDesc,
-    MAX_COVERAGE_WINDOW_CELLS, PolygonMask, ZoneFeature, ZoneGeometry, project_mask_to_grid,
-    rasterize_exact_coverage, try_rasterize_exact_coverage,
-    try_rasterize_exact_coverage_with_limit,
+    Affine2D, BurnMode, Burner, Coverage, Error, ErrorKind, GridKind, LabelData, PolygonMask,
+    Window, ZoneFeature, ZoneGeometry,
 };
 use libfuzzer_sys::fuzz_target;
 
@@ -107,7 +105,7 @@ impl FuzzGeom {
 }
 
 #[derive(Debug, Arbitrary)]
-struct Grid {
+struct FuzzGrid {
     width: u8,
     height: u8,
     /// GDAL geotransform terms, biased toward hostile values.
@@ -115,7 +113,7 @@ struct Grid {
     geographic: bool,
 }
 
-impl Grid {
+impl FuzzGrid {
     fn dims(&self) -> (u32, u32) {
         (
             u32::from(self.width) % (MAX_GRID + 1),
@@ -126,17 +124,34 @@ impl Grid {
     fn affine(&self) -> Affine2D {
         Affine2D::from_gdal(self.gt.map(Coord::get))
     }
+
+    /// The crate grid, or `None` (after checking the error) for zero sizes / singular transforms.
+    fn grid(&self) -> Option<exactcover::Grid> {
+        let (w, h) = self.dims();
+        let kind = if self.geographic {
+            GridKind::Geographic
+        } else {
+            GridKind::Planar
+        };
+        match exactcover::Grid::new(self.affine(), w, h, kind) {
+            Ok(g) => Some(g),
+            Err(e) => {
+                check_error(&e);
+                None
+            }
+        }
+    }
 }
 
 #[derive(Debug, Arbitrary)]
 enum Input {
     GeoJson {
         text: String,
-        grid: Grid,
+        grid: FuzzGrid,
     },
     Geometry {
         geom: FuzzGeom,
-        grid: Grid,
+        grid: FuzzGrid,
     },
     RawRings {
         polygons: Vec<Vec<Vec<Pt>>>,
@@ -164,60 +179,69 @@ fn check_polygon_plane(cov: &[f64], n: usize) {
     }
 }
 
-fn exercise_mask(pm: &PolygonMask, grid: &Grid) {
-    let (w, h) = grid.dims();
-    let affine = grid.affine();
-    let bbox = pm.bbox;
-
-    let mask = pm.rasterize_all_touched(w as usize, h as usize, bbox, grid.geographic);
-    assert_eq!(mask.len(), (w * h) as usize);
-
-    let desc = GridDesc {
-        width: w,
-        height: h,
-        pixel_to_crs: affine,
+fn exercise_mask(pm: &PolygonMask, grid: &FuzzGrid) {
+    let Some(grid) = grid.grid() else {
+        return;
     };
-    match project_mask_to_grid(pm, &desc, grid.geographic) {
-        Ok(win) => {
-            assert!(
-                win.c1 <= w as usize && win.r1 <= h as usize,
-                "window escapes grid"
-            );
-            if !win.is_empty() {
-                let (ww, wh) = (win.c1 - win.c0, win.r1 - win.r0);
-                match try_rasterize_exact_coverage(&win.polys_px, &[], &[], win.c0, win.r0, ww, wh)
-                {
-                    Ok(cov) => check_polygon_plane(&cov, ww * wh),
-                    Err(e) => check_error(&e),
+    let cells = (grid.width() * grid.height()) as usize;
+
+    match pm.rasterize_all_touched(&grid) {
+        Ok(mask) => assert_eq!(mask.len(), cells),
+        Err(e) => check_error(&e),
+    }
+
+    match pm.project(&grid) {
+        Ok(projected) => {
+            if let Some(win) = projected.window() {
+                assert!(
+                    win.col_end() <= grid.width() as usize
+                        && win.row_end() <= grid.height() as usize,
+                    "window escapes grid"
+                );
+            }
+            match projected.coverage() {
+                Ok(cov) => {
+                    let n = cov.window().cells().expect("bounded window");
+                    if pm.lines().is_empty() && pm.points().is_empty() {
+                        check_polygon_plane(cov.as_slice(), n);
+                    } else {
+                        assert_eq!(cov.as_slice().len(), n);
+                        assert!(cov.as_slice().iter().all(|v| v.is_finite() && *v >= 0.0));
+                    }
                 }
+                Err(e) => check_error(&e),
             }
         }
         Err(e) => check_error(&e),
     }
 }
 
-fn exercise_burn(geom: ZoneGeometry, grid: &Grid) {
-    let (w, h) = grid.dims();
-    let burn_grid = BurnGrid {
-        affine: grid.affine(),
-        width: w,
-        height: h,
-        geographic: grid.geographic,
+fn exercise_burn(geom: ZoneGeometry, grid: &FuzzGrid) {
+    let Some(grid) = grid.grid() else {
+        return;
     };
     let mode = BurnMode::Constant {
         fill_value: 1,
         background: 0,
-        all_touched: w % 2 == 0,
+        all_touched: grid.width() % 2 == 0,
     };
-    match exactcover::burn_zones_to_grid(&burn_grid, &[ZoneFeature::new(geom)], mode) {
-        Ok(BurnedLabels::I32 { data, .. }) => assert_eq!(data.len(), (w * h) as usize),
-        Ok(other) => panic!("constant burn returned {other:?}"),
+    let result = Burner::new(&grid, mode).and_then(|mut burner| {
+        burner.push(&ZoneFeature::new(geom))?;
+        burner.finish()
+    });
+    match result {
+        Ok(labels) => match labels.data {
+            LabelData::I32(data) => {
+                assert_eq!(data.len(), (grid.width() * grid.height()) as usize)
+            }
+            other => panic!("constant burn returned {other:?}"),
+        },
         Err(e) => check_error(&e),
     }
 }
 
-fn to_px(r: &[Pt]) -> Vec<(f64, f64)> {
-    r.iter().map(|p| (p.0.get(), p.1.get())).collect()
+fn to_px(r: &[Pt]) -> Vec<[f64; 2]> {
+    r.iter().map(pt).collect()
 }
 
 fn exercise_raw(
@@ -226,53 +250,35 @@ fn exercise_raw(
     points: &[Pt],
     (c0, r0, win_w, win_h): (usize, usize, usize, usize),
 ) {
-    let polys: Vec<Vec<Vec<(f64, f64)>>> = polygons
+    let polys: Vec<Vec<Vec<[f64; 2]>>> = polygons
         .iter()
         .map(|p| p.iter().map(|r| to_px(r)).collect())
         .collect();
-    let lines: Vec<Vec<(f64, f64)>> = lines.iter().map(|l| to_px(l)).collect();
+    let lines: Vec<Vec<[f64; 2]>> = lines.iter().map(|l| to_px(l)).collect();
     let points = to_px(points);
+    let window = Window::new(c0, r0, win_w, win_h);
 
     // Hostile, fuzzer-chosen dimensions under a small cap.
-    match try_rasterize_exact_coverage_with_limit(
-        &polys,
-        &lines,
-        &points,
-        c0,
-        r0,
-        win_w,
-        win_h,
-        FUZZ_MAX_CELLS,
-    ) {
+    match Coverage::rasterize_with_limit(&polys, &lines, &points, window, FUZZ_MAX_CELLS) {
         Ok(cov) => {
             assert!(win_w * win_h <= FUZZ_MAX_CELLS);
-            assert_eq!(cov.len(), win_w * win_h);
-            assert!(cov.iter().all(|v| !v.is_nan() && *v >= 0.0));
+            assert_eq!(cov.as_slice().len(), win_w * win_h);
+            assert!(cov.as_slice().iter().all(|v| !v.is_nan() && *v >= 0.0));
         }
         Err(e) => check_error(&e),
     }
     // Polygon-only plane must lie in [0, 1].
-    if let Ok(cov) = try_rasterize_exact_coverage_with_limit(
-        &polys,
-        &[],
-        &[],
-        c0,
-        r0,
-        win_w,
-        win_h,
-        FUZZ_MAX_CELLS,
-    ) {
-        check_polygon_plane(&cov, win_w * win_h);
+    if let Ok(cov) = Coverage::rasterize_with_limit(&polys, &[], &[], window, FUZZ_MAX_CELLS) {
+        check_polygon_plane(cov.as_slice(), win_w * win_h);
     }
     // The default guard must reject windows above the default cap without allocating.
     let oversized = win_w
         .checked_mul(win_h)
-        .is_none_or(|n| n > MAX_COVERAGE_WINDOW_CELLS);
+        .is_none_or(|n| n > Coverage::DEFAULT_MAX_CELLS);
     if oversized {
-        let err = try_rasterize_exact_coverage(&polys, &lines, &points, c0, r0, win_w, win_h)
+        let err = Coverage::rasterize(&polys, &lines, &points, window)
             .expect_err("oversized window must be rejected");
         assert_eq!(err.kind(), ErrorKind::LimitExceeded);
-        assert!(rasterize_exact_coverage(&polys, &lines, &points, c0, r0, win_w, win_h).is_empty());
     }
 }
 
@@ -286,14 +292,14 @@ fuzz_target!(|input: Input| {
                 return;
             };
             match PolygonMask::from_geojson(&val) {
-                Ok((pm, _)) => exercise_mask(&pm, &grid),
+                Ok(pm) => exercise_mask(&pm, &grid),
                 Err(e) => check_error(&e),
             }
         }
         Input::Geometry { geom, grid } => {
             let zone = geom.to_zone();
-            match PolygonMask::from_zone_geometry(&zone) {
-                Ok((pm, _)) => exercise_mask(&pm, &grid),
+            match PolygonMask::from_geometry(&zone) {
+                Ok(pm) => exercise_mask(&pm, &grid),
                 Err(e) => check_error(&e),
             }
             exercise_burn(zone, &grid);

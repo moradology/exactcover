@@ -264,9 +264,13 @@ mod geo_types_impls {
 
         #[test]
         fn converts_polygon_with_hole_and_collection() {
-            let poly = geo_types::polygon!(
-                exterior: [(x: 0.0, y: 0.0), (x: 4.0, y: 0.0), (x: 4.0, y: 4.0)],
-                interiors: [[(x: 1.0, y: 1.0), (x: 2.0, y: 1.0), (x: 1.0, y: 2.0)]],
+            let poly = geo_types::Polygon::new(
+                geo_types::LineString::from(vec![(0.0, 0.0), (4.0, 0.0), (4.0, 4.0)]),
+                vec![geo_types::LineString::from(vec![
+                    (1.0, 1.0),
+                    (2.0, 1.0),
+                    (1.0, 2.0),
+                ])],
             );
             let z = ZoneGeometry::from(Geometry::Polygon(poly));
             let ZoneGeometry::Polygon(r) = &z else {
@@ -276,7 +280,7 @@ mod geo_types_impls {
             assert_eq!(r[0].first(), r[0].last());
             let gc =
                 Geometry::GeometryCollection(geo_types::GeometryCollection(vec![Geometry::Point(
-                    geo_types::point!(x: 1.0, y: 2.0),
+                    geo_types::Point::new(1.0, 2.0),
                 )]));
             assert_eq!(
                 ZoneGeometry::from(&gc),

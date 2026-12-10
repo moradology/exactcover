@@ -222,13 +222,16 @@ fn hist_dtype_and_burn_enums_display_from_str() {
     for dt in [HistDtype::Float32, HistDtype::Float64] {
         assert_eq!(dt.to_string().parse::<HistDtype>().unwrap(), dt);
     }
-    assert!(
-        "bogus"
-            .parse::<HistDtype>()
-            .unwrap_err()
-            .to_string()
-            .contains("float32")
-    );
+    for (s, dt) in [
+        ("f32", HistDtype::Float32),
+        (" Float64 ", HistDtype::Float64),
+    ] {
+        assert_eq!(s.parse::<HistDtype>().unwrap(), dt);
+    }
+    assert_eq!(HistDtype::Float32.as_str(), "float32");
+    let err: ParseHistDtypeError = " bogus".parse::<HistDtype>().unwrap_err();
+    assert_eq!(err.input(), " bogus");
+    assert!(err.to_string().contains("float32"));
 
     for m in [
         crate::burn::BurnMerge::Last,
@@ -238,13 +241,9 @@ fn hist_dtype_and_burn_enums_display_from_str() {
     ] {
         assert_eq!(m.to_string().parse::<crate::burn::BurnMerge>().unwrap(), m);
     }
-    assert!(
-        "bogus"
-            .parse::<crate::burn::BurnMerge>()
-            .unwrap_err()
-            .to_string()
-            .contains("last")
-    );
+    let err = "bogus".parse::<crate::burn::BurnMerge>().unwrap_err();
+    assert_eq!(err.input(), "bogus");
+    assert!(err.to_string().contains("last"));
     let mode = crate::burn::BurnMode::Constant {
         fill_value: 1,
         background: 0,

@@ -1374,121 +1374,6 @@ fn sortable_u64_to_f64(k: u64) -> f64 {
     f64::from_bits(k ^ mask)
 }
 
-/// TiTiler-shaped JSON for [`BandStats`], used by the tests to keep their wire-level
-/// expectations readable. Not part of the API: shaping responses belongs to the caller.
-#[cfg(test)]
-pub(crate) mod test_json {
-    use super::{BandStats, GeomMeasure, Histogram, StatCount, StatScalar};
-    use serde_json::{Map, Value, json};
-
-    fn scalar(v: Option<StatScalar>) -> Value {
-        match v {
-            Some(StatScalar::F32(v)) => json!(v),
-            Some(StatScalar::F64(v)) => json!(v),
-            None => Value::Null,
-        }
-    }
-
-    fn count(c: StatCount) -> Value {
-        match c {
-            StatCount::Int(v) => json!(v),
-            StatCount::Float(v) => json!(v),
-        }
-    }
-
-    /// `percentile_2`, `percentile_2.5`, ...
-    pub(crate) fn percentile_key(p: f64) -> String {
-        if p.fract() == 0.0 {
-            format!("percentile_{}", p as i64)
-        } else {
-            format!("percentile_{p}")
-        }
-    }
-
-    /// Category key: integral values without a fraction.
-    pub(crate) fn category_key(v: f64) -> String {
-        if v.fract() == 0.0 && v.abs() < 1e15 {
-            format!("{}", v as i64)
-        } else {
-            format!("{v}")
-        }
-    }
-
-    /// The statistics object TiTiler would return (without `description`). Integer counts
-    /// (unweighted statistics) serialize as JSON integers, and so do integral category labels.
-    pub(crate) fn stats_json(s: &BandStats) -> Value {
-        let int = matches!(s.count, StatCount::Int(_));
-        let num = |v: f64| if int { json!(v as u64) } else { json!(v) };
-        let label = |v: f64| {
-            if int && v.fract() == 0.0 && v.abs() < 9.0e15 {
-                json!(v as i64)
-            } else {
-                json!(v)
-            }
-        };
-        let mut o = Map::new();
-        o.insert("min".into(), scalar(s.min));
-        o.insert("max".into(), scalar(s.max));
-        o.insert("mean".into(), json!(s.mean));
-        o.insert("count".into(), count(s.count));
-        o.insert("sum".into(), json!(s.sum));
-        o.insert("std".into(), json!(s.std));
-        o.insert("median".into(), scalar(s.median));
-        o.insert("majority".into(), scalar(s.majority));
-        o.insert("minority".into(), scalar(s.minority));
-        if let Some(u) = s.unique {
-            o.insert("unique".into(), count(u));
-        }
-        o.insert("valid_percent".into(), json!(s.valid_percent));
-        o.insert("masked_pixels".into(), count(s.masked_pixels));
-        o.insert("valid_pixels".into(), count(s.valid_pixels));
-        for &(p, v) in &s.percentiles {
-            o.insert(percentile_key(p), scalar(v));
-        }
-        let hist = match &s.histogram {
-            Some(Histogram::Numeric { counts, edges }) => {
-                json!([counts.iter().map(|&c| num(c)).collect::<Vec<_>>(), edges])
-            }
-            Some(Histogram::Categorical(pairs)) => json!([
-                pairs.iter().map(|&(_, c)| num(c)).collect::<Vec<_>>(),
-                pairs.iter().map(|&(v, _)| label(v)).collect::<Vec<_>>(),
-            ]),
-            None => json!({"error": "histogram bins cannot be represented"}),
-        };
-        o.insert("histogram".into(), hist);
-        if let Some(cats) = &s.categories {
-            let counts: Map<String, Value> = cats
-                .iter()
-                .map(|c| (category_key(c.value), num(c.count)))
-                .collect();
-            o.insert("categories".into(), Value::Object(counts));
-            if cats.iter().any(|c| c.area_m2.is_some())
-                || (cats.is_empty() && matches!(s.measure, GeomMeasure::Polygon { .. }))
-            {
-                let areas: Map<String, Value> = cats
-                    .iter()
-                    .map(|c| (category_key(c.value), json!(c.area_m2)))
-                    .collect();
-                o.insert("category_areas".into(), Value::Object(areas));
-            }
-        }
-        match s.measure {
-            GeomMeasure::None => {}
-            GeomMeasure::Polygon { area_m2 } => {
-                o.insert("area".into(), json!(area_m2));
-            }
-            GeomMeasure::Line { length_m } => {
-                o.insert("area".into(), Value::Null);
-                o.insert("length".into(), json!(length_m));
-            }
-            GeomMeasure::Point => {
-                o.insert("area".into(), Value::Null);
-            }
-        }
-        Value::Object(o)
-    }
-}
-
 impl BandStatsAcc {
     fn finalize_hist(
         hist: &[u64],
@@ -2265,3 +2150,118 @@ mod quantile_rank_tests;
 
 #[cfg(test)]
 mod band_stats_unit_tests;
+
+/// TiTiler-shaped JSON for [`BandStats`], used by the tests to keep their wire-level
+/// expectations readable. Not part of the API: shaping responses belongs to the caller.
+#[cfg(test)]
+pub(crate) mod test_json {
+    use super::{BandStats, GeomMeasure, Histogram, StatCount, StatScalar};
+    use serde_json::{Map, Value, json};
+
+    fn scalar(v: Option<StatScalar>) -> Value {
+        match v {
+            Some(StatScalar::F32(v)) => json!(v),
+            Some(StatScalar::F64(v)) => json!(v),
+            None => Value::Null,
+        }
+    }
+
+    fn count(c: StatCount) -> Value {
+        match c {
+            StatCount::Int(v) => json!(v),
+            StatCount::Float(v) => json!(v),
+        }
+    }
+
+    /// `percentile_2`, `percentile_2.5`, ...
+    pub(crate) fn percentile_key(p: f64) -> String {
+        if p.fract() == 0.0 {
+            format!("percentile_{}", p as i64)
+        } else {
+            format!("percentile_{p}")
+        }
+    }
+
+    /// Category key: integral values without a fraction.
+    pub(crate) fn category_key(v: f64) -> String {
+        if v.fract() == 0.0 && v.abs() < 1e15 {
+            format!("{}", v as i64)
+        } else {
+            format!("{v}")
+        }
+    }
+
+    /// The statistics object TiTiler would return (without `description`). Integer counts
+    /// (unweighted statistics) serialize as JSON integers, and so do integral category labels.
+    pub(crate) fn stats_json(s: &BandStats) -> Value {
+        let int = matches!(s.count, StatCount::Int(_));
+        let num = |v: f64| if int { json!(v as u64) } else { json!(v) };
+        let label = |v: f64| {
+            if int && v.fract() == 0.0 && v.abs() < 9.0e15 {
+                json!(v as i64)
+            } else {
+                json!(v)
+            }
+        };
+        let mut o = Map::new();
+        o.insert("min".into(), scalar(s.min));
+        o.insert("max".into(), scalar(s.max));
+        o.insert("mean".into(), json!(s.mean));
+        o.insert("count".into(), count(s.count));
+        o.insert("sum".into(), json!(s.sum));
+        o.insert("std".into(), json!(s.std));
+        o.insert("median".into(), scalar(s.median));
+        o.insert("majority".into(), scalar(s.majority));
+        o.insert("minority".into(), scalar(s.minority));
+        if let Some(u) = s.unique {
+            o.insert("unique".into(), count(u));
+        }
+        o.insert("valid_percent".into(), json!(s.valid_percent));
+        o.insert("masked_pixels".into(), count(s.masked_pixels));
+        o.insert("valid_pixels".into(), count(s.valid_pixels));
+        for &(p, v) in &s.percentiles {
+            o.insert(percentile_key(p), scalar(v));
+        }
+        let hist = match &s.histogram {
+            Some(Histogram::Numeric { counts, edges }) => {
+                json!([counts.iter().map(|&c| num(c)).collect::<Vec<_>>(), edges])
+            }
+            Some(Histogram::Categorical(pairs)) => json!([
+                pairs.iter().map(|&(_, c)| num(c)).collect::<Vec<_>>(),
+                pairs.iter().map(|&(v, _)| label(v)).collect::<Vec<_>>(),
+            ]),
+            None => json!({"error": "histogram bins cannot be represented"}),
+        };
+        o.insert("histogram".into(), hist);
+        if let Some(cats) = &s.categories {
+            let counts: Map<String, Value> = cats
+                .iter()
+                .map(|c| (category_key(c.value), num(c.count)))
+                .collect();
+            o.insert("categories".into(), Value::Object(counts));
+            if cats.iter().any(|c| c.area_m2.is_some())
+                || (cats.is_empty() && matches!(s.measure, GeomMeasure::Polygon { .. }))
+            {
+                let areas: Map<String, Value> = cats
+                    .iter()
+                    .map(|c| (category_key(c.value), json!(c.area_m2)))
+                    .collect();
+                o.insert("category_areas".into(), Value::Object(areas));
+            }
+        }
+        match s.measure {
+            GeomMeasure::None => {}
+            GeomMeasure::Polygon { area_m2 } => {
+                o.insert("area".into(), json!(area_m2));
+            }
+            GeomMeasure::Line { length_m } => {
+                o.insert("area".into(), Value::Null);
+                o.insert("length".into(), json!(length_m));
+            }
+            GeomMeasure::Point => {
+                o.insert("area".into(), Value::Null);
+            }
+        }
+        Value::Object(o)
+    }
+}

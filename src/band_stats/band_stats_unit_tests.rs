@@ -1,24 +1,61 @@
-use crate::band_data::{BandData, SampleType};
+use std::num::NonZeroUsize;
 
+use serde_json::{Value, json};
+
+use super::test_json::stats_json;
 use super::{
-    BandHistogram, BandStats, BandStatsAcc, BandStatsFinalize, StatCount, StatScalar, StatsOptions,
-    TileStrideWindow, TileTransformParams, compute_f32_band_stats, compute_f64_band_stats,
-    compute_weighted_step_band_stats, f32_to_sortable_u32, quantile_linear_type7,
-    quantile_linear_type7_f32, sort_f32_radix, sort_f64_radix, sortable_u32_to_f32,
+    Acc, BandStats, BandStatsAcc, CategoryStat, DtypeRule, GeomMeasure, Histogram, HistogramSpec,
+    Sample, StatCount, StatScalar, StatsOptions, TileRegion, ValueTransform, dense_stats,
+    f32_to_sortable_u32, quantile_linear_type7, quantile_linear_type7_f32, sort_f32_radix,
+    sort_f64_radix, sortable_u32_to_f32, weighted_step_stats, zeroed_hist,
 };
+use crate::band_data::{BandData, SampleType};
 use crate::histogram::HistDtype;
 
-fn finalize_default<'a>(denom_pixels: usize, opts: &'a StatsOptions) -> BandStatsFinalize<'a> {
-    BandStatsFinalize {
-        denom_pixels,
-        unscale: false,
-        scale: 1.0,
-        offset: 0.0,
-        nodata_override: None,
-        description: "b1",
-        opts,
-        dtype: None,
+/// `dense_stats` as TiTiler-shaped JSON.
+fn dense<T: Sample>(data: &[T], opts: &StatsOptions) -> Value {
+    stats_json(&dense_stats(data, opts).unwrap())
+}
+
+/// `weighted_step_stats` as TiTiler-shaped JSON.
+fn step(values: &[f64], coverage: &[f32], opts: &StatsOptions) -> Value {
+    stats_json(&weighted_step_stats(values, coverage, opts).unwrap())
+}
+
+/// Finish an accumulator with the default options as TiTiler-shaped JSON.
+fn finish_default(acc: BandStatsAcc, denom_pixels: usize) -> Value {
+    stats_json(&acc.finish(denom_pixels, &StatsOptions::default()).unwrap())
+}
+
+/// An accumulator over pre-filled storage, as if `sample` tiles had been pushed into it.
+fn with_storage(acc: Acc, transform: ValueTransform, sample: SampleType) -> BandStatsAcc {
+    BandStatsAcc {
+        acc,
+        transform,
+        dtype: DtypeRule::Sample(sample),
     }
+}
+
+fn hist_u8(h: [u64; 256]) -> Acc {
+    Acc::HistU8(Box::new(h))
+}
+
+fn scaled(scale: f64, offset: f64) -> ValueTransform {
+    ValueTransform::IDENTITY
+        .with_scale_offset(scale, offset)
+        .unwrap()
+}
+
+fn categorical(categories: Option<Vec<f64>>) -> StatsOptions {
+    StatsOptions::default().with_histogram(HistogramSpec::Categorical { categories })
+}
+
+fn bins(count: usize, range: Option<(f64, f64)>, dtype: Option<HistDtype>) -> StatsOptions {
+    StatsOptions::default().with_histogram(HistogramSpec::Bins {
+        count,
+        range,
+        dtype,
+    })
 }
 
 // -------------------------------------------------------------------------
@@ -30,7 +67,12 @@ fn f32_unweighted_summary_statistics_match_analytical_values() {
     // Classic textbook dataset: n=8, sum=40, mean=5, var=4, std=2.
     // Sorted: [2, 4, 4, 4, 5, 5, 7, 9]; quantile_rank(8, 0.5) = 3 -> median = 4.
     let data = [7.0f32, 4.0, 2.0, 9.0, 5.0, 4.0, 5.0, 4.0];
-    let stats = compute_f32_band_stats(&data, "elev", &StatsOptions::default());
+    let typed = dense_stats(&data, &StatsOptions::default()).unwrap();
+    assert_eq!(typed.min, Some(StatScalar::F32(2.0)));
+    assert_eq!(typed.count, StatCount::Int(8));
+    assert_eq!(typed.measure, GeomMeasure::None);
+    assert!(!typed.residual_pixel_set);
+    let stats = stats_json(&typed);
 
     assert_eq!(stats["min"].as_f64().unwrap(), 2.0);
     assert_eq!(stats["max"].as_f64().unwrap(), 9.0);
@@ -45,14 +87,15 @@ fn f32_unweighted_summary_statistics_match_analytical_values() {
     assert_eq!(stats["valid_pixels"], 8);
     assert_eq!(stats["masked_pixels"], 0);
     assert_eq!(stats["valid_percent"], 100.0);
-    assert_eq!(stats["description"], "elev");
 }
 
 #[test]
 fn f64_unweighted_preserves_precision_beyond_f32_mantissa() {
     // Values above 2^24 (16_777_216) cannot be represented distinctly in f32.
     let data = [16_777_217.0f64, 16_777_218.0, 16_777_219.0];
-    let stats = compute_f64_band_stats(&data, "wide", &StatsOptions::default());
+    let typed = dense_stats(&data, &StatsOptions::default()).unwrap();
+    assert_eq!(typed.min, Some(StatScalar::F64(16_777_217.0)));
+    let stats = stats_json(&typed);
 
     assert_eq!(stats["min"].as_f64().unwrap(), 16_777_217.0);
     assert_eq!(stats["max"].as_f64().unwrap(), 16_777_219.0);
@@ -71,8 +114,7 @@ fn weighted_step_summary_statistics_match_analytical_values() {
     //      = 76.5625 + 14.0625 + 78.125 = 168.75
     let values = [10.0, 20.0, 40.0];
     let coverage = [0.25f32, 0.25, 0.5];
-    let stats = compute_weighted_step_band_stats(&values, &coverage, "w", &StatsOptions::default())
-        .to_json();
+    let stats = step(&values, &coverage, &StatsOptions::default());
 
     assert_eq!(stats["min"].as_f64().unwrap(), 10.0);
     assert_eq!(stats["max"].as_f64().unwrap(), 40.0);
@@ -88,36 +130,65 @@ fn weighted_step_summary_statistics_match_analytical_values() {
 }
 
 #[test]
-fn band_stats_to_json_emits_optional_zonal_fields() {
-    let mut cat_areas = serde_json::Map::new();
-    cat_areas.insert("1".to_string(), serde_json::json!(250.0));
+fn weighted_step_rejects_length_mismatch_and_invalid_histogram() {
+    let err = weighted_step_stats(&[1.0, 2.0], &[1.0], &StatsOptions::default()).unwrap_err();
+    assert!(matches!(
+        err,
+        crate::Error::LengthMismatch {
+            expected: 2,
+            actual: 1,
+            ..
+        }
+    ));
+    let bad_edges = StatsOptions::default().with_histogram(HistogramSpec::Edges(vec![1.0]));
+    assert!(weighted_step_stats(&[1.0], &[1.0], &bad_edges).is_err());
+}
+
+#[test]
+fn band_stats_json_emits_optional_zonal_fields() {
     let mut stats = BandStats::empty(
         StatCount::Float(0.0),
-        None,
         &StatsOptions::default(),
         HistDtype::Float64,
     );
-    stats.area = Some(Some(500.0));
-    stats.length = Some(42.5);
-    stats.category_areas = Some(cat_areas);
-    stats.histogram = BandHistogram::NumericFloat(vec![1.5, 2.5], vec![0.0, 1.0, 2.0]);
-    stats.min = Some(StatScalar::F64(0.5));
-
-    let json = stats.to_json();
-    assert_eq!(json["area"], 500.0);
-    assert_eq!(json["length"], 42.5);
-    assert_eq!(json["category_areas"]["1"], 250.0);
-    assert_eq!(
-        json["histogram"],
-        serde_json::json!([[1.5, 2.5], [0.0, 1.0, 2.0]])
-    );
+    // Not a zonal result: no measure keys, and no `description` (removed with TiTiler shaping).
+    let json = stats_json(&stats);
+    assert!(json.get("area").is_none());
+    assert!(json.get("length").is_none());
+    assert!(json.get("category_areas").is_none());
     assert!(json.get("description").is_none());
 
-    // `Some(None)` explicitly serialises `"area": null`, whereas `None` omits the key.
-    stats.area = Some(None);
-    assert!(stats.to_json()["area"].is_null());
-    stats.area = None;
-    assert!(stats.to_json().get("area").is_none());
+    // Zonal results carry fractional (coverage-sum) counts.
+    stats.count = StatCount::Float(4.0);
+    stats.measure = GeomMeasure::Polygon {
+        area_m2: Some(500.0),
+    };
+    stats.categories = Some(vec![CategoryStat {
+        value: 1.0,
+        count: 2.0,
+        area_m2: Some(250.0),
+    }]);
+    stats.histogram = Some(Histogram::Numeric {
+        counts: vec![1.5, 2.5],
+        edges: vec![0.0, 1.0, 2.0],
+    });
+    stats.min = Some(StatScalar::F64(0.5));
+
+    let json = stats_json(&stats);
+    assert_eq!(json["area"], 500.0);
+    assert_eq!(json["category_areas"]["1"], 250.0);
+    assert_eq!(json["min"], 0.5);
+    assert_eq!(json["histogram"], json!([[1.5, 2.5], [0.0, 1.0, 2.0]]));
+
+    // A polygon without a known area serialises `"area": null`; lines add their length.
+    stats.measure = GeomMeasure::Polygon { area_m2: None };
+    assert!(stats_json(&stats)["area"].is_null());
+    stats.measure = GeomMeasure::Line { length_m: 42.5 };
+    let json = stats_json(&stats);
+    assert!(json["area"].is_null());
+    assert_eq!(json["length"], 42.5);
+    stats.measure = GeomMeasure::None;
+    assert!(stats_json(&stats).get("area").is_none());
 }
 
 // -------------------------------------------------------------------------
@@ -127,7 +198,7 @@ fn band_stats_to_json_emits_optional_zonal_fields() {
 #[test]
 fn default_percentiles_are_p2_and_p98() {
     let data: Vec<f32> = (1..=100).map(|i| i as f32).collect();
-    let stats = compute_f32_band_stats(&data, "b1", &StatsOptions::default());
+    let stats = dense(&data, &StatsOptions::default());
 
     // quantile_rank(100, 0.02) = 1 -> 2.0; quantile_rank(100, 0.98) = 97 -> 98.0.
     assert_eq!(stats["percentile_2"].as_f64().unwrap(), 2.0);
@@ -138,11 +209,8 @@ fn default_percentiles_are_p2_and_p98() {
 #[test]
 fn custom_and_fractional_percentiles_format_keys_and_clamp_bounds() {
     let data = [10.0f32, 20.0, 30.0, 40.0, 50.0];
-    let opts = StatsOptions {
-        percentiles: vec![-10.0, 0.0, 12.5, 50.0, 100.0, 150.0],
-        ..Default::default()
-    };
-    let stats = compute_f32_band_stats(&data, "b1", &opts);
+    let opts = StatsOptions::default().with_percentiles([-10.0, 0.0, 12.5, 50.0, 100.0, 150.0]);
+    let stats = dense(&data, &opts);
 
     assert_eq!(stats["percentile_-10"].as_f64().unwrap(), 10.0);
     assert_eq!(stats["percentile_0"].as_f64().unwrap(), 10.0);
@@ -154,11 +222,8 @@ fn custom_and_fractional_percentiles_format_keys_and_clamp_bounds() {
 
 #[test]
 fn single_element_percentiles_all_equal_the_element() {
-    let opts = StatsOptions {
-        percentiles: vec![0.0, 2.0, 50.0, 98.0, 100.0],
-        ..Default::default()
-    };
-    let stats = compute_f32_band_stats(&[7.25f32], "b1", &opts);
+    let opts = StatsOptions::default().with_percentiles([0.0, 2.0, 50.0, 98.0, 100.0]);
+    let stats = dense(&[7.25f32], &opts);
 
     for key in [
         "percentile_0",
@@ -174,7 +239,7 @@ fn single_element_percentiles_all_equal_the_element() {
 #[test]
 fn constant_value_percentiles_and_zero_std() {
     let data = [5.0f32; 20];
-    let stats = compute_f32_band_stats(&data, "b1", &StatsOptions::default());
+    let stats = dense(&data, &StatsOptions::default());
 
     assert_eq!(stats["min"].as_f64().unwrap(), 5.0);
     assert_eq!(stats["max"].as_f64().unwrap(), 5.0);
@@ -188,13 +253,10 @@ fn constant_value_percentiles_and_zero_std() {
 
 #[test]
 fn weighted_step_p100_reaches_the_last_tiny_mass() {
-    let opts = StatsOptions {
-        percentiles: vec![100.0],
-        ..Default::default()
-    };
+    let opts = StatsOptions::default().with_percentiles([100.0]);
     let w = 2.0_f32.powi(-25);
-    let stats = compute_weighted_step_band_stats(&[1., 2., 3.], &[1., w, w], "", &opts);
-    assert_eq!(stats.to_json()["percentile_100"], 3.0);
+    let stats = step(&[1., 2., 3.], &[1., w, w], &opts);
+    assert_eq!(stats["percentile_100"], 3.0);
 }
 
 #[test]
@@ -202,11 +264,8 @@ fn weighted_step_percentiles_follow_cumulative_coverage() {
     // Exact dyadic weights -> cumulative [0.125, 0.375, 0.625, 1.0].
     let values = [100.0, 200.0, 300.0, 400.0];
     let coverage = [0.125f32, 0.25, 0.25, 0.375];
-    let opts = StatsOptions {
-        percentiles: vec![10.0, 12.5, 25.0, 50.0, 75.0],
-        ..Default::default()
-    };
-    let stats = compute_weighted_step_band_stats(&values, &coverage, "w", &opts).to_json();
+    let opts = StatsOptions::default().with_percentiles([10.0, 12.5, 25.0, 50.0, 75.0]);
+    let stats = step(&values, &coverage, &opts);
 
     assert_eq!(stats["percentile_10"].as_f64().unwrap(), 100.0);
     assert_eq!(stats["percentile_12.5"].as_f64().unwrap(), 100.0);
@@ -233,7 +292,7 @@ fn quantile_linear_type7_clamps_out_of_range_probabilities() {
 #[test]
 fn histogram_default_auto_bins_counts_and_right_endpoint() {
     let data = [0.0f32, 1.0, 2.0, 5.0, 9.5, 10.0];
-    let stats = compute_f32_band_stats(&data, "b1", &StatsOptions::default());
+    let stats = dense(&data, &StatsOptions::default());
 
     let counts = stats["histogram"][0].as_array().unwrap();
     let edges = stats["histogram"][1].as_array().unwrap();
@@ -252,60 +311,63 @@ fn histogram_default_auto_bins_counts_and_right_endpoint() {
 #[test]
 fn histogram_explicit_bins_and_range_drops_out_of_range() {
     let data = [-5.0f32, 0.0, 1.5, 3.9, 4.0, 8.0, 12.0];
-    let opts = StatsOptions {
-        histogram_bins: 4,
-        histogram_range: Some((0.0, 8.0)),
-        ..Default::default()
-    };
-    let stats = compute_f32_band_stats(&data, "b1", &opts);
+    let stats = dense(&data, &bins(4, Some((0.0, 8.0)), None));
 
     assert_eq!(
         stats["histogram"],
-        serde_json::json!([[2, 1, 1, 1], [0.0, 2.0, 4.0, 6.0, 8.0]])
+        json!([[2, 1, 1, 1], [0.0, 2.0, 4.0, 6.0, 8.0]])
     );
 }
 
 #[test]
-fn histogram_explicit_edges_ignores_range_and_uses_uneven_bins() {
+fn histogram_explicit_edges_use_uneven_bins() {
     let data = [-1.0f32, 0.0, 0.5, 1.0, 4.9, 5.0, 10.0, 11.0];
-    let opts = StatsOptions {
-        histogram_edges: Some(vec![0.0, 1.0, 5.0, 10.0]),
-        histogram_range: Some((100.0, 200.0)),
-        ..Default::default()
-    };
-    let stats = compute_f32_band_stats(&data, "b1", &opts);
+    let opts =
+        StatsOptions::default().with_histogram(HistogramSpec::Edges(vec![0.0, 1.0, 5.0, 10.0]));
+    let stats = dense(&data, &opts);
 
     assert_eq!(
         stats["histogram"],
-        serde_json::json!([[2, 2, 2], [0.0, 1.0, 5.0, 10.0]])
+        json!([[2, 2, 2], [0.0, 1.0, 5.0, 10.0]])
     );
+}
+
+#[test]
+fn invalid_histogram_requests_are_rejected() {
+    for spec in [
+        HistogramSpec::Edges(vec![1.0]),
+        HistogramSpec::Edges(vec![0.0, f64::NAN]),
+        HistogramSpec::Edges(vec![2.0, 1.0]),
+        HistogramSpec::Bins {
+            count: 4,
+            range: Some((1.0, 0.0)),
+            dtype: None,
+        },
+        HistogramSpec::Bins {
+            count: 4,
+            range: Some((0.0, f64::INFINITY)),
+            dtype: None,
+        },
+    ] {
+        let opts = StatsOptions::default().with_histogram(spec.clone());
+        assert!(dense_stats(&[1.0f32], &opts).is_err(), "{spec:?}");
+    }
 }
 
 #[test]
 fn histogram_hist_dtype_controls_edge_precision() {
     let data = [0.0f32, 0.5, 1.0];
-    let opts_f32 = StatsOptions {
-        histogram_bins: 3,
-        hist_dtype: Some(HistDtype::Float32),
-        ..Default::default()
+    let edges_of = |dtype| -> Vec<f64> {
+        match dense_stats(&data, &bins(3, None, Some(dtype)))
+            .unwrap()
+            .histogram
+        {
+            Some(Histogram::Numeric { edges, .. }) => edges,
+            other => panic!("expected numeric histogram, got {other:?}"),
+        }
     };
-    let opts_f64 = StatsOptions {
-        histogram_bins: 3,
-        hist_dtype: Some(HistDtype::Float64),
-        ..Default::default()
-    };
-    let edges_f32: Vec<f64> = compute_f32_band_stats(&data, "b1", &opts_f32)["histogram"][1]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|v| v.as_f64().unwrap())
-        .collect();
-    let edges_f64: Vec<f64> = compute_f32_band_stats(&data, "b1", &opts_f64)["histogram"][1]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|v| v.as_f64().unwrap())
-        .collect();
+    let edges_f32 = edges_of(HistDtype::Float32);
+    let edges_f64 = edges_of(HistDtype::Float64);
 
     assert_eq!(edges_f32.len(), 4);
     assert_eq!(edges_f64.len(), 4);
@@ -318,35 +380,26 @@ fn histogram_hist_dtype_controls_edge_precision() {
 #[test]
 fn histogram_constant_values_widens_range_by_half() {
     let data = [5.0f32, 5.0, 5.0];
-    let opts = StatsOptions {
-        histogram_bins: 2,
-        ..Default::default()
-    };
-    let stats = compute_f32_band_stats(&data, "b1", &opts);
-
-    assert_eq!(
-        stats["histogram"],
-        serde_json::json!([[0, 3], [4.5, 5.0, 5.5]])
+    let stats = dense(
+        &data,
+        &StatsOptions::default().with_histogram(HistogramSpec::bins(2)),
     );
+
+    assert_eq!(stats["histogram"], json!([[0, 3], [4.5, 5.0, 5.5]]));
 }
 
 #[test]
 fn weighted_step_histogram_supports_explicit_edges() {
-    let opts = StatsOptions {
-        histogram_edges: Some(vec![0.0, 10.0, 20.0]),
-        ..Default::default()
-    };
-    let stats = compute_weighted_step_band_stats(
-        &[5.0, 15.0, 20.0, 25.0],
-        &[1.0, 1.0, 1.0, 1.0],
-        "w",
-        &opts,
-    )
-    .to_json();
+    let opts = StatsOptions::default().with_histogram(HistogramSpec::Edges(vec![0.0, 10.0, 20.0]));
+    let stats =
+        weighted_step_stats(&[5.0, 15.0, 20.0, 25.0], &[1.0, 1.0, 1.0, 1.0], &opts).unwrap();
 
     assert_eq!(
-        stats["histogram"],
-        serde_json::json!([[1, 2], [0.0, 10.0, 20.0]])
+        stats.histogram,
+        Some(Histogram::Numeric {
+            counts: vec![1.0, 2.0],
+            edges: vec![0.0, 10.0, 20.0],
+        })
     );
 }
 
@@ -357,76 +410,55 @@ fn weighted_step_histogram_supports_explicit_edges() {
 #[test]
 fn categorical_f32_unfiltered_reports_all_classes_and_histogram() {
     let data = [3.0f32, 1.0, 3.0, 2.0, 1.0, 3.0];
-    let opts = StatsOptions {
-        categorical: true,
-        ..Default::default()
-    };
-    let stats = compute_f32_band_stats(&data, "lc", &opts);
+    let stats = dense(&data, &categorical(None));
 
-    assert_eq!(
-        stats["categories"],
-        serde_json::json!({"1": 2, "2": 1, "3": 3})
-    );
-    assert_eq!(
-        stats["histogram"],
-        serde_json::json!([[2, 1, 3], [1, 2, 3]])
-    );
+    assert_eq!(stats["categories"], json!({"1": 2, "2": 1, "3": 3}));
+    assert_eq!(stats["histogram"], json!([[2, 1, 3], [1, 2, 3]]));
     assert_eq!(stats["majority"].as_f64().unwrap(), 3.0);
     assert_eq!(stats["minority"].as_f64().unwrap(), 2.0);
     assert_eq!(stats["unique"], 3);
+
+    // An empty category list behaves like no filter.
+    assert_eq!(dense(&data, &categorical(Some(Vec::new()))), stats);
 }
 
 #[test]
 fn categorical_f32_filtered_includes_missing_zero_in_histogram_and_excludes_unlisted() {
     let data = [1.0f32, 2.0, 2.0, 3.0];
-    let opts = StatsOptions {
-        categorical: true,
-        categories: Some(vec![2.0, 99.0]),
-        ..Default::default()
-    };
-    let stats = compute_f32_band_stats(&data, "lc", &opts);
+    let stats = dense(&data, &categorical(Some(vec![2.0, 99.0])));
 
-    assert_eq!(stats["categories"], serde_json::json!({"2": 2}));
+    assert_eq!(stats["categories"], json!({"2": 2}));
     assert!(stats["categories"].get("1").is_none());
     assert!(stats["categories"].get("3").is_none());
-    assert_eq!(stats["histogram"], serde_json::json!([[2, 0], [2, 99]]));
+    assert_eq!(stats["histogram"], json!([[2, 0], [2, 99]]));
 }
 
 #[test]
 fn categorical_fractional_values_preserve_float_keys() {
     let data = [1.5f32, 2.5, 1.5];
-    let opts = StatsOptions {
-        categorical: true,
-        ..Default::default()
-    };
-    let stats = compute_f32_band_stats(&data, "frac", &opts);
+    let stats = dense(&data, &categorical(None));
 
-    assert_eq!(stats["categories"], serde_json::json!({"1.5": 2, "2.5": 1}));
-    assert_eq!(stats["histogram"], serde_json::json!([[2, 1], [1.5, 2.5]]));
+    assert_eq!(stats["categories"], json!({"1.5": 2, "2.5": 1}));
+    assert_eq!(stats["histogram"], json!([[2, 1], [1.5, 2.5]]));
 }
 
 #[test]
 fn categorical_weighted_step_unfiltered_uses_sorted_observed_keys() {
-    let opts = StatsOptions {
-        categorical: true,
-        ..Default::default()
-    };
     let stats =
-        compute_weighted_step_band_stats(&[3.0, 1.0, 3.0], &[0.5, 1.0, 0.5], "lc", &opts).to_json();
+        weighted_step_stats(&[3.0, 1.0, 3.0], &[0.5, 1.0, 0.5], &categorical(None)).unwrap();
 
-    assert_eq!(stats["histogram"], serde_json::json!([[1, 2], [1, 3]]));
+    assert_eq!(
+        stats.histogram,
+        Some(Histogram::Categorical(vec![(1.0, 1.0), (3.0, 2.0)]))
+    );
 }
 
 #[test]
 fn empty_categorical_band_stats_has_empty_categories_and_histogram() {
-    let opts = StatsOptions {
-        categorical: true,
-        ..Default::default()
-    };
-    let stats = compute_f32_band_stats(&[], "lc", &opts);
+    let stats = dense::<f32>(&[], &categorical(None));
 
-    assert_eq!(stats["categories"], serde_json::json!({}));
-    assert_eq!(stats["histogram"], serde_json::json!([[], []]));
+    assert_eq!(stats["categories"], json!({}));
+    assert_eq!(stats["histogram"], json!([[], []]));
     assert_eq!(stats["valid_pixels"], 0);
 }
 
@@ -437,10 +469,7 @@ fn empty_categorical_band_stats_has_empty_categories_and_histogram() {
 #[test]
 fn empty_f32_and_f64_inputs_produce_null_stats() {
     let opts = StatsOptions::default();
-    for stats in [
-        compute_f32_band_stats(&[], "e32", &opts),
-        compute_f64_band_stats(&[], "e64", &opts),
-    ] {
+    for stats in [dense::<f32>(&[], &opts), dense::<f64>(&[], &opts)] {
         assert!(stats["min"].is_null());
         assert!(stats["max"].is_null());
         assert!(stats["mean"].is_null());
@@ -460,8 +489,7 @@ fn empty_f32_and_f64_inputs_produce_null_stats() {
 
 #[test]
 fn empty_weighted_step_input_produces_null_stats() {
-    let stats =
-        compute_weighted_step_band_stats(&[], &[], "ew", &StatsOptions::default()).to_json();
+    let stats = step(&[], &[], &StatsOptions::default());
 
     assert!(stats["min"].is_null());
     assert!(stats["mean"].is_null());
@@ -472,9 +500,8 @@ fn empty_weighted_step_input_produces_null_stats() {
 
 #[test]
 fn non_finite_values_are_masked_and_valid_percent_is_rounded() {
-    let stats32 = compute_f32_band_stats(
+    let stats32 = dense(
         &[1.0f32, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 3.0, 5.0],
-        "b1",
         &StatsOptions::default(),
     );
     assert_eq!(stats32["valid_pixels"], 3);
@@ -483,9 +510,8 @@ fn non_finite_values_are_masked_and_valid_percent_is_rounded() {
     assert_eq!(stats32["mean"].as_f64().unwrap(), 3.0);
 
     // 1 valid of 3 -> 33.333...% rounded to 2 decimal places.
-    let stats64 = compute_f64_band_stats(
+    let stats64 = dense(
         &[10.0f64, f64::NAN, f64::INFINITY],
-        "b1",
         &StatsOptions::default(),
     );
     assert_eq!(stats64["valid_pixels"], 1);
@@ -495,22 +521,13 @@ fn non_finite_values_are_masked_and_valid_percent_is_rounded() {
 }
 
 #[test]
-fn nodata_override_nan_does_not_mask_finite_values() {
+fn nodata_nan_does_not_mask_finite_values() {
+    let transform = ValueTransform::IDENTITY.with_nodata(f64::NAN);
+    assert_eq!(transform.nodata(), None);
     let band = BandData::F32(vec![1.0, 2.0, 3.0, 4.0].into());
-    let mut acc = BandStatsAcc::for_sample_type(SampleType::Float32, 4);
-    acc.push_tile_unmasked(
-        &band,
-        2,
-        2,
-        2,
-        TileTransformParams {
-            nodata_override: Some(f64::NAN),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    let opts = StatsOptions::default();
-    let stats = acc.finalize(&finalize_default(4, &opts));
+    let mut acc = BandStatsAcc::new(SampleType::Float32, transform, 4);
+    acc.push_tile(&band, TileRegion::new(2, 2, 2)).unwrap();
+    let stats = finish_default(acc, 4);
 
     assert_eq!(stats["valid_pixels"], 4);
     assert_eq!(stats["masked_pixels"], 0);
@@ -518,26 +535,47 @@ fn nodata_override_nan_does_not_mask_finite_values() {
 }
 
 #[test]
-fn hist_u8_nodata_override_ignores_fractional_and_out_of_range_values() {
-    let opts = StatsOptions::default();
-    for nd in [Some(5.5), Some(-1.0), Some(300.0), Some(f64::NAN)] {
+fn value_transform_rejects_non_finite_scale_or_offset() {
+    assert!(
+        ValueTransform::IDENTITY
+            .with_scale_offset(f64::NAN, 0.0)
+            .is_err()
+    );
+    assert!(
+        ValueTransform::IDENTITY
+            .with_scale_offset(1.0, f64::INFINITY)
+            .is_err()
+    );
+    let t = scaled(2.0, 1.0).with_nodata(7.0);
+    assert_eq!(t.scale_offset(), Some((2.0, 1.0)));
+    assert_eq!(t.nodata(), Some(7.0));
+    assert_eq!(ValueTransform::default(), ValueTransform::IDENTITY);
+}
+
+#[test]
+fn hist_u8_nodata_ignores_fractional_and_out_of_range_values() {
+    for nd in [5.5, -1.0, 300.0, f64::NAN] {
         let mut h = [0u64; 256];
         h[5] = 2;
         h[10] = 3;
-        let stats = BandStatsAcc::HistU8(h).finalize(&BandStatsFinalize {
-            nodata_override: nd,
-            ..finalize_default(5, &opts)
-        });
+        let acc = with_storage(
+            hist_u8(h),
+            ValueTransform::IDENTITY.with_nodata(nd),
+            SampleType::Uint8,
+        );
+        let stats = finish_default(acc, 5);
         assert_eq!(stats["valid_pixels"], 5, "unexpected mask for nd={nd:?}");
     }
 
     let mut h = [0u64; 256];
     h[5] = 2;
     h[10] = 3;
-    let masked = BandStatsAcc::HistU8(h).finalize(&BandStatsFinalize {
-        nodata_override: Some(5.0),
-        ..finalize_default(5, &opts)
-    });
+    let acc = with_storage(
+        hist_u8(h),
+        ValueTransform::IDENTITY.with_nodata(5.0),
+        SampleType::Uint8,
+    );
+    let masked = finish_default(acc, 5);
     assert_eq!(masked["valid_pixels"], 3);
     assert_eq!(masked["masked_pixels"], 2);
     assert_eq!(masked["min"].as_f64().unwrap(), 10.0);
@@ -548,61 +586,40 @@ fn hist_u8_nodata_override_ignores_fractional_and_out_of_range_values() {
 // -------------------------------------------------------------------------
 
 #[test]
-fn for_sample_type_selects_expected_accumulator_variant() {
-    assert!(matches!(
-        BandStatsAcc::for_sample_type(SampleType::Uint1, 4),
-        BandStatsAcc::HistU8(_)
-    ));
-    assert!(matches!(
-        BandStatsAcc::for_sample_type(SampleType::Uint4, 4),
-        BandStatsAcc::HistU8(_)
-    ));
-    assert!(matches!(
-        BandStatsAcc::for_sample_type(SampleType::Uint8, 4),
-        BandStatsAcc::HistU8(_)
-    ));
-    assert!(matches!(
-        BandStatsAcc::for_sample_type(SampleType::Uint12, 4),
-        BandStatsAcc::HistU16(ref h) if h.len() == 65_536
-    ));
-    assert!(matches!(
-        BandStatsAcc::for_sample_type(SampleType::Uint16, 4),
-        BandStatsAcc::HistU16(ref h) if h.len() == 65_536
-    ));
-    assert!(matches!(
-        BandStatsAcc::for_sample_type(SampleType::Int16, 4),
-        BandStatsAcc::Floats(_)
-    ));
-    assert!(matches!(
-        BandStatsAcc::for_sample_type(SampleType::Float32, 4),
-        BandStatsAcc::Floats(_)
-    ));
-    assert!(matches!(
-        BandStatsAcc::for_sample_type(SampleType::Int32, 4),
-        BandStatsAcc::Floats64(_)
-    ));
-    assert!(matches!(
-        BandStatsAcc::for_sample_type(SampleType::Uint32, 4),
-        BandStatsAcc::Floats64(_)
-    ));
-    assert!(matches!(
-        BandStatsAcc::for_sample_type(SampleType::Float64, 4),
-        BandStatsAcc::Floats64(_)
-    ));
+fn new_selects_expected_accumulator_storage() {
+    let storage = |st| BandStatsAcc::new(st, ValueTransform::IDENTITY, 4).acc;
+    for st in [SampleType::Uint1, SampleType::Uint4, SampleType::Uint8] {
+        assert!(matches!(storage(st), Acc::HistU8(_)), "{st:?}");
+    }
+    for st in [SampleType::Uint12, SampleType::Uint16] {
+        assert!(
+            matches!(storage(st), Acc::HistU16(ref h) if h.len() == 65_536),
+            "{st:?}"
+        );
+    }
+    for st in [SampleType::Int16, SampleType::Float32] {
+        assert!(matches!(storage(st), Acc::Floats(_)), "{st:?}");
+    }
+    for st in [SampleType::Int32, SampleType::Uint32, SampleType::Float64] {
+        assert!(matches!(storage(st), Acc::Floats64(_)), "{st:?}");
+    }
+    let debug = format!(
+        "{:?}",
+        BandStatsAcc::new(SampleType::Uint8, ValueTransform::IDENTITY, 0)
+    );
+    assert!(debug.contains("hist_u8"), "{debug}");
 }
 
 #[test]
-fn push_tile_unmasked_u8_respects_row_stride_and_nodata() {
+fn push_tile_u8_respects_row_stride_and_nodata() {
     // 4x2 tile, reading only the left 2x2 sub-window; columns 2..4 hold sentinel 200.
     let band = BandData::U8 {
         data: vec![10, 0, 200, 200, 30, 50, 200, 200].into(),
         nodata: Some(0),
     };
-    let mut acc = BandStatsAcc::for_sample_type(SampleType::Uint8, 4);
-    acc.push_tile_unmasked(&band, 4, 2, 2, TileTransformParams::default())
-        .unwrap();
-    let opts = StatsOptions::default();
-    let stats = acc.finalize(&finalize_default(4, &opts));
+    let mut acc = BandStatsAcc::new(SampleType::Uint8, ValueTransform::IDENTITY, 4);
+    acc.push_tile(&band, TileRegion::new(4, 2, 2)).unwrap();
+    let stats = finish_default(acc, 4);
 
     assert_eq!(stats["valid_pixels"], 3);
     assert_eq!(stats["masked_pixels"], 1);
@@ -612,7 +629,7 @@ fn push_tile_unmasked_u8_respects_row_stride_and_nodata() {
 }
 
 #[test]
-fn push_tile_unmasked_rgb_u8_channel_selects_target_channel() {
+fn push_tile_rgb_u8_channel_selects_target_channel() {
     // 2x2 interleaved RGB; green channel is [10, 255 (nodata), 30, 50].
     let rgb: Vec<u8> = vec![
         1, 10, 2, // (0,0)
@@ -625,11 +642,9 @@ fn push_tile_unmasked_rgb_u8_channel_selects_target_channel() {
         channel: 1,
         nodata: Some(255),
     };
-    let mut acc = BandStatsAcc::for_sample_type(SampleType::Uint8, 4);
-    acc.push_tile_unmasked(&band, 2, 2, 2, TileTransformParams::default())
-        .unwrap();
-    let opts = StatsOptions::default();
-    let stats = acc.finalize(&finalize_default(4, &opts));
+    let mut acc = BandStatsAcc::new(SampleType::Uint8, ValueTransform::IDENTITY, 4);
+    acc.push_tile(&band, TileRegion::new(2, 2, 2)).unwrap();
+    let stats = finish_default(acc, 4);
 
     assert_eq!(stats["valid_pixels"], 3);
     assert_eq!(stats["masked_pixels"], 1);
@@ -639,16 +654,14 @@ fn push_tile_unmasked_rgb_u8_channel_selects_target_channel() {
 }
 
 #[test]
-fn push_tile_unmasked_u16_fast_path_above_u8_range() {
+fn push_tile_u16_fast_path_above_u8_range() {
     let band = BandData::U16 {
         data: vec![1000, 2000, 3000, 65535].into(),
         nodata: Some(65535),
     };
-    let mut acc = BandStatsAcc::for_sample_type(SampleType::Uint16, 4);
-    acc.push_tile_unmasked(&band, 2, 2, 2, TileTransformParams::default())
-        .unwrap();
-    let opts = StatsOptions::default();
-    let stats = acc.finalize(&finalize_default(4, &opts));
+    let mut acc = BandStatsAcc::new(SampleType::Uint16, ValueTransform::IDENTITY, 4);
+    acc.push_tile(&band, TileRegion::new(2, 2, 2)).unwrap();
+    let stats = finish_default(acc, 4);
 
     assert_eq!(stats["valid_pixels"], 3);
     assert_eq!(stats["masked_pixels"], 1);
@@ -658,24 +671,13 @@ fn push_tile_unmasked_u16_fast_path_above_u8_range() {
 }
 
 #[test]
-fn push_tile_unmasked_f32_applies_unscale_and_nodata_override() {
+fn push_tile_f32_applies_unscale_and_nodata() {
     let band = BandData::F32(vec![10.0, 20.0, -9999.0, 30.0].into());
-    let mut acc = BandStatsAcc::for_sample_type(SampleType::Float32, 4);
-    acc.push_tile_unmasked(
-        &band,
-        2,
-        2,
-        2,
-        TileTransformParams {
-            unscale: true,
-            scale: 0.5,
-            offset: 5.0,
-            nodata_override: Some(-9999.0),
-        },
-    )
-    .unwrap();
-    let opts = StatsOptions::default();
-    let stats = acc.finalize(&finalize_default(4, &opts));
+    let transform = scaled(0.5, 5.0).with_nodata(-9999.0);
+    let mut acc = BandStatsAcc::new(SampleType::Float32, transform, 4);
+    assert_eq!(acc.transform(), transform);
+    acc.push_tile(&band, TileRegion::new(2, 2, 2)).unwrap();
+    let stats = finish_default(acc, 4);
 
     // Unscaled valid pixels: [10*0.5+5=10, 20*0.5+5=15, 30*0.5+5=20].
     assert_eq!(stats["valid_pixels"], 3);
@@ -686,28 +688,15 @@ fn push_tile_unmasked_f32_applies_unscale_and_nodata_override() {
 }
 
 #[test]
-fn push_tile_unmasked_i64_with_valid_mask_and_unscale() {
+fn push_tile_i64_with_valid_mask_and_unscale() {
     let band = BandData::I64 {
         data: vec![-10, 20, 30, 40].into(),
         nodata: Some(-10),
         valid: Some(vec![1, 1, 0, 1].into()),
     };
-    let mut acc = BandStatsAcc::for_sample_type(SampleType::Int64, 4);
-    acc.push_tile_unmasked(
-        &band,
-        2,
-        2,
-        2,
-        TileTransformParams {
-            unscale: true,
-            scale: 2.0,
-            offset: 1.0,
-            nodata_override: None,
-        },
-    )
-    .unwrap();
-    let opts = StatsOptions::default();
-    let stats = acc.finalize(&finalize_default(4, &opts));
+    let mut acc = BandStatsAcc::new(SampleType::Int64, scaled(2.0, 1.0), 4);
+    acc.push_tile(&band, TileRegion::new(2, 2, 2)).unwrap();
+    let stats = finish_default(acc, 4);
 
     // Valid non-nodata values: 20 -> 41, 40 -> 81.
     assert_eq!(stats["valid_pixels"], 2);
@@ -724,18 +713,10 @@ fn push_tile_masked_u16_respects_mask_bits_and_nodata() {
         data: vec![100, 200, 999, 999, 300, 999].into(),
         nodata: Some(999),
     };
-    let mut acc = BandStatsAcc::for_sample_type(SampleType::Uint16, 4);
-    acc.push_tile_masked(
-        &band,
-        3,
-        2,
-        2,
-        &[1, 0, 1, 1],
-        TileTransformParams::default(),
-    )
-    .unwrap();
-    let opts = StatsOptions::default();
-    let stats = acc.finalize(&finalize_default(4, &opts));
+    let mut acc = BandStatsAcc::new(SampleType::Uint16, ValueTransform::IDENTITY, 4);
+    acc.push_tile_masked(&band, TileRegion::new(3, 2, 2), &[1, 0, 1, 1])
+        .unwrap();
+    let stats = finish_default(acc, 4);
 
     assert_eq!(stats["valid_pixels"], 2);
     assert_eq!(stats["min"].as_f64().unwrap(), 100.0);
@@ -744,75 +725,58 @@ fn push_tile_masked_u16_respects_mask_bits_and_nodata() {
 }
 
 #[test]
-fn push_tile_strided_with_unmasked_and_masked_sampling() {
+fn push_tile_strided_unmasked_and_masked_sampling() {
     // 4x4 grid with values 0..16.
     let vals: Vec<f32> = (0..16).map(|i| i as f32).collect();
-    let band = BandData::F32(vals.clone().into());
-    let win = TileStrideWindow {
-        tile_width: 4,
-        x_max: 4,
-        y_max: 4,
-        lx0: 1,
-        ly0: 0,
-        step: 2,
-    };
+    let band = BandData::F32(vals.into());
+    let region = TileRegion::new(4, 4, 4).strided(1, 0, NonZeroUsize::new(2).unwrap());
+    assert_eq!(
+        (region.row_stride(), region.width(), region.height()),
+        (4, 4, 4)
+    );
 
     // Unmasked visits (1,0)=1, (3,0)=3, (1,2)=9, (3,2)=11.
-    let mut acc_unmasked = BandStatsAcc::Floats(Vec::new());
-    acc_unmasked
-        .push_tile_strided_with(&band, win, None, TileTransformParams::default())
-        .unwrap();
-    assert!(matches!(acc_unmasked, BandStatsAcc::Floats(ref v) if v == &[1.0, 3.0, 9.0, 11.0]));
+    let mut acc_unmasked = BandStatsAcc::new(SampleType::Float32, ValueTransform::IDENTITY, 0);
+    acc_unmasked.push_tile(&band, region).unwrap();
+    assert!(matches!(acc_unmasked.acc, Acc::Floats(ref v) if v == &[1.0, 3.0, 9.0, 11.0]));
 
-    // Masked keeps only (1,0)=1 and (1,2)=9.
-    let mut acc_masked = BandStatsAcc::Floats(Vec::new());
+    // Masked (one byte per sample) keeps only (1,0)=1 and (1,2)=9.
+    let mut acc_masked = BandStatsAcc::new(SampleType::Float32, ValueTransform::IDENTITY, 0);
     acc_masked
-        .push_tile_strided_with(
-            &band,
-            win,
-            Some(&[1, 0, 1, 0]),
-            TileTransformParams::default(),
-        )
+        .push_tile_masked(&band, region, &[1, 0, 1, 0])
         .unwrap();
-    assert!(matches!(acc_masked, BandStatsAcc::Floats(ref v) if v == &[1.0, 9.0]));
+    assert!(matches!(acc_masked.acc, Acc::Floats(ref v) if v == &[1.0, 9.0]));
+
+    // A strided mask shorter than the sample count is rejected.
+    assert!(matches!(
+        acc_masked.push_tile_masked(&band, region, &[1, 0, 1]),
+        Err(crate::Error::LengthMismatch {
+            expected: 4,
+            actual: 3,
+            ..
+        })
+    ));
 }
 
 #[test]
 fn push_tile_coords_samples_explicit_coordinates_with_unscale() {
     // 3x3 grid: row 0=[0,1,2], row 1=[3,4,5], row 2=[6,7,8].
     let band = BandData::F64((0..9).map(|i| i as f64).collect::<Vec<_>>().into());
-    let mut acc = BandStatsAcc::Floats64(Vec::new());
-    acc.push_tile_coords(
-        &band,
-        3,
-        &[0, 2],
-        &[1, 2],
-        TileTransformParams {
-            unscale: true,
-            scale: 10.0,
-            offset: -1.0,
-            nodata_override: None,
-        },
-    )
-    .unwrap();
+    let mut acc = BandStatsAcc::new(SampleType::Float64, scaled(10.0, -1.0), 0);
+    acc.push_tile_coords(&band, 3, &[0, 2], &[1, 2]).unwrap();
 
     // Visits (0,1)=3, (2,1)=5, (0,2)=6, (2,2)=8 -> unscaled [29, 49, 59, 79].
-    assert!(matches!(acc, BandStatsAcc::Floats64(ref v) if v == &[29.0, 49.0, 59.0, 79.0]));
+    assert!(matches!(acc.acc, Acc::Floats64(ref v) if v == &[29.0, 49.0, 59.0, 79.0]));
 }
 
 #[test]
-fn hist_u16_finalize_positive_unscale_transforms_stats() {
-    let mut h = vec![0u64; 65_536];
+fn hist_u16_finish_positive_unscale_transforms_stats() {
+    let mut h = zeroed_hist::<65_536>();
     h[100] = 1;
     h[200] = 1;
     h[300] = 1;
-    let opts = StatsOptions::default();
-    let stats = BandStatsAcc::HistU16(h).finalize(&BandStatsFinalize {
-        unscale: true,
-        scale: 0.01,
-        offset: -1.0,
-        ..finalize_default(3, &opts)
-    });
+    let acc = with_storage(Acc::HistU16(h), scaled(0.01, -1.0), SampleType::Uint16);
+    let stats = finish_default(acc, 3);
 
     // Raw [100, 200, 300] * 0.01 - 1.0 = [0.0, 1.0, 2.0].
     assert!((stats["min"].as_f64().unwrap() - 0.0).abs() < 1e-6);
@@ -892,12 +856,41 @@ fn f32_sortable_u32_round_trips_and_preserves_order() {
 }
 
 #[test]
+fn sealed_sample_sort_keys_preserve_order() {
+    use super::sealed::Sealed;
+
+    let mut keys: Vec<u32> = [3.0f32, -1.0, 0.5, -0.0]
+        .iter()
+        .map(|&v| v.to_sort_key())
+        .collect();
+    <f32 as Sealed>::sort_keys(&mut keys);
+    let back: Vec<f64> = keys
+        .iter()
+        .map(|&k| <f32 as Sealed>::sort_key_to_f64(k))
+        .collect();
+    assert_eq!(back, [-1.0, 0.0, 0.5, 3.0]);
+
+    let mut keys: Vec<u64> = [1e300f64, -2.5, 16_777_217.0]
+        .iter()
+        .map(|&v| v.to_sort_key())
+        .collect();
+    <f64 as Sealed>::sort_keys(&mut keys);
+    let back: Vec<f64> = keys
+        .iter()
+        .map(|&k| <f64 as Sealed>::sort_key_to_f64(k))
+        .collect();
+    assert_eq!(back, [-2.5, 16_777_217.0, 1e300]);
+    assert_eq!(<f64 as Sealed>::HIST_DTYPE, Some(HistDtype::Float64));
+    assert_eq!(<f32 as Sealed>::HIST_DTYPE, None);
+}
+
+#[test]
 fn finalize_sorted_handles_constant_256_block_fast_path() {
     // 260 copies of 10.0 and 40 copies of 20.0 (300 total) exercises the 256-element
     // constant-run fast path in `finalize_sorted`.
     let mut data = vec![10.0f32; 260];
     data.extend(std::iter::repeat_n(20.0f32, 40));
-    let stats = compute_f32_band_stats(&data, "block", &StatsOptions::default());
+    let stats = dense(&data, &StatsOptions::default());
 
     assert_eq!(stats["min"].as_f64().unwrap(), 10.0);
     assert_eq!(stats["max"].as_f64().unwrap(), 20.0);
@@ -911,18 +904,18 @@ fn finalize_sorted_handles_constant_256_block_fast_path() {
 
 #[test]
 fn dense_and_weighted_stats_handle_underflow_categorical_midpoint_and_p100() {
+    let sort = |v: &mut [f64]| v.sort_unstable_by(f64::total_cmp);
+
     // 1. Tiny variance [0, 2^-600] must not underflow std to 0.
     let tiny = 2.0f64.powi(-600);
     let s = BandStatsAcc::finalize_sorted(
         vec![0.0, tiny],
         2,
-        "b1",
         &StatsOptions::default(),
         HistDtype::Float64,
-        |v| v.sort_unstable_by(f64::total_cmp),
-    )
-    .to_json();
-    assert_eq!(s["std"].as_f64(), Some(2.0f64.powi(-601)));
+        sort,
+    );
+    assert_eq!(s.std, Some(2.0f64.powi(-601)));
 
     // 2. Toggling categorical must not change sum or mean.
     let big = (1u64 << 54) as f64;
@@ -930,26 +923,13 @@ fn dense_and_weighted_stats_handle_underflow_categorical_midpoint_and_p100() {
     let s1 = BandStatsAcc::finalize_sorted(
         data.clone(),
         4,
-        "b1",
         &StatsOptions::default(),
         HistDtype::Float64,
-        |v| v.sort_unstable_by(f64::total_cmp),
-    )
-    .to_json();
-    let s2 = BandStatsAcc::finalize_sorted(
-        data,
-        4,
-        "b1",
-        &StatsOptions {
-            categorical: true,
-            ..Default::default()
-        },
-        HistDtype::Float64,
-        |v| v.sort_unstable_by(f64::total_cmp),
-    )
-    .to_json();
-    assert_eq!(s1["sum"], s2["sum"]);
-    assert_eq!(s1["mean"], s2["mean"]);
+        sort,
+    );
+    let s2 = BandStatsAcc::finalize_sorted(data, 4, &categorical(None), HistDtype::Float64, sort);
+    assert_eq!(s1.sum, s2.sum);
+    assert_eq!(s1.mean, s2.mean);
 
     // 3. Type-7 midpoint must not overflow on +/- 2^1023.
     let l = 2.0f64.powi(1023);
@@ -957,57 +937,57 @@ fn dense_and_weighted_stats_handle_underflow_categorical_midpoint_and_p100() {
     assert_eq!(quantile_linear_type7(&[-l, l], 0.5), 0.0);
 
     // 4. Weighted-step p100 returns the positive-mass upper endpoint and canonicalizes -0.0.
-    let ws = compute_weighted_step_band_stats(
+    let ws = step(
         &[1.0, 2.0],
         &[1.0, 2.0f32.powi(-60)],
-        "b1",
-        &StatsOptions {
-            percentiles: vec![100.0],
-            ..Default::default()
-        },
+        &StatsOptions::default().with_percentiles([100.0]),
     );
-    assert_eq!(ws.to_json()["percentile_100"].as_f64(), Some(2.0));
+    assert_eq!(ws["percentile_100"].as_f64(), Some(2.0));
 
-    let ws_zero = compute_weighted_step_band_stats(
-        &[-0.0, 0.0],
-        &[1.0, 1.0],
-        "b1",
-        &StatsOptions {
-            categorical: true,
-            categories: Some(vec![0.0]),
-            ..Default::default()
-        },
-    );
-    let BandHistogram::Categorical(v) = ws_zero.histogram else {
+    let ws_zero =
+        weighted_step_stats(&[-0.0, 0.0], &[1.0, 1.0], &categorical(Some(vec![0.0]))).unwrap();
+    let Some(Histogram::Categorical(v)) = ws_zero.histogram else {
         panic!("expected categorical")
     };
-    assert_eq!(v[0][0], 2);
+    assert_eq!(v, [(0.0, 2.0)]);
 }
 
 #[test]
-fn hist_u16_wrong_length_is_rejected_at_finalize() {
-    let opts = StatsOptions::default();
-    for len in [10usize, 65_535, 65_537] {
-        let acc = BandStatsAcc::HistU16(vec![1u64; len]);
-        let err = acc.try_finalize_typed(&finalize_default(5, &opts));
-        assert!(err.is_err(), "len {len} must be rejected");
-        // The infallible path must not panic or truncate silently into bogus stats.
-        let stats =
-            BandStatsAcc::HistU16(vec![1u64; len]).finalize_typed(&finalize_default(5, &opts));
-        assert_eq!(stats.to_json()["valid_pixels"].as_f64().unwrap_or(0.0), 0.0);
-    }
-    let ok =
-        BandStatsAcc::HistU16(vec![0u64; 65_536]).try_finalize_typed(&finalize_default(0, &opts));
-    assert!(ok.is_ok());
+fn hist_u16_empty_finishes_to_empty_stats() {
+    // Wrong-length `HistU16` storage is no longer representable (`Box<[u64; 65_536]>`); an
+    // all-zero histogram finishes to empty statistics.
+    let acc = with_storage(
+        Acc::HistU16(zeroed_hist()),
+        ValueTransform::IDENTITY,
+        SampleType::Uint16,
+    );
+    let stats = acc.finish(0, &StatsOptions::default()).unwrap();
+    assert_eq!(stats.valid_pixels, StatCount::Int(0));
+    assert_eq!(stats.min, None);
 }
 
 #[test]
-fn hist_u8_finalize_uses_uint8_sample_type() {
-    let opts = StatsOptions::default();
-    let mut h = [0u64; 256];
-    h[3] = 2;
-    let stats = BandStatsAcc::HistU8(h)
-        .try_finalize_typed(&finalize_default(2, &opts))
-        .unwrap();
-    assert_eq!(stats.to_json()["max"].as_f64(), Some(3.0));
+fn hist_u8_finish_uses_uint8_sample_type() {
+    let band = BandData::U8 {
+        data: vec![3, 3].into(),
+        nodata: None,
+    };
+    let mut acc = BandStatsAcc::new(SampleType::Uint8, ValueTransform::IDENTITY, 0);
+    acc.push_tile(&band, TileRegion::new(2, 2, 1)).unwrap();
+    let stats = acc.finish(2, &StatsOptions::default()).unwrap();
+    assert_eq!(stats.max, Some(StatScalar::F64(3.0)));
+    // Uint8 without unscaling builds float64 edges: 3 +/- 0.5 in ten bins.
+    let Some(Histogram::Numeric { edges, counts }) = stats.histogram else {
+        panic!("expected numeric histogram")
+    };
+    assert_eq!(edges.len(), 11);
+    assert_eq!((edges[0], edges[10]), (2.5, 3.5));
+    assert_eq!(counts.iter().sum::<f64>(), 2.0);
+}
+
+#[test]
+fn finish_rejects_invalid_histogram_request() {
+    let acc = BandStatsAcc::new(SampleType::Uint8, ValueTransform::IDENTITY, 0);
+    let opts = StatsOptions::default().with_histogram(HistogramSpec::Edges(Vec::new()));
+    assert!(acc.finish(0, &opts).is_err());
 }

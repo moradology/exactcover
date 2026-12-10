@@ -4,24 +4,22 @@
 //! coverage fractions in sixteenths (`k / 16.0`) for every cell, catching weight leakage between
 //! adjacent cells that total-area checks miss.
 
-#![cfg(feature = "json")]
-
 use exactcover::{
-    PixelAreaModel, StatsOptions, WeightedGeom, WeightedStatsParams,
-    compute_weighted_f64_band_stats_with_params, rasterize_exact_coverage,
+    Affine2D, AreaWeights, CellAreas, Coverage, Grid, GridKind, Polygon, Ring, StatsOptions,
+    Weighting, Window, ZonalWeights, weighted_stats,
 };
 
-fn rect_ring(x0: f64, y0: f64, x1: f64, y1: f64) -> Vec<(f64, f64)> {
-    vec![(x0, y0), (x1, y0), (x1, y1), (x0, y1), (x0, y0)]
+fn rect_ring(x0: f64, y0: f64, x1: f64, y1: f64) -> Ring {
+    vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0]]
 }
 
-fn point_in_ring(px: f64, py: f64, ring: &[(f64, f64)]) -> bool {
+fn point_in_ring(px: f64, py: f64, ring: &[[f64; 2]]) -> bool {
     let n = ring.len();
     let mut inside = false;
     let mut j = n - 1;
     for i in 0..n {
-        let (xi, yi) = ring[i];
-        let (xj, yj) = ring[j];
+        let [xi, yi] = ring[i];
+        let [xj, yj] = ring[j];
         if ((yi > py) != (yj > py)) && (px < (xj - xi) * (py - yi) / (yj - yi) + xi) {
             inside = !inside;
         }
@@ -30,7 +28,7 @@ fn point_in_ring(px: f64, py: f64, ring: &[(f64, f64)]) -> bool {
     inside
 }
 
-fn point_in_polygon(px: f64, py: f64, poly: &[Vec<(f64, f64)>]) -> bool {
+fn point_in_polygon(px: f64, py: f64, poly: &[Ring]) -> bool {
     let Some(ext) = poly.first() else {
         return false;
     };
@@ -48,7 +46,7 @@ fn point_in_polygon(px: f64, py: f64, poly: &[Vec<(f64, f64)>]) -> bool {
 /// Independent 32x32 quarter-cell occupancy oracle: evaluates every sub-cell center
 /// `(c + (sx + 0.5)/4, r + (sy + 0.5)/4)` to produce exact `k / 16.0` cell weights.
 fn bitmap_coverage_16ths(
-    polygons: &[Vec<Vec<(f64, f64)>>],
+    polygons: &[Polygon],
     c0: usize,
     r0: usize,
     win_w: usize,
@@ -75,15 +73,19 @@ fn bitmap_coverage_16ths(
     out
 }
 
+fn rasterize(polygons: &[Polygon], c0: usize, r0: usize, win_w: usize, win_h: usize) -> Coverage {
+    Coverage::rasterize(polygons, &[], &[], Window::new(c0, r0, win_w, win_h)).unwrap()
+}
+
 fn assert_weight_plane_exact(
     label: &str,
-    polygons: &[Vec<Vec<(f64, f64)>>],
+    polygons: &[Polygon],
     c0: usize,
     r0: usize,
     win_w: usize,
     win_h: usize,
 ) -> Vec<f64> {
-    let got = rasterize_exact_coverage(polygons, &[], &[], c0, r0, win_w, win_h);
+    let got = rasterize(polygons, c0, r0, win_w, win_h).into_vec();
     let exp = bitmap_coverage_16ths(polygons, c0, r0, win_w, win_h);
     assert_eq!(got.len(), exp.len());
     for dr in 0..win_h {
@@ -116,13 +118,13 @@ fn zonal_exact_coverage_matches_32x32_bitmap_cell_by_cell() {
 
     // 2. Concave L-shape with an off-grid interior hole.
     let l_outer = vec![
-        (0.5, 0.5),
-        (6.75, 0.5),
-        (6.75, 3.25),
-        (3.5, 3.25),
-        (3.5, 7.25),
-        (0.5, 7.25),
-        (0.5, 0.5),
+        [0.5, 0.5],
+        [6.75, 0.5],
+        [6.75, 3.25],
+        [3.5, 3.25],
+        [3.5, 7.25],
+        [0.5, 7.25],
+        [0.5, 0.5],
     ];
     let l_hole = rect_ring(1.25, 1.25, 2.75, 2.5);
     let l_with_hole = vec![vec![l_outer, l_hole]];
@@ -183,30 +185,33 @@ fn zonal_weighted_reducers_match_exact_bitmap_with_nodata_stripe_and_off_raster(
     let exp_mean = exp_sum / exp_count;
     let exp_valid_pct = (exp_valid_px as f64 / (exp_valid_px + exp_masked_px) as f64) * 100.0;
 
-    let opts = StatsOptions::default();
-    let area_model = PixelAreaModel::Constant(1.0);
-    let stats = compute_weighted_f64_band_stats_with_params(
+    let opts = StatsOptions::default().with_weighting(Weighting::Coverage);
+    // Unit (1 m²) cells on an 8x8 equal-area grid.
+    let grid = Grid::new(
+        Affine2D::from_gdal([0.0, 1.0, 0.0, 8.0, 0.0, -1.0]),
+        8,
+        8,
+        GridKind::Planar,
+    )
+    .unwrap();
+    let cells = CellAreas::equal_area(&grid, 1.0).unwrap();
+    let stats = weighted_stats(
         &pixels,
-        &WeightedStatsParams {
-            cov: &cov,
-            win_w: 8,
-            win_h: 8,
-            geom: WeightedGeom::Polygon {
-                area_model: &area_model,
-                total_area_px: None,
-            },
-            area_weighted: false,
-            description: "b1",
-            opts: &opts,
+        &Coverage::new(Window::new(0, 0, 8, 8), cov.clone()).unwrap(),
+        ZonalWeights::Polygon {
+            areas: AreaWeights::Cells(&cells),
+            total_area_px: None,
         },
-    );
+        &opts,
+    )
+    .unwrap();
 
-    let got_count = stats["count"].as_f64().unwrap();
-    let got_sum = stats["sum"].as_f64().unwrap();
-    let got_mean = stats["mean"].as_f64().unwrap();
-    let got_valid_px = stats["valid_pixels"].as_f64().unwrap();
-    let got_masked_px = stats["masked_pixels"].as_f64().unwrap();
-    let got_valid_pct = stats["valid_percent"].as_f64().unwrap();
+    let got_count = stats.count.as_f64();
+    let got_sum = stats.sum;
+    let got_mean = stats.mean.unwrap();
+    let got_valid_px = stats.valid_pixels.as_f64();
+    let got_masked_px = stats.masked_pixels.as_f64();
+    let got_valid_pct = stats.valid_percent;
 
     assert!(
         (got_count - exp_count).abs() < 1e-10,
@@ -246,13 +251,13 @@ fn zonal_disjoint_vs_duplicate_quarter_cell_strips_contract() {
     assert!((w_disjoint[2 * 8 + 2] - 0.5).abs() < 1e-12);
 
     // Duplicate overlapping 0.75-width strips inside cell (2,2):
-    // True geometric union is 0.75; `rasterize_exact_coverage` documents clamped per-part addition
+    // True geometric union is 0.75; `Coverage::rasterize` documents capped per-part addition
     // so duplicate partial parts saturate at min(1.0, 0.75 + 0.75) = 1.0!
     let duplicate_sat = vec![
         vec![rect_ring(2.0, 2.0, 2.75, 3.0)],
         vec![rect_ring(2.0, 2.0, 2.75, 3.0)],
     ];
-    let w_dup = rasterize_exact_coverage(&duplicate_sat, &[], &[], 0, 0, 8, 8);
+    let w_dup = rasterize(&duplicate_sat, 0, 0, 8, 8).into_vec();
     assert!(
         (w_dup[2 * 8 + 2] - 1.0).abs() < 1e-12,
         "clamped-addition multipart saturation pin: expected 1.0, got {}",
@@ -261,8 +266,8 @@ fn zonal_disjoint_vs_duplicate_quarter_cell_strips_contract() {
 
     // Non-quarter-grid analytic triangle [(0,0), (1,0), (0,0.2)] inside cell (0,0):
     // exact area = 0.5 * 1.0 * 0.2 = 0.1 (catches any 4x4 center-sampling approximation!).
-    let tri = vec![vec![(0.0, 0.0), (1.0, 0.0), (0.0, 0.2), (0.0, 0.0)]];
-    let w_tri = rasterize_exact_coverage(&[tri], &[], &[], 0, 0, 2, 2);
+    let tri = vec![vec![[0.0, 0.0], [1.0, 0.0], [0.0, 0.2], [0.0, 0.0]]];
+    let w_tri = rasterize(&[tri], 0, 0, 2, 2).into_vec();
     assert!(
         (w_tri[0] - 0.1).abs() < 1e-12,
         "analytic triangle area in cell (0,0) must be exact 0.1, got {}",

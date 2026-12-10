@@ -13,13 +13,10 @@
 #![no_main]
 
 use arbitrary::Arbitrary;
-use exactcover::{
-    ErrorKind, MAX_COVERAGE_WINDOW_CELLS, try_rasterize_exact_coverage,
-    try_rasterize_exact_coverage_with_limit,
-};
+use exactcover::{Coverage, ErrorKind, Window};
 use libfuzzer_sys::fuzz_target;
 
-type Ring = Vec<(f64, f64)>;
+type Ring = Vec<[f64; 2]>;
 type Polys = Vec<Vec<Ring>>;
 
 /// Absolute per-cell tolerance for metamorphic comparisons.
@@ -61,7 +58,7 @@ fn star(centre: (f64, f64), angles: &[u8], radii: &[f64]) -> Ring {
         .zip(radii)
         .map(|(&a, &r)| {
             let t = f64::from(a) * std::f64::consts::TAU / 256.0;
-            (snap(centre.0 + r * t.cos()), snap(centre.1 + r * t.sin()))
+            [snap(centre.0 + r * t.cos()), snap(centre.1 + r * t.sin())]
         })
         .collect()
 }
@@ -71,14 +68,16 @@ fn shoelace(ring: &Ring) -> f64 {
     (0..n)
         .map(|i| {
             let (a, b) = (ring[i], ring[(i + 1) % n]);
-            a.0 * b.1 - b.0 * a.1
+            a[0] * b[1] - b[0] * a[1]
         })
         .sum::<f64>()
         * 0.5
 }
 
 fn plane(polys: &Polys, c0: usize, r0: usize, w: usize, h: usize) -> Vec<f64> {
-    try_rasterize_exact_coverage(polys, &[], &[], c0, r0, w, h).expect("bounded window")
+    Coverage::rasterize(polys, &[], &[], Window::new(c0, r0, w, h))
+        .expect("bounded window")
+        .into_vec()
 }
 
 fn assert_close(a: &[f64], b: &[f64], what: &str) {
@@ -93,7 +92,7 @@ fn translate(polys: &Polys, dx: f64, dy: f64) -> Polys {
         .iter()
         .map(|p| {
             p.iter()
-                .map(|r| r.iter().map(|&(x, y)| (x + dx, y + dy)).collect())
+                .map(|r| r.iter().map(|&[x, y]| [x + dx, y + dy]).collect())
                 .collect()
         })
         .collect()
@@ -219,16 +218,16 @@ fuzz_target!(|case: Case| {
     // Hostile window dimensions hit the allocation guard.
     let (hw, hh) = (case.hostile.0 as usize, case.hostile.1 as usize);
     match hw.checked_mul(hh) {
-        Some(n) if n <= MAX_COVERAGE_WINDOW_CELLS => {
+        Some(n) if n <= Coverage::DEFAULT_MAX_CELLS => {
             // Small enough to be legal; check under a tight cap instead of allocating it all.
             if let Ok(cov) =
-                try_rasterize_exact_coverage_with_limit(&polys, &[], &[], 0, 0, hw, hh, 1 << 12)
+                Coverage::rasterize_with_limit(&polys, &[], &[], Window::new(0, 0, hw, hh), 1 << 12)
             {
-                assert_eq!(cov.len(), n);
+                assert_eq!(cov.as_slice().len(), n);
             }
         }
         _ => {
-            let err = try_rasterize_exact_coverage(&polys, &[], &[], 0, 0, hw, hh)
+            let err = Coverage::rasterize(&polys, &[], &[], Window::new(0, 0, hw, hh))
                 .expect_err("hostile window must be rejected");
             assert_eq!(err.kind(), ErrorKind::LimitExceeded);
         }

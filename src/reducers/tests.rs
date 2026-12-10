@@ -1,7 +1,15 @@
 use super::*;
 use crate::affine::Affine2D;
-use crate::coverage::rasterize_exact_coverage;
-use crate::coverage::{ring_area_px, wgs84_geographic_cell_area_m2, wgs84_radii_and_cos};
+use crate::band_stats::test_json::stats_json;
+use crate::band_stats::{HistogramSpec, f32_to_sortable_u32, sortable_u32_to_f32};
+use crate::coverage::{
+    rasterize_line_geodesic_lengths_m_with, ring_area_px, wgs84_geographic_cell_area_m2,
+    wgs84_radii_and_cos,
+};
+use crate::grid::{GridKind, Window};
+use crate::polygon::{Polygon, Ring};
+use crate::zone::ZoneGeometry;
+use serde_json::Value;
 
 /// Local tangent-plane `(x, y)` metres to `(lon, lat)` degrees about `(lon0, lat0)` at `(x0, y0)`.
 fn local_tangent_lonlat(lat0: f64, lon0: f64, x0: f64, y0: f64) -> impl Fn(f64, f64) -> (f64, f64) {
@@ -14,176 +22,136 @@ fn local_tangent_lonlat(lat0: f64, lon0: f64, x0: f64, y0: f64) -> impl Fn(f64, 
     }
 }
 
+/// Window-independent constant cell area of `area_m2` (an equal-area unit-pixel grid).
+fn const_areas(area_m2: f64) -> CellAreas {
+    let grid = Grid::new(
+        Affine2D::from_gdal([0.0, 1.0, 0.0, 0.0, 0.0, -1.0]),
+        1,
+        1,
+        GridKind::Planar,
+    )
+    .unwrap();
+    let cells = CellAreas::equal_area(&grid, area_m2.sqrt()).unwrap();
+    assert_eq!(cells.at(0, 0), area_m2);
+    assert!(cells.is_constant() && cells.window().is_none());
+    cells
+}
+
+fn poly_weights(areas: &CellAreas, total_area_px: Option<f64>) -> ZonalWeights<'_> {
+    ZonalWeights::Polygon {
+        areas: AreaWeights::Cells(areas),
+        total_area_px,
+    }
+}
+
+/// Coverage over `[0, w) × [0, h)`.
+fn cov(w: usize, h: usize, values: &[f64]) -> Coverage {
+    Coverage::new(Window::new(0, 0, w, h), values.to_vec()).unwrap()
+}
+
+fn raster(polys: &[Polygon], lines: &[Ring], pts: &[[f64; 2]], window: Window) -> Coverage {
+    Coverage::rasterize(polys, lines, pts, window).unwrap()
+}
+
+/// [`weighted_stats`] as TiTiler-shaped JSON.
+fn ws<T: Sample>(
+    pixels: &[T],
+    cov: &Coverage,
+    weights: ZonalWeights<'_>,
+    opts: &StatsOptions,
+) -> Value {
+    stats_json(&weighted_stats(pixels, cov, weights, opts).unwrap())
+}
+
+fn rect(x0: f64, y0: f64, x1: f64, y1: f64) -> Ring {
+    vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0]]
+}
+
 #[test]
 fn overlapping_geometry_collection_is_fully_valid_over_valid_data() {
     // 10x10 one-degree grid of valid data; two 5x5 squares sharing a 2x2 corner (union 46).
     let data = vec![1.0f32; 100];
-    let gc = serde_json::json!({"type": "GeometryCollection", "geometries": [
-        {"type": "Polygon", "coordinates": [[[1.0, 1.0], [6.0, 1.0], [6.0, 6.0], [1.0, 6.0], [1.0, 1.0]]]},
-        {"type": "Polygon", "coordinates": [[[4.0, 4.0], [9.0, 4.0], [9.0, 9.0], [4.0, 9.0], [4.0, 4.0]]]}
-    ]});
-    let (pm, _) = crate::PolygonMask::from_geojson(&gc).unwrap();
-    let out = compute_exact_grid_polygon_stats(
-        &[("b1", "b1", &data)],
-        [0.0, 0.0, 10.0, 10.0],
-        10,
-        10,
+    let gc = ZoneGeometry::GeometryCollection(vec![
+        ZoneGeometry::Polygon(vec![rect(1.0, 1.0, 6.0, 6.0)]),
+        ZoneGeometry::Polygon(vec![rect(4.0, 4.0, 9.0, 9.0)]),
+    ]);
+    let pm = PolygonMask::from_geometry(&gc).unwrap();
+    let grid = Grid::from_bbox([0.0, 0.0, 10.0, 10.0], 10, 10, GridKind::Geographic).unwrap();
+    let out = zonal_stats(
+        &grid,
         &pm,
+        &[Band {
+            name: "b1",
+            data: &data,
+        }],
         &StatsOptions::default(),
+        None,
     )
     .unwrap();
-    let b1 = &out["b1"];
-    assert!((b1["count"].as_f64().unwrap() - 46.0).abs() < 1e-6, "{b1}");
-    assert_eq!(b1["valid_percent"].as_f64(), Some(100.0), "{b1}");
-    assert_eq!(b1["masked_pixels"].as_f64(), Some(0.0), "{b1}");
-}
-
-fn sum_cov(cov: &[f64]) -> f64 {
-    cov.iter().sum()
+    let b1 = &out[0];
+    assert!((b1.count.as_f64() - 46.0).abs() < 1e-6, "{b1:?}");
+    assert_eq!(b1.valid_percent, 100.0, "{b1:?}");
+    assert_eq!(b1.masked_pixels.as_f64(), 0.0, "{b1:?}");
 }
 
 #[test]
 fn exact_coverage_matches_analytic_area_to_1e_6_on_all_shapes() {
+    let sum = |poly: Ring, w: usize, h: usize| {
+        raster(&[vec![poly]], &[], &[], Window::new(0, 0, w, h)).sum()
+    };
     // 1. 3x3 grid-aligned (true = 9.0)
-    let poly = vec![vec![vec![
-        (2.0, 2.0),
-        (5.0, 2.0),
-        (5.0, 5.0),
-        (2.0, 5.0),
-        (2.0, 2.0),
-    ]]];
-    let cov = rasterize_exact_coverage(&poly, &[], &[], 0, 0, 10, 10);
-    assert!((sum_cov(&cov) - 9.0).abs() < 1e-12);
-
+    assert!((sum(rect(2.0, 2.0, 5.0, 5.0), 10, 10) - 9.0).abs() < 1e-12);
     // 2. 3x3 shifted half a pixel (true = 9.0)
-    let poly = vec![vec![vec![
-        (2.5, 2.5),
-        (5.5, 2.5),
-        (5.5, 5.5),
-        (2.5, 5.5),
-        (2.5, 2.5),
-    ]]];
-    let cov = rasterize_exact_coverage(&poly, &[], &[], 0, 0, 10, 10);
-    assert!((sum_cov(&cov) - 9.0).abs() < 1e-12);
-
+    assert!((sum(rect(2.5, 2.5, 5.5, 5.5), 10, 10) - 9.0).abs() < 1e-12);
     // 3. 3x3 grown 0.1 px per side -> 3.2 x 3.2 (true = 10.24)
-    let poly = vec![vec![vec![
-        (1.9, 1.9),
-        (5.1, 1.9),
-        (5.1, 5.1),
-        (1.9, 5.1),
-        (1.9, 1.9),
-    ]]];
-    let cov = rasterize_exact_coverage(&poly, &[], &[], 0, 0, 10, 10);
-    assert!((sum_cov(&cov) - 10.24).abs() < 1e-12);
-
+    assert!((sum(rect(1.9, 1.9, 5.1, 5.1), 10, 10) - 10.24).abs() < 1e-12);
     // 4. Sliver 0.2 px wide by 100 long (true = 20.0)
-    let poly = vec![vec![vec![
-        (5.3, 1.0),
-        (5.5, 1.0),
-        (5.5, 101.0),
-        (5.3, 101.0),
-        (5.3, 1.0),
-    ]]];
-    let cov = rasterize_exact_coverage(&poly, &[], &[], 0, 0, 10, 105);
-    assert!((sum_cov(&cov) - 20.0).abs() < 1e-12);
-
+    assert!((sum(rect(5.3, 1.0, 5.5, 101.0), 10, 105) - 20.0).abs() < 1e-12);
     // 5. Right triangle 100x100 (true = 5000.0)
-    let poly = vec![vec![vec![
-        (1.3, 2.7),
-        (101.3, 2.7),
-        (101.3, 102.7),
-        (1.3, 2.7),
-    ]]];
-    let cov = rasterize_exact_coverage(&poly, &[], &[], 0, 0, 110, 110);
-    assert!((sum_cov(&cov) - 5000.0).abs() < 1e-9);
-
+    let tri = vec![[1.3, 2.7], [101.3, 2.7], [101.3, 102.7], [1.3, 2.7]];
+    assert!((sum(tri, 110, 110) - 5000.0).abs() < 1e-9);
     // 6. 50x50 square (true = 2500.0)
-    let poly = vec![vec![vec![
-        (3.7, 4.2),
-        (53.7, 4.2),
-        (53.7, 54.2),
-        (3.7, 54.2),
-        (3.7, 4.2),
-    ]]];
-    let cov = rasterize_exact_coverage(&poly, &[], &[], 0, 0, 60, 60);
-    assert!((sum_cov(&cov) - 2500.0).abs() < 1e-10);
+    assert!((sum(rect(3.7, 4.2, 53.7, 54.2), 60, 60) - 2500.0).abs() < 1e-10);
 }
 
 #[test]
 fn adjacent_polygons_holes_multipolygon_and_subpixel() {
+    let w10 = Window::new(0, 0, 10, 10);
     // Adjacent polygons split along a diagonal line inside cells -> sum equals union with no double count
-    let left = vec![vec![vec![(1.2, 1.3), (4.7, 1.3), (4.7, 6.8), (1.2, 1.3)]]];
-    let right = vec![vec![vec![(1.2, 1.3), (4.7, 6.8), (1.2, 6.8), (1.2, 1.3)]]];
-    let union = vec![vec![vec![
-        (1.2, 1.3),
-        (4.7, 1.3),
-        (4.7, 6.8),
-        (1.2, 6.8),
-        (1.2, 1.3),
-    ]]];
-    let cl = rasterize_exact_coverage(&left, &[], &[], 0, 0, 10, 10);
-    let cr = rasterize_exact_coverage(&right, &[], &[], 0, 0, 10, 10);
-    let cu = rasterize_exact_coverage(&union, &[], &[], 0, 0, 10, 10);
-    for i in 0..cu.len() {
+    let left = vec![vec![[1.2, 1.3], [4.7, 1.3], [4.7, 6.8], [1.2, 1.3]]];
+    let right = vec![vec![[1.2, 1.3], [4.7, 6.8], [1.2, 6.8], [1.2, 1.3]]];
+    let union = vec![rect(1.2, 1.3, 4.7, 6.8)];
+    let cl = raster(&[left], &[], &[], w10);
+    let cr = raster(&[right], &[], &[], w10);
+    let cu = raster(&[union], &[], &[], w10);
+    for i in 0..cu.as_slice().len() {
         assert!(
-            (cl[i] + cr[i] - cu[i]).abs() < 1e-12,
+            (cl.as_slice()[i] + cr.as_slice()[i] - cu.as_slice()[i]).abs() < 1e-12,
             "cell {i} double-count mismatch"
         );
     }
 
     // Polygon with hole: 6x6 outer (36) minus 2x2 hole (4) = 32.0
-    let with_hole = vec![vec![
-        vec![(1.0, 1.0), (7.0, 1.0), (7.0, 7.0), (1.0, 7.0), (1.0, 1.0)],
-        vec![(3.0, 3.0), (5.0, 3.0), (5.0, 5.0), (3.0, 5.0), (3.0, 3.0)],
-    ]];
-    let ch = rasterize_exact_coverage(&with_hole, &[], &[], 0, 0, 10, 10);
-    assert!((sum_cov(&ch) - 32.0).abs() < 1e-12);
+    let with_hole = vec![rect(1.0, 1.0, 7.0, 7.0), rect(3.0, 3.0, 5.0, 5.0)];
+    assert!((raster(&[with_hole], &[], &[], w10).sum() - 32.0).abs() < 1e-12);
 
     // MultiPolygon: two disjoint 2x2 squares = 8.0
     let mp = vec![
-        vec![vec![
-            (0.5, 0.5),
-            (2.5, 0.5),
-            (2.5, 2.5),
-            (0.5, 2.5),
-            (0.5, 0.5),
-        ]],
-        vec![vec![
-            (5.2, 5.2),
-            (7.2, 5.2),
-            (7.2, 7.2),
-            (5.2, 7.2),
-            (5.2, 5.2),
-        ]],
+        vec![rect(0.5, 0.5, 2.5, 2.5)],
+        vec![rect(5.2, 5.2, 7.2, 7.2)],
     ];
-    let cm = rasterize_exact_coverage(&mp, &[], &[], 0, 0, 10, 10);
-    assert!((sum_cov(&cm) - 8.0).abs() < 1e-12);
+    assert!((raster(&mp, &[], &[], w10).sum() - 8.0).abs() < 1e-12);
 
     // Sub-pixel polygon (0.2 x 0.3 = 0.06) inside pixel (4, 4) returns fractional weight & pixel value
-    let tiny = vec![vec![vec![
-        (4.2, 4.3),
-        (4.4, 4.3),
-        (4.4, 4.6),
-        (4.2, 4.6),
-        (4.2, 4.3),
-    ]]];
-    let ct = rasterize_exact_coverage(&tiny, &[], &[], 4, 4, 1, 1);
-    assert!((ct[0] - 0.06).abs() < 1e-12);
-    let st = compute_typed_weighted_band_stats(
+    let tiny = vec![rect(4.2, 4.3, 4.4, 4.6)];
+    let ct = raster(&[tiny], &[], &[], Window::new(4, 4, 1, 1));
+    assert!((ct.at(0, 0) - 0.06).abs() < 1e-12);
+    let areas = const_areas(900.0);
+    let st = ws(
         &[42.5_f32],
-        &WeightedStatsParams {
-            cov: &ct,
-            win_w: 1,
-            win_h: 1,
-            geom: WeightedGeom::Polygon {
-                area_model: &PixelAreaModel::Constant(900.0),
-                total_area_px: None,
-            },
-            area_weighted: true,
-            description: "b1",
-            opts: &StatsOptions::default(),
-        },
+        &ct,
+        poly_weights(&areas, None),
+        &StatsOptions::default(),
     );
     assert!((st["count"].as_f64().unwrap() - 0.06).abs() < 1e-12);
     assert!((st["mean"].as_f64().unwrap() - 42.5).abs() < 1e-6);
@@ -211,14 +179,8 @@ fn ellipsoidal_area_and_40n_60n_cos_weighted_mean() {
     let win_w = 20usize;
     let win_h = 400usize;
     let step = 20.0 / win_h as f64;
-    let p2c = Affine2D {
-        a: step,
-        b: 0.0,
-        c: 0.0,
-        d: 0.0,
-        e: -step,
-        f: 60.0,
-    };
+    let p2c = Affine2D::from_gdal([0.0, step, 0.0, 60.0, 0.0, -step]);
+    let grid = Grid::new(p2c, win_w as u32, win_h as u32, GridKind::Geographic).unwrap();
     let mut pixels = vec![0.0_f32; win_w * win_h];
     for r in 0..win_h {
         let lat_center = 60.0 - (r as f64 + 0.5) * step;
@@ -226,39 +188,15 @@ fn ellipsoidal_area_and_40n_60n_cos_weighted_mean() {
             pixels[r * win_w + c] = lat_center as f32;
         }
     }
-    let cov = vec![1.0_f64; win_w * win_h];
-    let area_model = PixelAreaModel::geographic(&p2c, 0, 0, win_w, win_h);
-    let default_opts = StatsOptions::default();
-    let st_weighted = compute_typed_weighted_band_stats(
-        &pixels,
-        &WeightedStatsParams {
-            cov: &cov,
-            win_w,
-            win_h,
-            geom: WeightedGeom::Polygon {
-                area_model: &area_model,
-                total_area_px: None,
-            },
-            area_weighted: true,
-            description: "lat",
-            opts: &default_opts,
-        },
-    );
-    let st_unweighted = compute_typed_weighted_band_stats(
-        &pixels,
-        &WeightedStatsParams {
-            cov: &cov,
-            win_w,
-            win_h,
-            geom: WeightedGeom::Polygon {
-                area_model: &area_model,
-                total_area_px: None,
-            },
-            area_weighted: false,
-            description: "lat",
-            opts: &default_opts,
-        },
-    );
+    let full = cov(win_w, win_h, &vec![1.0_f64; win_w * win_h]);
+    let areas = CellAreas::geographic(&grid, grid.window());
+    assert!(!areas.is_constant());
+    let area_opts = StatsOptions::default();
+    let cov_opts = StatsOptions::default().with_weighting(Weighting::Coverage);
+    let st_weighted =
+        weighted_stats(&pixels, &full, poly_weights(&areas, None), &area_opts).unwrap();
+    let st_unweighted =
+        weighted_stats(&pixels, &full, poly_weights(&areas, None), &cov_opts).unwrap();
 
     // Exact analytic WGS84 ellipsoidal mean latitude over 40..60N:
     // Compare against exact sum(lat_center * band_area) / sum(band_area) (~49.306° vs 50.0° unweighted)
@@ -272,8 +210,8 @@ fn ellipsoidal_area_and_40n_60n_cos_weighted_mean() {
         den += a;
     }
     let expected_weighted = num / den;
-    let got_weighted = st_weighted["mean"].as_f64().unwrap();
-    let got_unweighted = st_unweighted["mean"].as_f64().unwrap();
+    let got_weighted = st_weighted.mean.unwrap();
+    let got_unweighted = st_unweighted.mean.unwrap();
     assert!(
         ((got_weighted - expected_weighted) / expected_weighted).abs() < 1e-6,
         "weighted mean {got_weighted} vs analytic {expected_weighted}"
@@ -287,25 +225,16 @@ fn ellipsoidal_area_and_40n_60n_cos_weighted_mean() {
         "40N..60N ellipsoidal mean should be ~49.306°, got {got_weighted}"
     );
 
-    // 3. Small UTM polygon: PixelAreaModel short-circuits to Constant so area_weighted true == false
-    let p2c_utm = Affine2D {
-        a: 30.0,
-        b: 0.0,
-        c: 500_000.0,
-        d: 0.0,
-        e: -30.0,
-        f: 0.0,
-    };
-    let utm_model = PixelAreaModel::from_mapping(
-        &p2c_utm,
-        0,
-        0,
-        10,
-        10,
+    // 3. Small UTM polygon: CellAreas short-circuits to a constant so area weighting == coverage
+    let p2c_utm = Affine2D::from_gdal([500_000.0, 30.0, 0.0, 0.0, 0.0, -30.0]);
+    let utm_grid = Grid::new(p2c_utm, 10, 10, GridKind::Planar).unwrap();
+    let utm_areas = CellAreas::from_mapping(
+        &utm_grid,
+        utm_grid.window(),
         local_tangent_lonlat(0.0, -123.0, 500_000.0, 0.0),
     );
     assert!(
-        utm_model.is_constant(),
+        utm_areas.is_constant(),
         "small UTM window must short-circuit to Constant"
     );
 }
@@ -324,138 +253,78 @@ fn q1_q2_q3_zero_cov_categorical_and_point_line_semantics() {
         }
     }
     let ring = vec![
-        (1.0 - 1e-15, 1.0 - 1e-15),
-        (4.0 + 1e-15, 1.0 - 1e-15),
-        (4.0 + 1e-15, 4.0 + 1e-15),
-        (1.0 - 1e-15, 4.0 + 1e-15),
-        (1.0 - 1e-15, 1.0 - 1e-15),
+        [1.0 - 1e-15, 1.0 - 1e-15],
+        [4.0 + 1e-15, 1.0 - 1e-15],
+        [4.0 + 1e-15, 4.0 + 1e-15],
+        [1.0 - 1e-15, 4.0 + 1e-15],
+        [1.0 - 1e-15, 1.0 - 1e-15],
     ];
-    let cov = rasterize_exact_coverage(&[vec![ring]], &[], &[], 0, 0, win, win);
+    let c = raster(&[vec![ring]], &[], &[], Window::new(0, 0, win, win));
     let opts = StatsOptions::default();
-    let st = compute_typed_weighted_band_stats(
-        &pixels,
-        &WeightedStatsParams {
-            cov: &cov,
-            win_w: win,
-            win_h: win,
-            geom: WeightedGeom::Polygon {
-                area_model: &PixelAreaModel::Constant(900.0),
-                total_area_px: None,
-            },
-            area_weighted: true,
-            description: "b1",
-            opts: &opts,
-        },
-    );
+    let a900 = const_areas(900.0);
+    let st = ws(&pixels, &c, poly_weights(&a900, None), &opts);
     assert_eq!(st["valid_pixels"].as_f64().unwrap(), 9.0);
     assert_eq!(st["count"].as_f64().unwrap(), 9.0);
     assert_eq!(st["min"].as_f64().unwrap(), 11.0);
     assert_eq!(st["max"].as_f64().unwrap(), 33.0);
 
-    // Q2: categorical=true returns [[counts], [values]] histogram + categories map
+    // Q2: categorical returns [[counts], [values]] histogram + categories map
     let cat_px = vec![1.0f32; 1600];
-    let cat_cov = vec![1.0f64; 1600];
-    let cat_opts = StatsOptions {
-        categorical: true,
-        ..Default::default()
-    };
-    let st_cat = compute_typed_weighted_band_stats(
-        &cat_px,
-        &WeightedStatsParams {
-            cov: &cat_cov,
-            win_w: 40,
-            win_h: 40,
-            geom: WeightedGeom::Polygon {
-                area_model: &PixelAreaModel::Constant(900.0),
-                total_area_px: None,
-            },
-            area_weighted: true,
-            description: "b1",
-            opts: &cat_opts,
-        },
-    );
+    let cat_cov = cov(40, 40, &[1.0f64; 1600]);
+    let cat_opts =
+        StatsOptions::default().with_histogram(HistogramSpec::Categorical { categories: None });
+    let st_cat = ws(&cat_px, &cat_cov, poly_weights(&a900, None), &cat_opts);
     assert_eq!(st_cat["histogram"], serde_json::json!([[1600.0], [1.0]]));
     assert_eq!(st_cat["categories"]["1"], serde_json::json!(1600.0));
 
-    let cat_opts2 = StatsOptions {
-        categorical: true,
+    let cat_opts2 = StatsOptions::default().with_histogram(HistogramSpec::Categorical {
         categories: Some(vec![1.0, 2.0]),
-        ..Default::default()
-    };
-    let st_cat2 = compute_typed_weighted_band_stats(
-        &cat_px,
-        &WeightedStatsParams {
-            cov: &cat_cov,
-            win_w: 40,
-            win_h: 40,
-            geom: WeightedGeom::Polygon {
-                area_model: &PixelAreaModel::Constant(900.0),
-                total_area_px: None,
-            },
-            area_weighted: true,
-            description: "b1",
-            opts: &cat_opts2,
-        },
+    });
+    let st_cat2 = weighted_stats(&cat_px, &cat_cov, poly_weights(&a900, None), &cat_opts2).unwrap();
+    assert_eq!(
+        st_cat2.histogram,
+        Some(Histogram::Categorical(vec![(1.0, 1600.0), (2.0, 0.0)]))
     );
     assert_eq!(
-        st_cat2["histogram"],
+        stats_json(&st_cat2)["histogram"],
         serde_json::json!([[1600.0, 0.0], [1.0, 2.0]])
     );
 
     // Q3: Point -> count=1, area=null; 100-px diagonal LineString -> count=141.421..., area=null, length in m
-    let p2c = Affine2D {
-        a: 30.0,
-        b: 0.0,
-        c: 500_000.0,
-        d: 0.0,
-        e: -30.0,
-        f: 4_200_000.0,
-    };
-    let pt_cov = rasterize_exact_coverage(&[], &[], &[(2.5, 2.5)], 0, 0, 5, 5);
-    let st_pt = compute_typed_weighted_band_stats(
-        &[42.0f32; 25],
-        &WeightedStatsParams {
-            cov: &pt_cov,
-            win_w: 5,
-            win_h: 5,
-            geom: WeightedGeom::Point,
-            area_weighted: true,
-            description: "b1",
-            opts: &opts,
-        },
-    );
-    assert_eq!(st_pt["count"].as_f64().unwrap(), 1.0);
-    assert!(
-        st_pt["area"].is_null(),
-        "Point must have area=null, got {:?}",
-        st_pt["area"]
-    );
+    let p2c = Affine2D::from_gdal([500_000.0, 30.0, 0.0, 4_200_000.0, 0.0, -30.0]);
+    let pt_cov = raster(&[], &[], &[[2.5, 2.5]], Window::new(0, 0, 5, 5));
+    let st_pt = weighted_stats(&[42.0f32; 25], &pt_cov, ZonalWeights::Point, &opts).unwrap();
+    assert_eq!(st_pt.count.as_f64(), 1.0);
+    assert_eq!(st_pt.measure, GeomMeasure::Point, "Point must have no area");
+    assert!(stats_json(&st_pt)["area"].is_null());
 
-    let diag = vec![(0.0, 0.0), (100.0, 100.0)];
-    let line_cov = rasterize_exact_coverage(&[], std::slice::from_ref(&diag), &[], 0, 0, 100, 100);
-    let line_len_m = rasterize_line_geodesic_lengths_m(
-        &[diag],
-        &p2c,
+    let diag = vec![[0.0, 0.0], [100.0, 100.0]];
+    let line_cov = raster(
+        &[],
+        std::slice::from_ref(&diag),
+        &[],
+        Window::new(0, 0, 100, 100),
+    );
+    let to_lonlat = local_tangent_lonlat(37.95, -123.0, 500_000.0, 4_200_000.0);
+    let line_len_m = rasterize_line_geodesic_lengths_m_with(
+        &[vec![(0.0, 0.0), (100.0, 100.0)]],
         0,
         0,
         100,
         100,
-        local_tangent_lonlat(37.95, -123.0, 500_000.0, 4_200_000.0),
+        |px, py| {
+            let (x, y) = p2c.forward(px, py);
+            to_lonlat(x, y)
+        },
     )
     .unwrap();
-    let st_line = compute_typed_weighted_band_stats(
+    let st_line = ws(
         &vec![5.0f32; 10_000],
-        &WeightedStatsParams {
-            cov: &line_cov,
-            win_w: 100,
-            win_h: 100,
-            geom: WeightedGeom::Line {
-                line_len_m: &line_len_m,
-            },
-            area_weighted: true,
-            description: "b1",
-            opts: &opts,
+        &line_cov,
+        ZonalWeights::Line {
+            length_m: &line_len_m,
         },
+        &opts,
     );
     let expected_px = 100.0 * std::f64::consts::SQRT_2;
     assert!(
@@ -472,15 +341,48 @@ fn q1_q2_q3_zero_cov_categorical_and_point_line_semantics() {
     );
 }
 
+/// Covered ground areas of `polys` on a `w × h` planar grid whose grid coordinates equal pixel
+/// coordinates, at `cell_area_m2` per full cell, checked to equal `expected_cov * cell_area_m2`.
+fn covered_plane(
+    polys: Vec<Polygon>,
+    w: u32,
+    h: u32,
+    cell_area_m2: f64,
+    expected_cov: &[f64],
+) -> CoveredAreas {
+    let grid = Grid::new(
+        Affine2D::from_gdal([0.0, 1.0, 0.0, 0.0, 0.0, 1.0]),
+        w,
+        h,
+        GridKind::Planar,
+    )
+    .unwrap();
+    let mask =
+        PolygonMask::from_geometry_with(&ZoneGeometry::MultiPolygon(polys), |x, y| Some((x, y)))
+            .unwrap();
+    let projected = mask.project(&grid).unwrap();
+    let cells = CellAreas::equal_area(&grid, cell_area_m2.sqrt()).unwrap();
+    let covered = projected.integrate_area(&cells).unwrap();
+    assert_eq!(covered.window(), grid.window());
+    for (i, (&got, &c)) in covered.as_slice().iter().zip(expected_cov).enumerate() {
+        assert!(
+            got == c * cell_area_m2,
+            "cell {i}: covered {got} vs {}",
+            c * cell_area_m2
+        );
+    }
+    covered
+}
+
 #[test]
 fn radix_sort_and_unit_fast_path_match_general_weighted_stats() {
     // Verify order-preserving f32 <-> u32 bijection across negative, -0.0, +0.0, subnormals, positive.
     let specials = [
         -1e20f32, -10.5, -1.0, -1e-40, -0.0, 0.0, 1e-40, 1.0, 10.5, 1e20,
     ];
-    let mut keys: Vec<u32> = specials.iter().map(|&v| f32_to_sortable_u32(v)).collect();
+    let keys: Vec<u32> = specials.iter().map(|&v| f32_to_sortable_u32(v)).collect();
     for w in keys.windows(2) {
-        assert!(w[0] <= w[1], "sortable u32 order broken: {:?}", keys);
+        assert!(w[0] <= w[1], "sortable u32 order broken: {keys:?}");
     }
     assert_eq!(f32_to_sortable_u32(-0.0), f32_to_sortable_u32(0.0));
     for (&orig, &k) in specials.iter().zip(&keys) {
@@ -493,44 +395,26 @@ fn radix_sort_and_unit_fast_path_match_general_weighted_stats() {
     let pixels: Vec<f32> = (0..n)
         .map(|i| (((i * 7919 + 104729) % 2000) as f32 - 1000.0) * 0.013)
         .collect();
-    let cov_unit = vec![1.0f64; n];
-    let mut cov_frac = vec![1.0f64; n];
-    cov_frac[0] = 0.25;
-    cov_frac[n - 1] = 0.75;
 
     let opts = StatsOptions::default();
-    // Unit-weight fast path (all c == 1.0, Constant area) vs general variable-area path
-    // (same constant value per row via RowArea -> exercises Path 3).
-    let st_unit = compute_typed_weighted_band_stats(
-        &pixels,
-        &WeightedStatsParams {
-            cov: &cov_unit,
-            win_w: 50,
-            win_h: 50,
-            geom: WeightedGeom::Polygon {
-                area_model: &PixelAreaModel::Constant(900.0),
-                total_area_px: None,
-            },
-            area_weighted: true,
-            description: "b1",
-            opts: &opts,
-        },
+    let a900 = const_areas(900.0);
+    // Unit-weight fast path (all c == 1.0, constant area) vs the general variable-area path
+    // (the same 900 m² per cell supplied as precomputed covered areas).
+    let unit = vec![1.0f64; n];
+    let cov_unit = cov(n, 1, &unit);
+    let covered_unit = covered_plane(
+        vec![vec![rect(0.0, 0.0, 2500.0, 1.0)]],
+        2500,
+        1,
+        900.0,
+        &unit,
     );
-    let st_general = compute_typed_weighted_band_stats(
-        &pixels,
-        &WeightedStatsParams {
-            cov: &cov_unit,
-            win_w: 50,
-            win_h: 50,
-            geom: WeightedGeom::Polygon {
-                area_model: &PixelAreaModel::PerRow(vec![900.0; 50]),
-                total_area_px: None,
-            },
-            area_weighted: true,
-            description: "b1",
-            opts: &opts,
-        },
-    );
+    let st_unit = ws(&pixels, &cov_unit, poly_weights(&a900, None), &opts);
+    let covered_weights = |covered| ZonalWeights::Polygon {
+        areas: AreaWeights::Covered(covered),
+        total_area_px: None,
+    };
+    let st_general = ws(&pixels, &cov_unit, covered_weights(&covered_unit), &opts);
     for k in [
         "min",
         "max",
@@ -555,37 +439,21 @@ fn radix_sort_and_unit_fast_path_match_general_weighted_stats() {
     }
     assert_eq!(st_unit["histogram"], st_general["histogram"]);
 
-    // Fractional-coverage Path 2 vs Path 3
-    let st_cov = compute_typed_weighted_band_stats(
-        &pixels,
-        &WeightedStatsParams {
-            cov: &cov_frac,
-            win_w: 50,
-            win_h: 50,
-            geom: WeightedGeom::Polygon {
-                area_model: &PixelAreaModel::Constant(900.0),
-                total_area_px: None,
-            },
-            area_weighted: true,
-            description: "b1",
-            opts: &opts,
-        },
+    // Fractional coverage (0.25 in the first cell, 0.75 in the last): coverage-weighted path vs
+    // general area-weighted path.
+    let mut frac = vec![1.0f64; n];
+    frac[0] = 0.25;
+    frac[n - 1] = 0.75;
+    let cov_frac = cov(n, 1, &frac);
+    let covered_frac = covered_plane(
+        vec![vec![rect(0.75, 0.0, 2499.75, 1.0)]],
+        2500,
+        1,
+        900.0,
+        &frac,
     );
-    let st_cov_gen = compute_typed_weighted_band_stats(
-        &pixels,
-        &WeightedStatsParams {
-            cov: &cov_frac,
-            win_w: 50,
-            win_h: 50,
-            geom: WeightedGeom::Polygon {
-                area_model: &PixelAreaModel::PerRow(vec![900.0; 50]),
-                total_area_px: None,
-            },
-            area_weighted: true,
-            description: "b1",
-            opts: &opts,
-        },
-    );
+    let st_cov = ws(&pixels, &cov_frac, poly_weights(&a900, None), &opts);
+    let st_cov_gen = ws(&pixels, &cov_frac, covered_weights(&covered_frac), &opts);
     for k in [
         "mean",
         "std",
@@ -604,184 +472,127 @@ fn radix_sort_and_unit_fast_path_match_general_weighted_stats() {
     assert_eq!(st_cov["histogram"], st_cov_gen["histogram"]);
 
     // Verify histogram upper edge pinning never drops max_v due to float rounding (Fix #5)
+    let a1 = const_areas(1.0);
     let opts_h = StatsOptions {
-        histogram_bins: 3,
-        histogram_range: Some((0.3, 1.0)),
+        histogram: HistogramSpec::Bins {
+            count: 3,
+            range: Some((0.3, 1.0)),
+            dtype: None,
+        },
+        weighting: Weighting::Coverage,
         ..StatsOptions::default()
     };
-    let st_h1 = compute_typed_weighted_band_stats(
+    let hist_total = |st: &BandStats| match &st.histogram {
+        Some(Histogram::Numeric { counts, .. }) => counts.iter().sum::<f64>(),
+        other => panic!("expected a numeric histogram, got {other:?}"),
+    };
+    let st_h1 = weighted_stats(
         &[0.3f32, 0.5, 1.0, 1.0],
-        &WeightedStatsParams {
-            cov: &[1.0; 4],
-            win_w: 4,
-            win_h: 1,
-            geom: WeightedGeom::Polygon {
-                area_model: &PixelAreaModel::Constant(1.0),
-                total_area_px: None,
-            },
-            area_weighted: false,
-            description: "b1",
-            opts: &opts_h,
-        },
-    );
-    let h1_sum: f64 = st_h1["histogram"][0]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|v| v.as_f64().unwrap())
-        .sum();
+        &cov(4, 1, &[1.0; 4]),
+        poly_weights(&a1, None),
+        &opts_h,
+    )
+    .unwrap();
     assert_eq!(
-        h1_sum, 4.0,
+        hist_total(&st_h1),
+        4.0,
         "max_v=1.0 dropped from histogram: {:?}",
-        st_h1["histogram"]
+        st_h1.histogram
     );
 
-    let st_h2 = compute_typed_weighted_band_stats(
+    let st_h2 = weighted_stats(
         &[-4.440528e-8_f32, 27.136889_f32],
-        &WeightedStatsParams {
-            cov: &[1.0; 2],
-            win_w: 2,
-            win_h: 1,
-            geom: WeightedGeom::Polygon {
-                area_model: &PixelAreaModel::Constant(1.0),
-                total_area_px: None,
-            },
-            area_weighted: false,
-            description: "b1",
-            opts: &opts,
-        },
-    );
-    let h2_sum: f64 = st_h2["histogram"][0]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|v| v.as_f64().unwrap())
-        .sum();
+        &cov(2, 1, &[1.0; 2]),
+        poly_weights(&a1, None),
+        &StatsOptions::default().with_weighting(Weighting::Coverage),
+    )
+    .unwrap();
     assert_eq!(
-        h2_sum, 2.0,
+        hist_total(&st_h2),
+        2.0,
         "max_v dropped on default 10 bins: {:?}",
-        st_h2["histogram"]
+        st_h2.histogram
     );
-
-    keys.clear();
 }
 
 #[test]
 fn exact_coverage_ignores_non_finite_projected_ring_vertices_without_scanline_bleed() {
     // A 4x4 square [2..6, 2..6] with an injected (NaN, NaN) vertex (simulating a pole/out-of-domain vertex)
-    let poly = vec![vec![
-        (2.0, 2.0),
-        (f64::NAN, f64::NAN),
-        (6.0, 2.0),
-        (6.0, 6.0),
-        (2.0, 6.0),
-    ]];
-    assert!((ring_area_px(&poly[0]) - 16.0).abs() < 1e-12);
-    let cov = rasterize_exact_coverage(&[poly], &[], &[], 0, 0, 10, 10);
-    let sum: f64 = cov.iter().sum();
+    let ring = vec![
+        [2.0, 2.0],
+        [f64::NAN, f64::NAN],
+        [6.0, 2.0],
+        [6.0, 6.0],
+        [2.0, 6.0],
+    ];
+    let ring_px: Vec<(f64, f64)> = ring.iter().map(|&[x, y]| (x, y)).collect();
+    assert!((ring_area_px(&ring_px) - 16.0).abs() < 1e-12);
+    let cov = raster(&[vec![ring]], &[], &[], Window::new(0, 0, 10, 10));
+    let sum = cov.sum();
     assert!(
         (sum - 16.0).abs() < 1e-9,
         "expected exact 16.0 coverage without bleed, got {sum}"
     );
     // Pixels to the right of col 6 must remain 0.0 (no unmatched run_delta bleed)
-    assert_eq!(cov[3 * 10 + 8], 0.0);
+    assert_eq!(cov.at(8, 3), 0.0);
 }
 
 #[test]
 fn multipoint_on_window_edges_is_not_dropped() {
     // MultiPoint whose extrema sit directly on the window corners (0, 10), (5, 5), (10, 0),
     // plus one strictly outside point (10.5, 5.0) that must still be excluded.
-    let pts = [(0.0, 10.0), (5.0, 5.0), (10.0, 0.0), (10.5, 5.0)];
-    let cov = rasterize_exact_coverage(&[], &[], &pts, 0, 0, 10, 10);
-    assert_eq!(cov.iter().sum::<f64>(), 3.0);
-    assert_eq!(cov[9 * 10], 1.0); // (0, 10) -> bottom-left cell (0, 9)
-    assert_eq!(cov[5 * 10 + 5], 1.0); // (5, 5) -> center cell (5, 5)
-    assert_eq!(cov[9], 1.0); // (10, 0) -> top-right cell (9, 0)
+    let pts = [[0.0, 10.0], [5.0, 5.0], [10.0, 0.0], [10.5, 5.0]];
+    let cov = raster(&[], &[], &pts, Window::new(0, 0, 10, 10));
+    assert_eq!(cov.sum(), 3.0);
+    assert_eq!(cov.at(0, 9), 1.0); // (0, 10) -> bottom-left cell (0, 9)
+    assert_eq!(cov.at(5, 5), 1.0); // (5, 5) -> center cell (5, 5)
+    assert_eq!(cov.at(9, 0), 1.0); // (10, 0) -> top-right cell (9, 0)
 }
 
 #[test]
 fn weighted_reducers_all_nan_zero_weight_single_pixel_and_f64_precision() {
-    let opts = StatsOptions {
-        percentiles: vec![0.0, 25.0, 50.0, 75.0, 100.0],
-        ..Default::default()
-    };
+    let opts = StatsOptions::default().with_percentiles([0.0, 25.0, 50.0, 75.0, 100.0]);
+    let a100 = const_areas(100.0);
 
-    // 1. All-NaN pixels across Polygon, Line, and Point geometry kinds.
+    // 1. All-NaN pixels across Polygon and Line geometry kinds.
     let nan_px = [f32::NAN; 4];
-    let full_cov = [1.0; 4];
-    let poly_nan = compute_typed_weighted_band_stats(
-        &nan_px,
-        &WeightedStatsParams {
-            cov: &full_cov,
-            win_w: 2,
-            win_h: 2,
-            geom: WeightedGeom::Polygon {
-                area_model: &PixelAreaModel::Constant(100.0),
-                total_area_px: Some(4.0),
-            },
-            area_weighted: true,
-            description: "b1",
-            opts: &opts,
-        },
-    );
+    let full_cov = cov(2, 2, &[1.0; 4]);
+    let poly_nan = ws(&nan_px, &full_cov, poly_weights(&a100, Some(4.0)), &opts);
     assert!(poly_nan["min"].is_null());
     assert!(poly_nan["mean"].is_null());
     assert_eq!(poly_nan["valid_pixels"].as_f64().unwrap(), 0.0);
     assert_eq!(poly_nan["masked_pixels"].as_f64().unwrap(), 4.0);
     assert_eq!(poly_nan["area"].as_f64().unwrap(), 0.0);
 
-    let line_nan = compute_typed_weighted_band_stats(
+    let line_nan = ws(
         &nan_px,
-        &WeightedStatsParams {
-            cov: &full_cov,
-            win_w: 2,
-            win_h: 2,
-            geom: WeightedGeom::Line {
-                line_len_m: &[10.0; 4],
-            },
-            area_weighted: true,
-            description: "b1",
-            opts: &opts,
+        &full_cov,
+        ZonalWeights::Line {
+            length_m: &[10.0; 4],
         },
+        &opts,
     );
     assert!(line_nan["area"].is_null());
     assert_eq!(line_nan["length"].as_f64().unwrap(), 0.0);
 
     // 2. All-zero coverage weights -> empty stats even with finite pixels.
-    let zero_cov = compute_typed_weighted_band_stats(
+    let zero_cov = ws(
         &[10.0f32, 20.0, 30.0, 40.0],
-        &WeightedStatsParams {
-            cov: &[0.0; 4],
-            win_w: 2,
-            win_h: 2,
-            geom: WeightedGeom::Polygon {
-                area_model: &PixelAreaModel::Constant(100.0),
-                total_area_px: None,
-            },
-            area_weighted: true,
-            description: "b1",
-            opts: &opts,
-        },
+        &cov(2, 2, &[0.0; 4]),
+        poly_weights(&a100, None),
+        &opts,
     );
     assert!(zero_cov["min"].is_null());
     assert_eq!(zero_cov["count"].as_f64().unwrap(), 0.0);
     assert_eq!(zero_cov["valid_pixels"].as_f64().unwrap(), 0.0);
 
     // 3. Single-pixel f64 raster with fractional coverage.
-    let single_f64 = compute_typed_weighted_f64_band_stats(
+    let a400 = const_areas(400.0);
+    let single_f64 = ws(
         &[1_000_000_000_001.0f64],
-        &WeightedStatsParams {
-            cov: &[0.25],
-            win_w: 1,
-            win_h: 1,
-            geom: WeightedGeom::Polygon {
-                area_model: &PixelAreaModel::Constant(400.0),
-                total_area_px: Some(0.25),
-            },
-            area_weighted: true,
-            description: "id64",
-            opts: &opts,
-        },
+        &cov(1, 1, &[0.25]),
+        poly_weights(&a400, Some(0.25)),
+        &opts,
     );
     assert_eq!(single_f64["min"].as_f64().unwrap(), 1_000_000_000_001.0);
     assert_eq!(single_f64["mean"].as_f64().unwrap(), 1_000_000_000_001.0);
@@ -791,24 +602,13 @@ fn weighted_reducers_all_nan_zero_weight_single_pixel_and_f64_precision() {
     assert_eq!(single_f64["valid_percent"].as_f64().unwrap(), 100.0);
 
     // 4. f64 categorical stats with category_areas preserves >24-bit integer keys.
-    let cat_opts = StatsOptions {
-        categorical: true,
-        ..Default::default()
-    };
-    let cat_f64 = compute_typed_weighted_f64_band_stats(
+    let cat_opts =
+        StatsOptions::default().with_histogram(HistogramSpec::Categorical { categories: None });
+    let cat_f64 = ws(
         &[1_000_000_000_001.0, 1_000_000_000_003.0],
-        &WeightedStatsParams {
-            cov: &[0.5, 1.0],
-            win_w: 2,
-            win_h: 1,
-            geom: WeightedGeom::Polygon {
-                area_model: &PixelAreaModel::Constant(100.0),
-                total_area_px: Some(1.5),
-            },
-            area_weighted: true,
-            description: "cat64",
-            opts: &cat_opts,
-        },
+        &cov(2, 1, &[0.5, 1.0]),
+        poly_weights(&a100, Some(1.5)),
+        &cat_opts,
     );
     assert_eq!(
         cat_f64["categories"]["1000000000001"].as_f64().unwrap(),
@@ -833,25 +633,36 @@ fn weighted_reducers_all_nan_zero_weight_single_pixel_and_f64_precision() {
 #[test]
 fn streaming_zonal_acc_and_valid_percent_snapping_edge_cases() {
     // 1. Empty / all-NaN StreamingZonalAcc
-    let mut acc = StreamingZonalAcc::default();
-    acc.push(f64::NAN, 1.0, 1.0, 100.0, true);
-    acc.push_masked(1, 1);
-    let empty = acc.finalize_json(ZonalGeomKind::Polygon, Some(2.0), "t0");
+    let push_nan = |acc: &mut StreamingZonalAcc| {
+        acc.push(
+            f64::NAN,
+            CellWeight::new(1.0, 1.0).with_area_m2(100.0),
+            true,
+        )
+        .unwrap();
+        acc.push_masked(1, 1);
+    };
+    let mut acc = StreamingZonalAcc::new(GeomKind::Polygon);
+    push_nan(&mut acc);
+    let empty = stats_json(&acc.finish(Some(2.0)));
     assert!(empty["min"].is_null());
     assert_eq!(empty["valid_pixels"], 0);
     assert_eq!(empty["masked_pixels"].as_f64().unwrap(), 2.0);
     assert_eq!(empty["area"].as_f64().unwrap(), 0.0);
-    assert_eq!(empty["description"], "t0");
 
-    let empty_pt = acc.finalize_json(ZonalGeomKind::Point, None, "");
-    assert!(empty_pt["area"].is_null());
-    assert!(empty_pt.get("description").is_none());
+    let mut acc_pt = StreamingZonalAcc::new(GeomKind::Point);
+    push_nan(&mut acc_pt);
+    assert_eq!(acc_pt.kind(), GeomKind::Point);
+    assert!(stats_json(&acc_pt.finish(None))["area"].is_null());
 
     // 2. reset() clears state; weighted mean & std match exact weighted formula.
     acc.reset();
-    acc.push(10.0, 0.25, 0.25, 25.0, true);
-    acc.push(30.0, 0.75, 0.75, 75.0, true);
-    let res = acc.finalize_json(ZonalGeomKind::Polygon, Some(1.0), "t1");
+    assert_eq!(acc.kind(), GeomKind::Polygon);
+    acc.push(10.0, CellWeight::new(0.25, 0.25).with_area_m2(25.0), true)
+        .unwrap();
+    acc.push(30.0, CellWeight::new(0.75, 0.75).with_area_m2(75.0), true)
+        .unwrap();
+    let res = stats_json(&acc.finish(Some(1.0)));
     // mean = 0.25*10 + 0.75*30 = 25.0; var = 0.25*(15^2) + 0.75*(5^2) = 75.0; std = sqrt(75)
     assert!((res["mean"].as_f64().unwrap() - 25.0).abs() < 1e-12);
     assert!((res["std"].as_f64().unwrap() - 75.0f64.sqrt()).abs() < 1e-12);
@@ -862,8 +673,11 @@ fn streaming_zonal_acc_and_valid_percent_snapping_edge_cases() {
 
     // 3. Sub-pixel fallback when all pixels have in_pixel_set = false.
     acc.reset();
-    acc.push(7.0, 1e-8, 1e-8, 1e-6, false);
-    let tiny = acc.finalize_json(ZonalGeomKind::Polygon, None, "tiny");
+    acc.push(7.0, CellWeight::new(1e-8, 1e-8).with_area_m2(1e-6), false)
+        .unwrap();
+    let tiny_stats = acc.finish(None);
+    assert!(tiny_stats.residual_pixel_set);
+    let tiny = stats_json(&tiny_stats);
     assert_eq!(tiny["min"].as_f64().unwrap(), 7.0);
     assert_eq!(tiny["valid_pixels"].as_f64().unwrap(), 1.0);
 
@@ -887,17 +701,16 @@ fn streaming_zonal_acc_and_valid_percent_snapping_edge_cases() {
 #[test]
 fn nonfinite_line_cell_edge_propagates_error() {
     let line = vec![(0.0, 0.5), (2.0, 0.5)];
-    let err =
-        crate::coverage::rasterize_line_geodesic_lengths_m_with(&[line], 0, 0, 2, 1, |px, py| {
-            if (px - 1.0).abs() < 1e-9 {
-                (f64::NAN, f64::NAN)
-            } else {
-                (px * 0.01, py * 0.01)
-            }
-        })
-        .expect_err("non-finite cell-edge coordinate must propagate an error");
+    let err = rasterize_line_geodesic_lengths_m_with(&[line], 0, 0, 2, 1, |px, py| {
+        if (px - 1.0).abs() < 1e-9 {
+            (f64::NAN, f64::NAN)
+        } else {
+            (px * 0.01, py * 0.01)
+        }
+    })
+    .expect_err("non-finite cell-edge coordinate must propagate an error");
     assert!(
-        matches!(err, crate::Error::InvalidGeometry(_)),
+        matches!(err, Error::InvalidGeometry(_)),
         "expected InvalidGeometry, got {err:?}"
     );
 }
@@ -906,30 +719,28 @@ fn nonfinite_line_cell_edge_propagates_error() {
 fn line_plus_disjoint_point_geometry_collection_gives_point_zero_length_weight() {
     // 4x1 grid in EPSG:4326 ([0..4] x [0..1]).
     // Line crosses cells 0 and 1 (value = 10.0), disjoint Point sits in cell 3 (value = 9999.0).
-    let gc = serde_json::json!({
-        "type": "GeometryCollection",
-        "geometries": [
-            { "type": "LineString", "coordinates": [[0.0, 0.5], [2.0, 0.5]] },
-            { "type": "Point", "coordinates": [3.5, 0.5] }
-        ]
-    });
-    let (pm, _) = crate::PolygonMask::from_geojson(&gc).unwrap();
+    let gc = ZoneGeometry::GeometryCollection(vec![
+        ZoneGeometry::LineString(vec![[0.0, 0.5], [2.0, 0.5]]),
+        ZoneGeometry::Point([3.5, 0.5]),
+    ]);
+    let pm = PolygonMask::from_geometry(&gc).unwrap();
     let pixels = [10.0_f32, 10.0, 50.0, 9999.0];
-    let opts = StatsOptions {
-        area_weighted: true,
-        percentiles: vec![0.0, 50.0, 100.0],
-        ..Default::default()
-    };
-    let out = compute_exact_grid_polygon_stats(
-        &[("b1", "b1", &pixels)],
-        [0.0, 0.0, 4.0, 1.0],
-        4,
-        1,
+    let opts = StatsOptions::default()
+        .with_weighting(Weighting::Area)
+        .with_percentiles([0.0, 50.0, 100.0]);
+    let grid = Grid::from_bbox([0.0, 0.0, 4.0, 1.0], 4, 1, GridKind::Geographic).unwrap();
+    let out = zonal_stats(
+        &grid,
         &pm,
+        &[Band {
+            name: "b1",
+            data: &pixels,
+        }],
         &opts,
+        None,
     )
     .unwrap();
-    let b1 = &out["b1"];
+    let b1 = stats_json(&out[0]);
     assert!(
         (b1["mean"].as_f64().unwrap() - 10.0).abs() < 1e-9,
         "disjoint point must have 0.0 length weight, got mean={}",
@@ -953,70 +764,110 @@ fn line_plus_disjoint_point_geometry_collection_gives_point_zero_length_weight()
 }
 
 #[test]
-fn weighted_stats_params_typed_geometry_matches_reducers() {
-    let cov = [0.5_f64, 1.0];
-    let area_model = PixelAreaModel::Constant(100.0);
+fn weighted_stats_f32_and_f64_samples_agree_and_line_weights_by_length() {
+    let c = cov(2, 1, &[0.5_f64, 1.0]);
+    let a100 = const_areas(100.0);
     let opts = StatsOptions::default();
-    let params = WeightedStatsParams {
-        cov: &cov,
-        win_w: 2,
-        win_h: 1,
-        geom: WeightedGeom::Polygon {
-            area_model: &area_model,
-            total_area_px: Some(1.5),
-        },
-        area_weighted: true,
-        description: "b1",
-        opts: &opts,
-    };
     assert_eq!(
-        compute_weighted_band_stats_with_params(&[10.0_f32, 20.0], &params),
-        compute_typed_weighted_band_stats(&[10.0_f32, 20.0], &params),
+        weighted_stats(&[10.0_f32, 20.0], &c, poly_weights(&a100, Some(1.5)), &opts).unwrap(),
+        weighted_stats(&[10.0_f64, 20.0], &c, poly_weights(&a100, Some(1.5)), &opts).unwrap(),
     );
 
     let line_len_m = [25.0_f64, 75.0];
-    let line_stats = compute_weighted_f64_band_stats_with_params(
+    let line_stats = weighted_stats(
         &[10.0_f64, 50.0],
-        &WeightedStatsParams {
-            cov: &[1.0, 1.0],
-            win_w: 2,
-            win_h: 1,
-            geom: WeightedGeom::Line {
-                line_len_m: &line_len_m,
-            },
-            area_weighted: true,
-            description: "b1",
-            opts: &opts,
+        &cov(2, 1, &[1.0, 1.0]),
+        ZonalWeights::Line {
+            length_m: &line_len_m,
         },
-    );
-    assert!((line_stats["mean"].as_f64().unwrap() - 40.0).abs() < 1e-9);
-    assert!((line_stats["length"].as_f64().unwrap() - 100.0).abs() < 1e-9);
+        &opts,
+    )
+    .unwrap();
+    assert!((line_stats.mean.unwrap() - 40.0).abs() < 1e-9);
+    assert_eq!(line_stats.measure, GeomMeasure::Line { length_m: 100.0 });
+}
+
+#[test]
+fn weighted_stats_rejects_mismatched_inputs() {
+    let c = cov(2, 1, &[1.0, 1.0]);
+    let opts = StatsOptions::default();
+    let a1 = const_areas(1.0);
+    assert!(matches!(
+        weighted_stats(&[1.0_f32], &c, poly_weights(&a1, None), &opts),
+        Err(Error::LengthMismatch {
+            what: "pixels",
+            expected: 2,
+            actual: 1
+        })
+    ));
+    assert!(matches!(
+        weighted_stats(
+            &[1.0_f32, 2.0],
+            &c,
+            ZonalWeights::Line { length_m: &[1.0] },
+            &opts
+        ),
+        Err(Error::LengthMismatch {
+            what: "line lengths",
+            ..
+        })
+    ));
+    let grid = Grid::from_bbox([0.0, 0.0, 4.0, 4.0], 4, 4, GridKind::Geographic).unwrap();
+    let windowed = CellAreas::geographic(&grid, Window::new(0, 0, 4, 1));
+    assert!(matches!(
+        weighted_stats(&[1.0_f32, 2.0], &c, poly_weights(&windowed, None), &opts),
+        Err(Error::WindowMismatch {
+            what: "cell areas",
+            ..
+        })
+    ));
+    let bad_edges = StatsOptions::default().with_histogram(HistogramSpec::Edges(vec![1.0]));
+    assert!(matches!(
+        weighted_stats(&[1.0_f32, 2.0], &c, poly_weights(&a1, None), &bad_edges),
+        Err(Error::InvalidInput(_))
+    ));
+    let mask =
+        PolygonMask::from_geometry(&ZoneGeometry::Polygon(vec![rect(0.0, 0.0, 2.0, 2.0)])).unwrap();
+    assert!(matches!(
+        zonal_stats(
+            &grid,
+            &mask,
+            &[Band {
+                name: "b1",
+                data: &[1.0_f32; 15]
+            }],
+            &opts,
+            None
+        ),
+        Err(Error::LengthMismatch {
+            what: "band",
+            expected: 16,
+            actual: 15
+        })
+    ));
 }
 
 #[test]
 fn exact_grid_line_stats_propagates_geodesic_measurement_error() {
-    // The grid is invertible, but the second endpoint has an invalid geodetic latitude.
-    let pm = PolygonMask {
-        polygons: Vec::new(),
-        lines: vec![vec![(1.0, 0.0), (1.0, 1e305)]],
-        points: Vec::new(),
-        bbox: [0.0, 0.0, 2.0, 1e305],
-        raw_bbox: [0.0, 0.0, 2.0, 1e305],
-        coord_crs_projected: false,
-    };
+    // The grid is invertible, but the second endpoint has an invalid geodetic latitude. The
+    // identity mapping bypasses the WGS84 bounds check that `from_geometry` applies.
+    let line = ZoneGeometry::LineString(vec![[1.0, 0.0], [1.0, 1e305]]);
+    let pm = PolygonMask::from_geometry_with(&line, |x, y| Some((x, y))).unwrap();
     let data = vec![10.0_f32; 4];
-    let opts = StatsOptions::default();
-    let err = compute_exact_grid_polygon_stats(
-        &[("b1", "b1", &data)],
-        [0.0, 0.0, 2.0, 1e305],
-        2,
-        2,
+    let grid = Grid::from_bbox([0.0, 0.0, 2.0, 1e305], 2, 2, GridKind::Geographic).unwrap();
+    let err = zonal_stats(
+        &grid,
         &pm,
-        &opts,
+        &[Band {
+            name: "b1",
+            data: &data,
+        }],
+        &StatsOptions::default(),
+        None,
     )
     .unwrap_err();
     assert!(
-        matches!(err, crate::Error::InvalidGeometry(_)),
+        matches!(err, Error::InvalidGeometry(_)),
         "expected InvalidGeometry error, got {err:?}"
     );
 }
@@ -1025,27 +876,51 @@ fn exact_grid_line_stats_propagates_geodesic_measurement_error() {
 fn streaming_zonal_acc_is_order_independent_at_large_offset() {
     let a = (1u64 << 53) as f64;
     for order in [[a, a + 2.0], [a + 2.0, a]] {
-        let mut acc = StreamingZonalAcc::new();
+        let mut acc = StreamingZonalAcc::new(GeomKind::Polygon);
         for v in order {
-            acc.push(v, 1.0, 1.0, 1.0, true);
+            acc.push(v, CellWeight::new(1.0, 1.0).with_area_m2(1.0), true)
+                .unwrap();
         }
-        let json = acc.finalize_json(ZonalGeomKind::Polygon, None, "b1");
-        assert_eq!(json["mean"].as_f64(), Some(a + 1.0));
-        assert_eq!(json["std"].as_f64(), Some(1.0));
+        let stats = acc.finish(None);
+        assert_eq!(stats.mean, Some(a + 1.0));
+        assert_eq!(stats.std, Some(1.0));
     }
 }
 
 #[test]
 fn streaming_zonal_acc_non_finite_inputs_do_not_poison_state() {
-    let mut acc = StreamingZonalAcc::new();
-    acc.push_with_length(1.0, 1.0, 1.0, 1.0, 1.0, true);
-    acc.push_with_length(3.0, 1.0, f64::INFINITY, 1.0, 1.0, true);
-    acc.push_with_length(3.0, 1.0, f64::NAN, 1.0, 1.0, true);
-    acc.push_with_length(3.0, f64::INFINITY, 1.0, f64::NAN, -2.0, true);
-    acc.push_with_length(3.0, -1.0, -1.0, f64::INFINITY, f64::INFINITY, true);
-    let json = acc.finalize_json(ZonalGeomKind::Polygon, None, "b1");
-    for k in ["mean", "std", "sum", "count"] {
+    let mut acc = StreamingZonalAcc::new(GeomKind::Polygon);
+    let all = |cov, weight, area_m2, length_m| CellWeight {
+        cov,
+        weight,
+        area_m2,
+        length_m,
+    };
+    acc.push(1.0, all(1.0, 1.0, 1.0, 1.0), true).unwrap();
+    // Every invalid weight is rejected without recording anything.
+    for (w, what) in [
+        (all(1.0, f64::INFINITY, 1.0, 1.0), "weight"),
+        (all(1.0, f64::NAN, 1.0, 1.0), "weight"),
+        (all(f64::INFINITY, 1.0, f64::NAN, -2.0), "coverage"),
+        (all(-1.0, -1.0, f64::INFINITY, f64::INFINITY), "coverage"),
+        (all(1.0, 1.0, f64::NAN, 1.0), "area"),
+        (all(1.0, 1.0, 1.0, -2.0), "length"),
+    ] {
+        let err = acc.push(3.0, w, true).unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidMeasure { what: got, .. } if got == what),
+            "{w:?}: {err:?}"
+        );
+    }
+    let stats = acc.finish(None);
+    assert_eq!(stats.mean, Some(1.0));
+    assert_eq!(stats.valid_pixels.as_f64(), 1.0);
+
+    acc.push(3.0, all(1.0, 1.0, 1.0, 1.0), true).unwrap();
+    let stats = acc.finish(None);
+    let json = stats_json(&stats);
+    for k in ["mean", "std", "sum", "count", "area"] {
         assert!(json[k].as_f64().is_some_and(f64::is_finite), "{k}: {json}");
     }
-    assert_eq!(json["mean"].as_f64(), Some(2.0));
+    assert_eq!(stats.mean, Some(2.0));
 }

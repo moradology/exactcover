@@ -1,6 +1,8 @@
-use std::collections::BTreeMap;
-
 use super::*;
+use crate::affine::Affine2D;
+use crate::error::ErrorKind;
+use crate::grid::GridKind;
+use crate::polygon::{MAX_GEOM_COLLECTION_DEPTH, MAX_LEAF_GEOMETRIES};
 
 fn web_mercator_xy(lon_deg: f64, lat_deg: f64) -> (f64, f64) {
     const R: f64 = 6_378_137.0;
@@ -47,16 +49,9 @@ fn rect(x0: f64, y0: f64, x1: f64, y1: f64) -> Vec<[f64; 2]> {
 }
 
 fn feat(geom: ZoneGeometry, props: Vec<(&str, ZoneValue)>) -> ZoneFeature {
-    let mut properties = BTreeMap::new();
-    for (k, v) in props {
-        properties.insert(k.to_string(), v);
-    }
-    ZoneFeature {
-        id: None,
-        properties,
-        geometry: geom,
-        srid: None,
-    }
+    props
+        .into_iter()
+        .fold(ZoneFeature::new(geom), |f, (k, v)| f.with_property(k, v))
 }
 
 fn utm_grid(x0: f64, y_top: f64, res: f64) -> Affine2D {
@@ -70,9 +65,101 @@ fn utm_grid(x0: f64, y_top: f64, res: f64) -> Affine2D {
     }
 }
 
+/// Planar grid; panics on invalid dimensions/transform.
+fn planar(affine: Affine2D, width: u32, height: u32) -> Grid {
+    Grid::new(affine, width, height, GridKind::Planar).unwrap()
+}
+
+/// Geographic grid; panics on invalid dimensions/transform.
+fn geographic(affine: Affine2D, width: u32, height: u32) -> Grid {
+    Grid::new(affine, width, height, GridKind::Geographic).unwrap()
+}
+
+/// Burn `feats` in order with a fresh [`Burner`].
+fn burn(grid: &Grid, feats: &[ZoneFeature], mode: BurnMode<'_>) -> Result<Labels> {
+    let mut burner = Burner::new(grid, mode)?;
+    for f in feats {
+        burner.push(f)?;
+    }
+    burner.finish()
+}
+
+/// Burn `feats` in order, reprojecting each vertex through `to_grid`.
+fn burn_with(
+    grid: &Grid,
+    feats: &[ZoneFeature],
+    mode: BurnMode<'_>,
+    to_grid: &dyn Fn(f64, f64) -> Option<(f64, f64)>,
+) -> Result<Labels> {
+    let mut burner = Burner::new(grid, mode)?.reproject(to_grid);
+    for f in feats {
+        burner.push(f)?;
+    }
+    burner.finish()
+}
+
+fn constant(fill_value: i32, background: i32, all_touched: bool) -> BurnMode<'static> {
+    BurnMode::Constant {
+        fill_value,
+        background,
+        all_touched,
+    }
+}
+
+fn class_id(attribute: &str, background: i32, merge: BurnMerge) -> BurnMode<'_> {
+    BurnMode::ClassId {
+        attribute,
+        class_map: None,
+        background,
+        all_touched: false,
+        merge,
+    }
+}
+
+fn fractional_classes<'a>(
+    attribute: &'a str,
+    num_classes: usize,
+    class_map: Option<&'a HashMap<String, usize>>,
+) -> BurnMode<'a> {
+    BurnMode::FractionalClasses {
+        attribute,
+        num_classes: NonZeroUsize::new(num_classes).unwrap(),
+        class_map,
+    }
+}
+
+fn unwrap_i32(labels: Labels) -> Vec<i32> {
+    match labels.data {
+        LabelData::I32(data) => data,
+        other => panic!("expected LabelData::I32, got {other:?}"),
+    }
+}
+
+fn unwrap_u32(labels: Labels) -> Vec<u32> {
+    match labels.data {
+        LabelData::U32(data) => data,
+        other => panic!("expected LabelData::U32, got {other:?}"),
+    }
+}
+
+/// Fraction planes and the plane count.
+fn unwrap_fractions(labels: Labels) -> (Vec<f32>, usize) {
+    match labels.data {
+        LabelData::Fractions { data, classes } => (data, classes),
+        other => panic!("expected LabelData::Fractions, got {other:?}"),
+    }
+}
+
+/// Single-plane fractions (asserts exactly one plane).
+fn unwrap_f32(labels: Labels) -> Vec<f32> {
+    let (data, classes) = unwrap_fractions(labels);
+    assert_eq!(classes, 1);
+    data
+}
+
 #[test]
 fn utm_donut_center_vs_all_touched_vs_exact_fractional() {
-    let affine = utm_grid(500_000.0, 4_200_100.0, 10.0);
+    let grid = planar(utm_grid(500_000.0, 4_200_100.0, 10.0), 10, 10);
     // 10x10 grid covering [500_000..500_100] x [4_200_000..4_200_100] (10m pixels).
     // Outer square: [500_012..500_088] x [4_200_012..4_200_088] => 76m x 76m = 5776 m²
     // Inner hole:   [500_035..500_065] x [4_200_035..4_200_065] => 30m x 30m =  900 m²
@@ -80,68 +167,12 @@ fn utm_donut_center_vs_all_touched_vs_exact_fractional() {
     let outer = rect(500_012.0, 4_200_012.0, 500_088.0, 4_200_088.0);
     let hole = rect(500_035.0, 4_200_035.0, 500_065.0, 4_200_065.0);
     let f = feat(ZoneGeometry::Polygon(vec![outer, hole]), vec![]);
+    let feats = std::slice::from_ref(&f);
 
-    let center = burn_zones_to_grid(
-        &BurnGrid {
-            affine,
-            width: 10,
-            height: 10,
-            geographic: false,
-        },
-        std::slice::from_ref(&f),
-        BurnMode::Constant {
-            fill_value: 1,
-            background: 0,
-            all_touched: false,
-        },
-    )
-    .unwrap();
-    let touched = burn_zones_to_grid(
-        &BurnGrid {
-            affine,
-            width: 10,
-            height: 10,
-            geographic: false,
-        },
-        std::slice::from_ref(&f),
-        BurnMode::Constant {
-            fill_value: 1,
-            background: 0,
-            all_touched: true,
-        },
-    )
-    .unwrap();
-    let exact = burn_zones_to_grid(
-        &BurnGrid {
-            affine,
-            width: 10,
-            height: 10,
-            geographic: false,
-        },
-        std::slice::from_ref(&f),
-        BurnMode::ExactFractional {
-            attribute: None,
-            num_classes: 0, // ignored when attribute is None
-            class_map: None,
-            max_bytes: None,
-        },
-    )
-    .unwrap();
-
-    let BurnedLabels::I32 { data: c_data, .. } = center else {
-        panic!("expected I32");
-    };
-    let BurnedLabels::I32 { data: t_data, .. } = touched else {
-        panic!("expected I32");
-    };
-    let BurnedLabels::FractionalF32 {
-        data: e_data,
-        classes,
-        ..
-    } = exact
-    else {
-        panic!("expected FractionalF32");
-    };
+    let c_data = unwrap_i32(burn(&grid, feats, constant(1, 0, false)).unwrap());
+    let t_data = unwrap_i32(burn(&grid, feats, constant(1, 0, true)).unwrap());
+    let (e_data, classes) =
+        unwrap_fractions(burn(&grid, feats, BurnMode::FractionalForeground).unwrap());
     assert_eq!(classes, 1);
 
     // Center pixel (5, 5) is deep inside the hole -> must be 0 in all three modes!
@@ -157,7 +188,7 @@ fn utm_donut_center_vs_all_touched_vs_exact_fractional() {
         "all_touched ({t_sum}) should exceed center ({c_sum})"
     );
 
-    // ExactFractional area sum * res_x * res_y matches 4876.0 m² to < 1e-4.
+    // Fractional area sum * res_x * res_y matches 4876.0 m² to < 1e-4.
     let exact_area_m2: f64 = e_data.iter().map(|&v| v as f64).sum::<f64>() * 100.0;
     assert!(
         (exact_area_m2 - 4876.0).abs() < 1e-3,
@@ -167,7 +198,7 @@ fn utm_donut_center_vs_all_touched_vs_exact_fractional() {
 
 #[test]
 fn merge_modes_and_first_with_class_equal_to_background() {
-    let affine = utm_grid(0.0, 10.0, 1.0);
+    let grid = planar(utm_grid(0.0, 10.0, 1.0), 10, 10);
     // Feature 1 covers [0..6] x [0..10] with class 0 (same as background = 0!).
     // Feature 2 covers [4..10] x [0..10] with class 5.
     let f1 = feat(
@@ -181,25 +212,7 @@ fn merge_modes_and_first_with_class_equal_to_background() {
     let feats = [f1, f2];
 
     // First: overlap [4..6] MUST stay 0 (occupied by f1), NOT overwritten by f2!
-    let BurnedLabels::I32 { data: first, .. } = burn_zones_to_grid(
-        &BurnGrid {
-            affine,
-            width: 10,
-            height: 10,
-            geographic: false,
-        },
-        &feats,
-        BurnMode::ClassId {
-            attribute: "cls",
-            class_map: None,
-            background: 0,
-            all_touched: false,
-            merge: BurnMerge::First,
-        },
-    )
-    .unwrap() else {
-        panic!();
-    };
+    let first = unwrap_i32(burn(&grid, &feats, class_id("cls", 0, BurnMerge::First)).unwrap());
     assert_eq!(
         first[5 * 10 + 5],
         0,
@@ -208,76 +221,24 @@ fn merge_modes_and_first_with_class_equal_to_background() {
     assert_eq!(first[5 * 10 + 8], 5);
 
     // Last: overlap [4..6] becomes 5.
-    let BurnedLabels::I32 { data: last, .. } = burn_zones_to_grid(
-        &BurnGrid {
-            affine,
-            width: 10,
-            height: 10,
-            geographic: false,
-        },
-        &feats,
-        BurnMode::ClassId {
-            attribute: "cls",
-            class_map: None,
-            background: 0,
-            all_touched: false,
-            merge: BurnMerge::Last,
-        },
-    )
-    .unwrap() else {
-        panic!();
-    };
+    let last = unwrap_i32(burn(&grid, &feats, class_id("cls", 0, BurnMerge::Last)).unwrap());
     assert_eq!(last[5 * 10 + 5], 5);
 
     // MaxClassId: overlap [4..6] becomes max(0, 5) = 5.
-    let BurnedLabels::I32 { data: max_id, .. } = burn_zones_to_grid(
-        &BurnGrid {
-            affine,
-            width: 10,
-            height: 10,
-            geographic: false,
-        },
-        &feats,
-        BurnMode::ClassId {
-            attribute: "cls",
-            class_map: None,
-            background: 0,
-            all_touched: false,
-            merge: BurnMerge::MaxClassId,
-        },
-    )
-    .unwrap() else {
-        panic!();
-    };
+    let max_id =
+        unwrap_i32(burn(&grid, &feats, class_id("cls", 0, BurnMerge::MaxClassId)).unwrap());
     assert_eq!(max_id[5 * 10 + 5], 5);
 
     // MinClassId: overlap [4..6] becomes min(0, 5) = 0; non-overlapping f2 is 5.
-    let BurnedLabels::I32 { data: min_id, .. } = burn_zones_to_grid(
-        &BurnGrid {
-            affine,
-            width: 10,
-            height: 10,
-            geographic: false,
-        },
-        &feats,
-        BurnMode::ClassId {
-            attribute: "cls",
-            class_map: None,
-            background: 0,
-            all_touched: false,
-            merge: BurnMerge::MinClassId,
-        },
-    )
-    .unwrap() else {
-        panic!();
-    };
+    let min_id =
+        unwrap_i32(burn(&grid, &feats, class_id("cls", 0, BurnMerge::MinClassId)).unwrap());
     assert_eq!(min_id[5 * 10 + 5], 0);
     assert_eq!(min_id[5 * 10 + 8], 5);
 }
 
 #[test]
 fn multipolygon_and_nested_geometry_collection_share_instance_id() {
-    let affine = utm_grid(0.0, 10.0, 1.0);
+    let grid = planar(utm_grid(0.0, 10.0, 1.0), 10, 10);
     let mp = ZoneGeometry::MultiPolygon(vec![
         vec![rect(0.0, 0.0, 2.0, 2.0)],
         vec![rect(8.0, 8.0, 10.0, 10.0)],
@@ -291,22 +252,17 @@ fn multipolygon_and_nested_geometry_collection_share_instance_id() {
     ]);
     let feats = [feat(mp, vec![]), feat(gc, vec![])];
 
-    let BurnedLabels::U32 { data, .. } = burn_zones_to_grid(
-        &BurnGrid {
-            affine,
-            width: 10,
-            height: 10,
-            geographic: false,
-        },
-        &feats,
-        BurnMode::InstanceId {
-            all_touched: false,
-            merge: BurnMerge::Last,
-        },
-    )
-    .unwrap() else {
-        panic!();
-    };
+    let data = unwrap_u32(
+        burn(
+            &grid,
+            &feats,
+            BurnMode::InstanceId {
+                all_touched: false,
+                merge: BurnMerge::Last,
+            },
+        )
+        .unwrap(),
+    );
     // Both MultiPolygon parts have instance ID 1.
     assert_eq!(data[9 * 10 + 1], 1);
     assert_eq!(data[10 + 9], 1);
@@ -320,8 +276,9 @@ fn multipolygon_and_nested_geometry_collection_share_instance_id() {
 #[test]
 fn error_guards_nan_negative_allocation_singular_and_hole_preservation() {
     let affine = utm_grid(0.0, 10.0, 1.0);
+    let grid = planar(affine, 10, 10);
 
-    // 1. Singular transform rejected
+    // 1. Singular transform rejected (by the grid, before any burner exists).
     let singular = Affine2D {
         a: 0.0,
         b: 0.0,
@@ -331,86 +288,47 @@ fn error_guards_nan_negative_allocation_singular_and_hole_preservation() {
         f: 0.0,
     };
     assert!(matches!(
-        burn_zones_to_grid(
-            &BurnGrid {
-                affine: singular,
-                width: 4,
-                height: 4,
-                geographic: false
-            },
-            &[],
-            BurnMode::Constant {
-                fill_value: 1,
-                background: 0,
-                all_touched: false,
-            }
-        ),
+        Grid::new(singular, 4, 4, GridKind::Planar),
         Err(Error::SingularTransform)
     ));
 
-    // 2. Oversized ExactFractional tensor rejected by AllocationLimitExceeded
-    assert!(matches!(
-        burn_zones_to_grid(
-            &BurnGrid {
-                affine,
-                width: 100,
-                height: 100,
-                geographic: false
-            },
-            &[],
-            BurnMode::ExactFractional {
-                attribute: Some("cls"),
-                num_classes: 10,
-                class_map: None,
-                max_bytes: Some(1024),
-            }
+    // 2. Oversized fractional tensor rejected by AllocationLimitExceeded when the buffer is
+    //    allocated (100 * 100 px * 10 planes * 4 bytes = 400_000 bytes > 1024).
+    let big = planar(affine, 100, 100);
+    let res = burn_capped(&big, &[], fractional_classes("cls", 10, None), 1024);
+    assert!(
+        matches!(
+            res,
+            Err(Error::AllocationLimitExceeded {
+                requested_bytes: 400_000,
+                max_bytes: 1024,
+            })
         ),
-        Err(Error::AllocationLimitExceeded { .. })
-    ));
+        "{res:?}"
+    );
 
-    // 3. Negative class ID: allowed in ClassId (-1 ignore label), rejected in ExactFractional
+    // 3. Negative class ID: allowed in ClassId (-1 ignore label), rejected in FractionalClasses
     let neg_feat = feat(
         ZoneGeometry::Polygon(vec![rect(1.0, 1.0, 5.0, 5.0)]),
         vec![("cls", ZoneValue::Int(-1))],
     );
-    let BurnedLabels::I32 { data: neg_out, .. } = burn_zones_to_grid(
-        &BurnGrid {
-            affine,
-            width: 10,
-            height: 10,
-            geographic: false,
-        },
-        std::slice::from_ref(&neg_feat),
-        BurnMode::ClassId {
-            attribute: "cls",
-            class_map: None,
-            background: 0,
-            all_touched: false,
-            merge: BurnMerge::MaxClassId,
-        },
-    )
-    .unwrap() else {
-        panic!();
-    };
+    let neg_out = unwrap_i32(
+        burn(
+            &grid,
+            std::slice::from_ref(&neg_feat),
+            class_id("cls", 0, BurnMerge::MaxClassId),
+        )
+        .unwrap(),
+    );
     assert_eq!(neg_out[7 * 10 + 2], -1);
 
     assert!(matches!(
-        burn_zones_to_grid(
-            &BurnGrid {
-                affine,
-                width: 10,
-                height: 10,
-                geographic: false
-            },
+        burn(
+            &grid,
             std::slice::from_ref(&neg_feat),
-            BurnMode::ExactFractional {
-                attribute: Some("cls"),
-                num_classes: 3,
-                class_map: None,
-                max_bytes: None,
-            }
+            fractional_classes("cls", 3, None)
         ),
-        Err(Error::InvalidClassId { .. })
+        Err(Error::InvalidClassId { num_classes: 3, .. })
     ));
 
     // 4. NaN & Null attributes skipped cleanly in ClassId
@@ -422,73 +340,89 @@ fn error_guards_nan_negative_allocation_singular_and_hole_preservation() {
         ZoneGeometry::Polygon(vec![rect(0.0, 0.0, 10.0, 10.0)]),
         vec![("cls", ZoneValue::Null)],
     );
-    let BurnedLabels::I32 { data: skip_out, .. } = burn_zones_to_grid(
-        &BurnGrid {
-            affine,
-            width: 10,
-            height: 10,
-            geographic: false,
-        },
-        &[nan_feat, null_feat],
-        BurnMode::ClassId {
-            attribute: "cls",
-            class_map: None,
-            background: 7,
-            all_touched: false,
-            merge: BurnMerge::Last,
-        },
-    )
-    .unwrap() else {
-        panic!();
-    };
+    let skip_out = unwrap_i32(
+        burn(
+            &grid,
+            &[nan_feat, null_feat],
+            class_id("cls", 7, BurnMerge::Last),
+        )
+        .unwrap(),
+    );
     assert!(skip_out.iter().all(|&v| v == 7));
 
     // 5. Degenerate outer ring must NEVER promote hole ring to exterior
     let deg_outer = vec![[1.0, 1.0], [2.0, 1.0], [3.0, 1.0]]; // collinear, zero area
     let valid_hole = rect(2.0, 2.0, 8.0, 8.0);
     let hole_feat = feat(ZoneGeometry::Polygon(vec![deg_outer, valid_hole]), vec![]);
-    let BurnedLabels::I32 { data: no_promo, .. } = burn_zones_to_grid(
-        &BurnGrid {
-            affine,
-            width: 10,
-            height: 10,
-            geographic: false,
-        },
-        &[hole_feat],
-        BurnMode::Constant {
-            fill_value: 1,
-            background: 0,
-            all_touched: false,
-        },
-    )
-    .unwrap() else {
-        panic!();
-    };
+    let no_promo = unwrap_i32(burn(&grid, &[hole_feat], constant(1, 0, false)).unwrap());
     assert!(no_promo.iter().all(|&v| v == 0));
 
     // 6. Non-finite input coordinate rejected with InvalidGeometry
     let bad_coord = feat(ZoneGeometry::Point([f64::NAN, 5.0]), vec![]);
     assert!(matches!(
-        burn_zones_to_grid(
-            &BurnGrid {
-                affine,
-                width: 10,
-                height: 10,
-                geographic: false
-            },
-            &[bad_coord],
-            BurnMode::Constant {
-                fill_value: 1,
-                background: 0,
-                all_touched: false,
-            }
-        ),
+        burn(&grid, &[bad_coord], constant(1, 0, false)),
         Err(Error::InvalidGeometry(_))
     ));
 }
 
+/// Burn with an explicit label-buffer cap.
+fn burn_capped(
+    grid: &Grid,
+    feats: &[ZoneFeature],
+    mode: BurnMode<'_>,
+    max_bytes: usize,
+) -> Result<Labels> {
+    let mut burner = Burner::new(grid, mode)?.max_bytes(max_bytes);
+    for f in feats {
+        burner.push(f)?;
+    }
+    burner.finish()
+}
+
 #[test]
-fn burn_zone_iter_streaming_and_antimeridian() {
+fn label_buffer_is_capped_lazily_and_plane_overflow_is_rejected_up_front() {
+    let grid = planar(utm_grid(0.0, 10.0, 1.0), 10, 10);
+    let square = feat(
+        ZoneGeometry::Polygon(vec![rect(0.0, 0.0, 10.0, 10.0)]),
+        vec![],
+    );
+
+    // `new` does not allocate, so a cap below the buffer size only fails on push/finish.
+    let mut burner = Burner::new(&grid, constant(1, 0, false))
+        .unwrap()
+        .max_bytes(399);
+    assert!(matches!(
+        burner.push(&square),
+        Err(Error::AllocationLimitExceeded {
+            requested_bytes: 400,
+            max_bytes: 399,
+        })
+    ));
+    let res = Burner::new(&grid, constant(1, 0, false))
+        .unwrap()
+        .max_bytes(399)
+        .finish();
+    assert!(matches!(res, Err(ref e) if e.kind() == ErrorKind::LimitExceeded));
+
+    // A cap of exactly the buffer size is accepted.
+    let out = burn_capped(
+        &grid,
+        std::slice::from_ref(&square),
+        constant(1, 0, false),
+        400,
+    )
+    .unwrap();
+    assert_eq!(unwrap_i32(out), vec![1; 100]);
+
+    // w * h * planes * 4 overflowing usize is rejected by `new` itself.
+    assert!(matches!(
+        Burner::new(&grid, fractional_classes("cls", usize::MAX, None)),
+        Err(Error::AllocationLimitExceeded { .. })
+    ));
+}
+
+#[test]
+fn burn_streaming_and_antimeridian() {
     // Grid spanning [178..182] x [-2..2] (crosses +180 antimeridian)
     let affine = Affine2D {
         a: 0.5,
@@ -498,6 +432,7 @@ fn burn_zone_iter_streaming_and_antimeridian() {
         e: -0.5,
         f: 2.0,
     };
+    let grid = geographic(affine, 8, 8);
     // Feature encoded on the western side [-180..-178.5] x [-1..1], shifting +360 into [180..181.5]
     let f_west = feat(
         ZoneGeometry::Polygon(vec![rect(-180.0, -1.0, -178.5, 1.0)]),
@@ -506,32 +441,16 @@ fn burn_zone_iter_streaming_and_antimeridian() {
     let mut class_map = HashMap::new();
     class_map.insert("water".to_string(), 1usize);
 
-    let iter = vec![Ok(f_west)].into_iter();
-    let BurnedLabels::FractionalF32 {
-        data: geo_data,
-        classes: geo_classes,
-        width,
-        height,
-    } = burn_zone_iter_to_grid(
-        &BurnGrid {
-            affine,
-            width: 8,
-            height: 8,
-            geographic: true,
-        },
-        iter,
-        BurnMode::ExactFractional {
-            attribute: Some("cls"),
-            num_classes: 2,
-            class_map: Some(&class_map),
-            max_bytes: None,
-        },
+    let labels = burn(
+        &grid,
+        &[f_west],
+        fractional_classes("cls", 2, Some(&class_map)),
     )
-    .unwrap()
-    else {
-        panic!();
-    };
+    .unwrap();
+    let (width, height) = (labels.width, labels.height);
+    let (geo_data, geo_classes) = unwrap_fractions(labels);
     assert_eq!((geo_classes, width, height), (2, 8, 8));
+    assert_eq!(geo_data.len(), 2 * 64);
     // 1.5 deg * 2.0 deg / (0.5 * 0.5 deg²/px) = 12.0 px on class plane 1
     let geo_plane1_sum: f32 = geo_data[64..].iter().sum();
     assert!(
@@ -546,25 +465,15 @@ fn burn_zone_iter_streaming_and_antimeridian() {
         ZoneGeometry::Polygon(vec![rect(p0.0, p0.1, p1.0, p1.1)]),
         vec![("cls", ZoneValue::String("water".into()))],
     );
-    let BurnedLabels::FractionalF32 { data, classes, .. } = burn_zone_iter_to_grid_with(
-        &BurnGrid {
-            affine,
-            width: 8,
-            height: 8,
-            geographic: true,
-        },
-        vec![Ok(f_merc)],
-        BurnMode::ExactFractional {
-            attribute: Some("cls"),
-            num_classes: 2,
-            class_map: Some(&class_map),
-            max_bytes: None,
-        },
-        web_mercator_lonlat,
-    )
-    .unwrap() else {
-        panic!();
-    };
+    let (data, classes) = unwrap_fractions(
+        burn_with(
+            &grid,
+            &[f_merc],
+            fractional_classes("cls", 2, Some(&class_map)),
+            &web_mercator_lonlat,
+        )
+        .unwrap(),
+    );
     assert_eq!(classes, 2);
     let plane0_sum: f32 = data[..64].iter().sum();
     let plane1_sum: f32 = data[64..].iter().sum();
@@ -580,24 +489,11 @@ fn burn_zone_iter_streaming_and_antimeridian() {
 fn empty_out_of_bounds_and_zero_dimension_burn_edge_cases() {
     let affine = utm_grid(0.0, 10.0, 1.0);
 
-    // Zero width or height is rejected with BadRequest.
+    // Zero width or height is rejected with InvalidInput when building the grid.
     for (w, h) in [(0, 4), (4, 0), (0, 0)] {
         assert!(matches!(
-            burn_zones_to_grid(
-                &BurnGrid {
-                    affine,
-                    width: w,
-                    height: h,
-                    geographic: false
-                },
-                &[],
-                BurnMode::Constant {
-                    fill_value: 1,
-                    background: 0,
-                    all_touched: false,
-                }
-            ),
-            Err(Error::BadRequest(_))
+            Grid::new(affine, w, h, GridKind::Planar),
+            Err(Error::InvalidInput(_))
         ));
     }
 
@@ -612,50 +508,21 @@ fn empty_out_of_bounds_and_zero_dimension_burn_edge_cases() {
         vec![("cls", ZoneValue::Int(2))],
     );
     let feats = [empty_poly, null_geom, oob_poly];
+    let grid = planar(affine, 8, 8);
 
-    let BurnedLabels::I32 { data, .. } = burn_zones_to_grid(
-        &BurnGrid {
-            affine,
-            width: 8,
-            height: 8,
-            geographic: false,
-        },
-        &feats,
-        BurnMode::Constant {
-            fill_value: 1,
-            background: -9,
-            all_touched: true,
-        },
-    )
-    .unwrap() else {
-        panic!("expected I32");
-    };
+    let data = unwrap_i32(burn(&grid, &feats, constant(1, -9, true)).unwrap());
     assert!(data.iter().all(|&v| v == -9));
 
-    let BurnedLabels::FractionalF32 { data: fdata, .. } = burn_zones_to_grid(
-        &BurnGrid {
-            affine,
-            width: 8,
-            height: 8,
-            geographic: false,
-        },
-        &feats,
-        BurnMode::ExactFractional {
-            attribute: Some("cls"),
-            num_classes: 3,
-            class_map: None,
-            max_bytes: None,
-        },
-    )
-    .unwrap() else {
-        panic!("expected FractionalF32");
-    };
+    let (fdata, classes) =
+        unwrap_fractions(burn(&grid, &feats, fractional_classes("cls", 3, None)).unwrap());
+    assert_eq!(classes, 3);
+    assert_eq!(fdata.len(), 3 * 64);
     assert!(fdata.iter().all(|&v| v == 0.0));
 }
 
 #[test]
 fn multi_hole_polygon_and_overlapping_zones_fractional_and_instance_merge() {
-    let affine = utm_grid(0.0, 10.0, 1.0);
+    let grid = planar(utm_grid(0.0, 10.0, 1.0), 10, 10);
 
     // Outer [0..10]x[0..10] (100 px) with two disjoint holes:
     // hole1: [1..3]x[1..3] (4 px), hole2: [6..9]x[6..9] (9 px) => exact area = 87.0 px.
@@ -667,31 +534,14 @@ fn multi_hole_polygon_and_overlapping_zones_fractional_and_instance_merge() {
         ]),
         vec![],
     );
-    let BurnedLabels::FractionalF32 { data, .. } = burn_zones_to_grid(
-        &BurnGrid {
-            affine,
-            width: 10,
-            height: 10,
-            geographic: false,
-        },
-        &[multi_hole],
-        BurnMode::ExactFractional {
-            attribute: None,
-            num_classes: 1,
-            class_map: None,
-            max_bytes: None,
-        },
-    )
-    .unwrap() else {
-        panic!("expected FractionalF32");
-    };
+    let data = unwrap_f32(burn(&grid, &[multi_hole], BurnMode::FractionalForeground).unwrap());
     let total: f64 = data.iter().map(|&v| v as f64).sum();
     assert!((total - 87.0).abs() < 1e-4, "expected 87.0 px, got {total}");
     // Centers of both holes must be 0.0 (y=10-row => hole1 y in [1..3] is rows 7..9, hole2 y in [6..9] is rows 1..4).
     assert_eq!(data[8 * 10 + 1], 0.0);
     assert_eq!(data[2 * 10 + 7], 0.0);
 
-    // Overlapping zones on separate classes in ExactFractional accumulate independently per plane.
+    // Overlapping zones on separate classes accumulate independently per plane.
     let z0 = feat(
         ZoneGeometry::Polygon(vec![rect(0.0, 0.0, 6.0, 10.0)]),
         vec![("cls", ZoneValue::Int(0))],
@@ -700,29 +550,9 @@ fn multi_hole_polygon_and_overlapping_zones_fractional_and_instance_merge() {
         ZoneGeometry::Polygon(vec![rect(4.0, 0.0, 10.0, 10.0)]),
         vec![("cls", ZoneValue::Int(1))],
     );
-    let BurnedLabels::FractionalF32 {
-        data: frac,
-        classes,
-        ..
-    } = burn_zones_to_grid(
-        &BurnGrid {
-            affine,
-            width: 10,
-            height: 10,
-            geographic: false,
-        },
-        &[z0.clone(), z1.clone()],
-        BurnMode::ExactFractional {
-            attribute: Some("cls"),
-            num_classes: 2,
-            class_map: None,
-            max_bytes: None,
-        },
-    )
-    .unwrap()
-    else {
-        panic!("expected FractionalF32");
-    };
+    let zones = [z0, z1];
+    let (frac, classes) =
+        unwrap_fractions(burn(&grid, &zones, fractional_classes("cls", 2, None)).unwrap());
     assert_eq!(classes, 2);
     // Overlap column x=4..6 has 1.0 on BOTH plane 0 and plane 1.
     assert_eq!(frac[5 * 10 + 4], 1.0);
@@ -735,52 +565,26 @@ fn multi_hole_polygon_and_overlapping_zones_fractional_and_instance_merge() {
         (BurnMerge::MaxClassId, 2u32),
         (BurnMerge::MinClassId, 1u32),
     ] {
-        let BurnedLabels::U32 { data: inst, .. } = burn_zones_to_grid(
-            &BurnGrid {
-                affine,
-                width: 10,
-                height: 10,
-                geographic: false,
-            },
-            &[z0.clone(), z1.clone()],
-            BurnMode::InstanceId {
-                all_touched: false,
-                merge,
-            },
-        )
-        .unwrap() else {
-            panic!("expected U32");
-        };
+        let inst = unwrap_u32(
+            burn(
+                &grid,
+                &zones,
+                BurnMode::InstanceId {
+                    all_touched: false,
+                    merge,
+                },
+            )
+            .unwrap(),
+        );
         assert_eq!(inst[5 * 10 + 4], expected_overlap, "merge={merge}");
         assert_eq!(inst[5 * 10 + 1], 1, "merge={merge}");
         assert_eq!(inst[5 * 10 + 8], 2, "merge={merge}");
     }
 }
 
-fn unwrap_i32(labels: BurnedLabels) -> Vec<i32> {
-    match labels {
-        BurnedLabels::I32 { data, .. } => data,
-        other => panic!("expected BurnedLabels::I32, got {other:?}"),
-    }
-}
-
-fn unwrap_u32(labels: BurnedLabels) -> Vec<u32> {
-    match labels {
-        BurnedLabels::U32 { data, .. } => data,
-        other => panic!("expected BurnedLabels::U32, got {other:?}"),
-    }
-}
-
-fn unwrap_f32(labels: BurnedLabels) -> Vec<f32> {
-    match labels {
-        BurnedLabels::FractionalF32 { data, .. } => data,
-        other => panic!("expected BurnedLabels::FractionalF32, got {other:?}"),
-    }
-}
-
 #[test]
 fn concave_l_shape_center_rasterization() {
-    let affine = utm_grid(0.0, 5.0, 1.0);
+    let grid = planar(utm_grid(0.0, 5.0, 1.0), 6, 5);
     // 6x5 north-up grid: col c has center x = c + 0.5, row r has center y = 4.5 - r.
     // Concave L-shape: vertical stem x in [1..3], y in [0..4] + bottom arm x in [1..5], y in [0..2].
     let l_ring = vec![
@@ -793,23 +597,7 @@ fn concave_l_shape_center_rasterization() {
         [1.0, 0.0],
     ];
     let f = feat(ZoneGeometry::Polygon(vec![l_ring]), vec![]);
-    let data = unwrap_i32(
-        burn_zones_to_grid(
-            &BurnGrid {
-                affine,
-                width: 6,
-                height: 5,
-                geographic: false,
-            },
-            &[f],
-            BurnMode::Constant {
-                fill_value: 1,
-                background: 0,
-                all_touched: false,
-            },
-        )
-        .unwrap(),
-    );
+    let data = unwrap_i32(burn(&grid, &[f], constant(1, 0, false)).unwrap());
     #[rustfmt::skip]
     let expected = vec![
         0, 0, 0, 0, 0, 0, // r=0, y=4.5
@@ -823,28 +611,12 @@ fn concave_l_shape_center_rasterization() {
 
 #[test]
 fn right_triangle_center_rasterization() {
-    let affine = utm_grid(0.0, 4.0, 1.0);
+    let grid = planar(utm_grid(0.0, 4.0, 1.0), 5, 4);
     // 5x4 north-up grid; hypotenuse 4x + 5y = 20 => x_hi(y) = 5 - 1.25y.
     // No pixel center lies on the hypotenuse.
     let tri = vec![[0.0, 0.0], [5.0, 0.0], [0.0, 4.0], [0.0, 0.0]];
     let f = feat(ZoneGeometry::Polygon(vec![tri]), vec![]);
-    let data = unwrap_i32(
-        burn_zones_to_grid(
-            &BurnGrid {
-                affine,
-                width: 5,
-                height: 4,
-                geographic: false,
-            },
-            &[f],
-            BurnMode::Constant {
-                fill_value: 1,
-                background: 0,
-                all_touched: false,
-            },
-        )
-        .unwrap(),
-    );
+    let data = unwrap_i32(burn(&grid, &[f], constant(1, 0, false)).unwrap());
     #[rustfmt::skip]
     let expected = vec![
         1, 0, 0, 0, 0, // r=0, y=3.5 -> x_hi=0.625
@@ -857,26 +629,10 @@ fn right_triangle_center_rasterization() {
 
 #[test]
 fn right_triangle_all_touched_rasterization() {
-    let affine = utm_grid(0.0, 4.0, 1.0);
+    let grid = planar(utm_grid(0.0, 4.0, 1.0), 5, 4);
     let tri = vec![[0.0, 0.0], [5.0, 0.0], [0.0, 4.0], [0.0, 0.0]];
     let f = feat(ZoneGeometry::Polygon(vec![tri]), vec![]);
-    let data = unwrap_i32(
-        burn_zones_to_grid(
-            &BurnGrid {
-                affine,
-                width: 5,
-                height: 4,
-                geographic: false,
-            },
-            &[f],
-            BurnMode::Constant {
-                fill_value: 1,
-                background: 0,
-                all_touched: true,
-            },
-        )
-        .unwrap(),
-    );
+    let data = unwrap_i32(burn(&grid, &[f], constant(1, 0, true)).unwrap());
     #[rustfmt::skip]
     let expected = vec![
         1, 1, 0, 0, 0, // r=0, y in [3..4] -> x_hi in [0..1.25]
@@ -889,28 +645,11 @@ fn right_triangle_all_touched_rasterization() {
 
 #[test]
 fn right_triangle_exact_fractional_coverage() {
-    let affine = utm_grid(0.0, 4.0, 1.0);
+    let grid = planar(utm_grid(0.0, 4.0, 1.0), 4, 4);
     // 4x4 grid, right triangle x >= 0, y >= 0, x + y <= 4 (exact area = 8.0 px).
     let tri = vec![[0.0, 0.0], [4.0, 0.0], [0.0, 4.0], [0.0, 0.0]];
     let f = feat(ZoneGeometry::Polygon(vec![tri]), vec![]);
-    let data = unwrap_f32(
-        burn_zones_to_grid(
-            &BurnGrid {
-                affine,
-                width: 4,
-                height: 4,
-                geographic: false,
-            },
-            &[f],
-            BurnMode::ExactFractional {
-                attribute: None,
-                num_classes: 1,
-                class_map: None,
-                max_bytes: None,
-            },
-        )
-        .unwrap(),
-    );
+    let data = unwrap_f32(burn(&grid, &[f], BurnMode::FractionalForeground).unwrap());
     #[rustfmt::skip]
     let expected: [f32; 16] = [
         0.5, 0.0, 0.0, 0.0,
@@ -933,29 +672,13 @@ fn right_triangle_exact_fractional_coverage() {
 
 #[test]
 fn asymmetric_hole_center_rasterization() {
-    let affine = utm_grid(0.0, 5.0, 1.0);
+    let grid = planar(utm_grid(0.0, 5.0, 1.0), 5, 5);
     // Outer covers full 5x5 grid; off-center hole in top-left quadrant: x in [1..3], y in [3..4] (row 1, cols 1..2).
     let f = feat(
         ZoneGeometry::Polygon(vec![rect(0.0, 0.0, 5.0, 5.0), rect(1.0, 3.0, 3.0, 4.0)]),
         vec![],
     );
-    let data = unwrap_i32(
-        burn_zones_to_grid(
-            &BurnGrid {
-                affine,
-                width: 5,
-                height: 5,
-                geographic: false,
-            },
-            &[f],
-            BurnMode::Constant {
-                fill_value: 3,
-                background: 0,
-                all_touched: false,
-            },
-        )
-        .unwrap(),
-    );
+    let data = unwrap_i32(burn(&grid, &[f], constant(3, 0, false)).unwrap());
     #[rustfmt::skip]
     let expected = vec![
         3, 3, 3, 3, 3,
@@ -969,31 +692,15 @@ fn asymmetric_hole_center_rasterization() {
 
 #[test]
 fn asymmetric_multipolygon_exact_fractional() {
-    let affine = utm_grid(0.0, 5.0, 1.0);
+    let grid = planar(utm_grid(0.0, 5.0, 1.0), 5, 5);
     // Part 1: top-left [0..2] x [3..5] = 4.0 px (rows 0..2, cols 0..2).
     // Part 2: bottom-right [3.5..5.0] x [0..1.5] = 2.25 px (rows 3..5, cols 3..5).
     let mp = ZoneGeometry::MultiPolygon(vec![
         vec![rect(0.0, 3.0, 2.0, 5.0)],
         vec![rect(3.5, 0.0, 5.0, 1.5)],
     ]);
-    let data = unwrap_f32(
-        burn_zones_to_grid(
-            &BurnGrid {
-                affine,
-                width: 5,
-                height: 5,
-                geographic: false,
-            },
-            &[feat(mp, vec![])],
-            BurnMode::ExactFractional {
-                attribute: None,
-                num_classes: 1,
-                class_map: None,
-                max_bytes: None,
-            },
-        )
-        .unwrap(),
-    );
+    let data =
+        unwrap_f32(burn(&grid, &[feat(mp, vec![])], BurnMode::FractionalForeground).unwrap());
     assert!((data[0] - 1.0).abs() < 1e-5);
     assert!((data[3 * 5 + 3] - 0.25).abs() < 1e-5);
     assert!((data[3 * 5 + 4] - 0.5).abs() < 1e-5);
@@ -1009,29 +716,13 @@ fn asymmetric_multipolygon_exact_fractional() {
 
 #[test]
 fn clipping_partially_outside_center() {
-    let affine = utm_grid(0.0, 4.0, 1.0);
+    let grid = planar(utm_grid(0.0, 4.0, 1.0), 4, 4);
     // Extends past left (x=-2) and top (y=6); inside 4x4 grid covers x in [0..2], y in [2..4] (rows 0..2, cols 0..2).
     let f = feat(
         ZoneGeometry::Polygon(vec![rect(-2.0, 2.0, 2.0, 6.0)]),
         vec![],
     );
-    let data = unwrap_i32(
-        burn_zones_to_grid(
-            &BurnGrid {
-                affine,
-                width: 4,
-                height: 4,
-                geographic: false,
-            },
-            &[f],
-            BurnMode::Constant {
-                fill_value: 1,
-                background: 0,
-                all_touched: false,
-            },
-        )
-        .unwrap(),
-    );
+    let data = unwrap_i32(burn(&grid, &[f], constant(1, 0, false)).unwrap());
     #[rustfmt::skip]
     let expected = vec![
         1, 1, 0, 0,
@@ -1044,30 +735,13 @@ fn clipping_partially_outside_center() {
 
 #[test]
 fn clipping_partially_outside_exact_fractional() {
-    let affine = utm_grid(0.0, 4.0, 1.0);
+    let grid = planar(utm_grid(0.0, 4.0, 1.0), 4, 4);
     // Extends past right (x=6) and bottom (y=-1); clipped to [2.5..4.0] x [0.0..1.5] => 2.25 px.
     let f = feat(
         ZoneGeometry::Polygon(vec![rect(2.5, -1.0, 6.0, 1.5)]),
         vec![],
     );
-    let data = unwrap_f32(
-        burn_zones_to_grid(
-            &BurnGrid {
-                affine,
-                width: 4,
-                height: 4,
-                geographic: false,
-            },
-            &[f],
-            BurnMode::ExactFractional {
-                attribute: None,
-                num_classes: 1,
-                class_map: None,
-                max_bytes: None,
-            },
-        )
-        .unwrap(),
-    );
+    let data = unwrap_f32(burn(&grid, &[f], BurnMode::FractionalForeground).unwrap());
     #[rustfmt::skip]
     let expected: [f32; 16] = [
         0.0, 0.0, 0.0,  0.0,
@@ -1087,85 +761,36 @@ fn clipping_partially_outside_exact_fractional() {
 
 #[test]
 fn oversized_polygon_covers_entire_grid_exact() {
-    let affine = utm_grid(0.0, 3.0, 1.0);
+    let grid = planar(utm_grid(0.0, 3.0, 1.0), 4, 3);
     let f = feat(
         ZoneGeometry::Polygon(vec![rect(-50.0, -50.0, 50.0, 50.0)]),
         vec![],
     );
-    let data = unwrap_f32(
-        burn_zones_to_grid(
-            &BurnGrid {
-                affine,
-                width: 4,
-                height: 3,
-                geographic: false,
-            },
-            &[f],
-            BurnMode::ExactFractional {
-                attribute: None,
-                num_classes: 1,
-                class_map: None,
-                max_bytes: None,
-            },
-        )
-        .unwrap(),
-    );
+    let data = unwrap_f32(burn(&grid, &[f], BurnMode::FractionalForeground).unwrap());
     assert_eq!(data.len(), 12);
     assert!(data.iter().all(|&v| (v - 1.0).abs() < 1e-5));
 }
 
 #[test]
 fn subpixel_polygon_missed_by_center_mode() {
-    let affine = utm_grid(0.0, 4.0, 1.0);
+    let grid = planar(utm_grid(0.0, 4.0, 1.0), 4, 4);
     // Lies strictly inside pixel (c=1, r=1) = [1..2] x [2..3], avoiding center (1.5, 2.5).
     let f = feat(
         ZoneGeometry::Polygon(vec![rect(1.1, 2.1, 1.4, 2.4)]),
         vec![],
     );
-    let data = unwrap_i32(
-        burn_zones_to_grid(
-            &BurnGrid {
-                affine,
-                width: 4,
-                height: 4,
-                geographic: false,
-            },
-            &[f],
-            BurnMode::Constant {
-                fill_value: 1,
-                background: 0,
-                all_touched: false,
-            },
-        )
-        .unwrap(),
-    );
+    let data = unwrap_i32(burn(&grid, &[f], constant(1, 0, false)).unwrap());
     assert!(data.iter().all(|&v| v == 0));
 }
 
 #[test]
 fn subpixel_polygon_captured_by_all_touched() {
-    let affine = utm_grid(0.0, 4.0, 1.0);
+    let grid = planar(utm_grid(0.0, 4.0, 1.0), 4, 4);
     let f = feat(
         ZoneGeometry::Polygon(vec![rect(1.1, 2.1, 1.4, 2.4)]),
         vec![],
     );
-    let data = unwrap_i32(
-        burn_zones_to_grid(
-            &BurnGrid {
-                affine,
-                width: 4,
-                height: 4,
-                geographic: false,
-            },
-            &[f],
-            BurnMode::Constant {
-                fill_value: 1,
-                background: 0,
-                all_touched: true,
-            },
-        )
-        .unwrap(),
-    );
+    let data = unwrap_i32(burn(&grid, &[f], constant(1, 0, true)).unwrap());
     let mut expected = vec![0; 16];
     expected[4 + 1] = 1;
     assert_eq!(data, expected);
@@ -1173,30 +798,13 @@ fn subpixel_polygon_captured_by_all_touched() {
 
 #[test]
 fn subpixel_polygon_exact_fractional_area() {
-    let affine = utm_grid(0.0, 4.0, 1.0);
+    let grid = planar(utm_grid(0.0, 4.0, 1.0), 4, 4);
     // 0.3 x 0.3 = 0.09 inside pixel (c=1, r=1).
     let f = feat(
         ZoneGeometry::Polygon(vec![rect(1.1, 2.1, 1.4, 2.4)]),
         vec![],
     );
-    let data = unwrap_f32(
-        burn_zones_to_grid(
-            &BurnGrid {
-                affine,
-                width: 4,
-                height: 4,
-                geographic: false,
-            },
-            &[f],
-            BurnMode::ExactFractional {
-                attribute: None,
-                num_classes: 1,
-                class_map: None,
-                max_bytes: None,
-            },
-        )
-        .unwrap(),
-    );
+    let data = unwrap_f32(burn(&grid, &[f], BurnMode::FractionalForeground).unwrap());
     for (i, &v) in data.iter().enumerate() {
         let want = if i == 4 + 1 { 0.09 } else { 0.0 };
         assert!(
@@ -1208,55 +816,25 @@ fn subpixel_polygon_exact_fractional_area() {
 
 #[test]
 fn geographic_point_and_line_burn_on_the_next_longitude_turn() {
-    let grid = Affine2D::from_gdal([180.0, 1.0, 0.0, 1.0, 0.0, -1.0]);
+    let grid = geographic(Affine2D::from_gdal([180.0, 1.0, 0.0, 1.0, 0.0, -1.0]), 1, 1);
     for geom in [
         ZoneGeometry::Point([-179.5, 0.5]),
         ZoneGeometry::LineString(vec![[-179.75, 0.5], [-179.25, 0.5]]),
     ] {
-        let labels = burn_zones_to_grid(
-            &BurnGrid {
-                affine: grid,
-                width: 1,
-                height: 1,
-                geographic: true,
-            },
-            &[feat(geom, vec![])],
-            BurnMode::Constant {
-                fill_value: 7,
-                background: 0,
-                all_touched: true,
-            },
-        )
-        .unwrap();
+        let labels = burn(&grid, &[feat(geom, vec![])], constant(7, 0, true)).unwrap();
         assert_eq!(unwrap_i32(labels), [7]);
     }
 }
 
 #[test]
 fn multipoint_burns_floor_cells() {
-    let affine = utm_grid(0.0, 4.0, 1.0);
+    let grid = planar(utm_grid(0.0, 4.0, 1.0), 4, 4);
     // [0.2, 3.8] -> (c=0, r=0); [3.9, 0.1] -> (c=3, r=3).
     let f = feat(
         ZoneGeometry::MultiPoint(vec![[0.2, 3.8], [3.9, 0.1]]),
         vec![],
     );
-    let data = unwrap_i32(
-        burn_zones_to_grid(
-            &BurnGrid {
-                affine,
-                width: 4,
-                height: 4,
-                geographic: false,
-            },
-            &[f],
-            BurnMode::Constant {
-                fill_value: 9,
-                background: 0,
-                all_touched: false,
-            },
-        )
-        .unwrap(),
-    );
+    let data = unwrap_i32(burn(&grid, &[f], constant(9, 0, false)).unwrap());
     let mut expected = vec![0; 16];
     expected[0] = 9;
     expected[3 * 4 + 3] = 9;
@@ -1265,56 +843,24 @@ fn multipoint_burns_floor_cells() {
 
 #[test]
 fn out_of_bounds_points_are_clipped() {
-    let affine = utm_grid(0.0, 4.0, 1.0);
+    let grid = planar(utm_grid(0.0, 4.0, 1.0), 4, 4);
     let f = feat(
         ZoneGeometry::MultiPoint(vec![[-0.5, 2.0], [4.5, 2.0], [2.0, -0.1], [2.0, 4.1]]),
         vec![],
     );
-    let data = unwrap_i32(
-        burn_zones_to_grid(
-            &BurnGrid {
-                affine,
-                width: 4,
-                height: 4,
-                geographic: false,
-            },
-            &[f],
-            BurnMode::Constant {
-                fill_value: 9,
-                background: 0,
-                all_touched: false,
-            },
-        )
-        .unwrap(),
-    );
+    let data = unwrap_i32(burn(&grid, &[f], constant(9, 0, false)).unwrap());
     assert!(data.iter().all(|&v| v == 0));
 }
 
 #[test]
 fn linestring_diagonal_dda_rasterization() {
-    let affine = utm_grid(0.0, 4.0, 1.0);
+    let grid = planar(utm_grid(0.0, 4.0, 1.0), 4, 4);
     // From (0.5, 3.5) -> pixel (0.5, 0.5) to (3.5, 0.5) -> pixel (3.5, 3.5).
     let f = feat(
         ZoneGeometry::LineString(vec![[0.5, 3.5], [3.5, 0.5]]),
         vec![],
     );
-    let data = unwrap_i32(
-        burn_zones_to_grid(
-            &BurnGrid {
-                affine,
-                width: 4,
-                height: 4,
-                geographic: false,
-            },
-            &[f],
-            BurnMode::Constant {
-                fill_value: 1,
-                background: 0,
-                all_touched: false,
-            },
-        )
-        .unwrap(),
-    );
+    let data = unwrap_i32(burn(&grid, &[f], constant(1, 0, false)).unwrap());
     #[rustfmt::skip]
     let expected = vec![
         1, 0, 0, 0,
@@ -1327,7 +873,7 @@ fn linestring_diagonal_dda_rasterization() {
 
 #[test]
 fn multilinestring_burns_all_segments() {
-    let affine = utm_grid(0.0, 4.0, 1.0);
+    let grid = planar(utm_grid(0.0, 4.0, 1.0), 4, 4);
     // Horizontal segment across row 0 (y=3.5) + vertical segment down col 3 (x=3.5).
     let f = feat(
         ZoneGeometry::MultiLineString(vec![
@@ -1336,23 +882,7 @@ fn multilinestring_burns_all_segments() {
         ]),
         vec![],
     );
-    let data = unwrap_i32(
-        burn_zones_to_grid(
-            &BurnGrid {
-                affine,
-                width: 4,
-                height: 4,
-                geographic: false,
-            },
-            &[f],
-            BurnMode::Constant {
-                fill_value: 1,
-                background: 0,
-                all_touched: false,
-            },
-        )
-        .unwrap(),
-    );
+    let data = unwrap_i32(burn(&grid, &[f], constant(1, 0, false)).unwrap());
     #[rustfmt::skip]
     let expected = vec![
         1, 1, 1, 0,
@@ -1364,35 +894,46 @@ fn multilinestring_burns_all_segments() {
 }
 
 #[test]
-fn exact_fractional_rejects_non_polygon_geometries() {
-    let affine = utm_grid(0.0, 4.0, 1.0);
+fn fractional_modes_reject_non_polygon_geometries() {
+    let grid = planar(utm_grid(0.0, 4.0, 1.0), 4, 4);
     let non_polys = [
-        ZoneGeometry::Point([1.5, 1.5]),
-        ZoneGeometry::MultiPoint(vec![[1.5, 1.5]]),
-        ZoneGeometry::LineString(vec![[0.5, 0.5], [3.5, 3.5]]),
-        ZoneGeometry::MultiLineString(vec![vec![[0.5, 0.5], [3.5, 3.5]]]),
+        ("Point", ZoneGeometry::Point([1.5, 1.5])),
+        ("MultiPoint", ZoneGeometry::MultiPoint(vec![[1.5, 1.5]])),
+        (
+            "LineString",
+            ZoneGeometry::LineString(vec![[0.5, 0.5], [3.5, 3.5]]),
+        ),
+        (
+            "MultiLineString",
+            ZoneGeometry::MultiLineString(vec![vec![[0.5, 0.5], [3.5, 3.5]]]),
+        ),
     ];
-    for geom in non_polys {
-        let res = burn_zones_to_grid(
-            &BurnGrid {
-                affine,
-                width: 4,
-                height: 4,
-                geographic: false,
-            },
-            &[feat(geom, vec![])],
-            BurnMode::ExactFractional {
-                attribute: None,
-                num_classes: 1,
-                class_map: None,
-                max_bytes: None,
-            },
+    for (name, geom) in non_polys {
+        let res = burn(
+            &grid,
+            &[feat(geom.clone(), vec![])],
+            BurnMode::FractionalForeground,
         );
         assert!(
             matches!(
                 res,
                 Err(Error::UnsupportedGeometry {
-                    mode: "ExactFractional",
+                    kind,
+                    mode: "fractional_foreground",
+                }) if kind == name
+            ),
+            "expected UnsupportedGeometry, got {res:?}"
+        );
+        let res = burn(
+            &grid,
+            &[feat(geom, vec![("cls", ZoneValue::Int(0))])],
+            fractional_classes("cls", 1, None),
+        );
+        assert!(
+            matches!(
+                res,
+                Err(Error::UnsupportedGeometry {
+                    mode: "fractional_classes",
                     ..
                 })
             ),
@@ -1403,26 +944,12 @@ fn exact_fractional_rejects_non_polygon_geometries() {
 
 #[test]
 fn empty_feature_slice_returns_background() {
-    let affine = utm_grid(0.0, 3.0, 1.0);
-    let labels = burn_zones_to_grid(
-        &BurnGrid {
-            affine,
-            width: 4,
-            height: 3,
-            geographic: false,
-        },
-        &[],
-        BurnMode::Constant {
-            fill_value: 1,
-            background: -42,
-            all_touched: false,
-        },
-    )
-    .unwrap();
+    let grid = planar(utm_grid(0.0, 3.0, 1.0), 4, 3);
+    let labels = burn(&grid, &[], constant(1, -42, false)).unwrap();
     assert_eq!(
         labels,
-        BurnedLabels::I32 {
-            data: vec![-42; 12],
+        Labels {
+            data: LabelData::I32(vec![-42; 12]),
             width: 4,
             height: 3,
         }
@@ -1431,10 +958,17 @@ fn empty_feature_slice_returns_background() {
 
 #[test]
 fn class_id_string_class_map_lookup() {
-    let affine = utm_grid(0.0, 4.0, 1.0);
+    let grid = planar(utm_grid(0.0, 4.0, 1.0), 4, 4);
     let mut map = HashMap::new();
     map.insert("forest".to_string(), 10);
     map.insert("water".to_string(), 20);
+    let mode = || BurnMode::ClassId {
+        attribute: "landcover",
+        class_map: Some(&map),
+        background: -1,
+        all_touched: false,
+        merge: BurnMerge::Last,
+    };
 
     let f_forest = feat(
         ZoneGeometry::Polygon(vec![rect(0.0, 2.0, 2.0, 4.0)]),
@@ -1444,25 +978,7 @@ fn class_id_string_class_map_lookup() {
         ZoneGeometry::Polygon(vec![rect(2.0, 0.0, 4.0, 2.0)]),
         vec![("landcover", ZoneValue::String("water".into()))],
     );
-    let data = unwrap_i32(
-        burn_zones_to_grid(
-            &BurnGrid {
-                affine,
-                width: 4,
-                height: 4,
-                geographic: false,
-            },
-            &[f_forest, f_water],
-            BurnMode::ClassId {
-                attribute: "landcover",
-                class_map: Some(&map),
-                background: -1,
-                all_touched: false,
-                merge: BurnMerge::Last,
-            },
-        )
-        .unwrap(),
-    );
+    let data = unwrap_i32(burn(&grid, &[f_forest, f_water], mode()).unwrap());
     assert_eq!(data[0], 10);
     assert_eq!(data[3 * 4 + 3], 20);
     assert_eq!(data[3], -1);
@@ -1472,29 +988,14 @@ fn class_id_string_class_map_lookup() {
         vec![("landcover", ZoneValue::String("urban".into()))],
     );
     assert!(matches!(
-        burn_zones_to_grid(
-            &BurnGrid {
-                affine,
-                width: 4,
-                height: 4,
-                geographic: false
-            },
-            &[f_unknown],
-            BurnMode::ClassId {
-                attribute: "landcover",
-                class_map: Some(&map),
-                background: -1,
-                all_touched: false,
-                merge: BurnMerge::Last,
-            }
-        ),
+        burn(&grid, &[f_unknown], mode()),
         Err(Error::InvalidClassId { .. })
     ));
 }
 
 #[test]
 fn class_id_parses_scalar_zone_values() {
-    let affine = utm_grid(0.0, 1.0, 1.0);
+    let grid = planar(utm_grid(0.0, 1.0, 1.0), 1, 1);
     let cases = [
         (ZoneValue::Bool(true), 1),
         (ZoneValue::Bool(false), 0),
@@ -1507,25 +1008,7 @@ fn class_id_parses_scalar_zone_values() {
             ZoneGeometry::Polygon(vec![rect(0.0, 0.0, 1.0, 1.0)]),
             vec![("cls", val)],
         );
-        let data = unwrap_i32(
-            burn_zones_to_grid(
-                &BurnGrid {
-                    affine,
-                    width: 1,
-                    height: 1,
-                    geographic: false,
-                },
-                &[f],
-                BurnMode::ClassId {
-                    attribute: "cls",
-                    class_map: None,
-                    background: 99,
-                    all_touched: false,
-                    merge: BurnMerge::Last,
-                },
-            )
-            .unwrap(),
-        );
+        let data = unwrap_i32(burn(&grid, &[f], class_id("cls", 99, BurnMerge::Last)).unwrap());
         assert_eq!(data[0], expected);
     }
 
@@ -1534,29 +1017,14 @@ fn class_id_parses_scalar_zone_values() {
         vec![("cls", ZoneValue::Float(1.5))],
     );
     assert!(matches!(
-        burn_zones_to_grid(
-            &BurnGrid {
-                affine,
-                width: 1,
-                height: 1,
-                geographic: false
-            },
-            &[frac_feat],
-            BurnMode::ClassId {
-                attribute: "cls",
-                class_map: None,
-                background: 99,
-                all_touched: false,
-                merge: BurnMerge::Last,
-            }
-        ),
+        burn(&grid, &[frac_feat], class_id("cls", 99, BurnMerge::Last)),
         Err(Error::InvalidClassId { .. })
     ));
 }
 
 #[test]
 fn exact_fractional_same_class_overlap_clamps_to_one() {
-    let affine = utm_grid(0.0, 4.0, 1.0);
+    let grid = planar(utm_grid(0.0, 4.0, 1.0), 4, 4);
     let f1 = feat(
         ZoneGeometry::Polygon(vec![rect(0.0, 0.0, 3.0, 4.0)]),
         vec![("cls", ZoneValue::Int(0))],
@@ -1565,24 +1033,7 @@ fn exact_fractional_same_class_overlap_clamps_to_one() {
         ZoneGeometry::Polygon(vec![rect(1.0, 0.0, 4.0, 4.0)]),
         vec![("cls", ZoneValue::Int(0))],
     );
-    let data = unwrap_f32(
-        burn_zones_to_grid(
-            &BurnGrid {
-                affine,
-                width: 4,
-                height: 4,
-                geographic: false,
-            },
-            &[f1, f2],
-            BurnMode::ExactFractional {
-                attribute: Some("cls"),
-                num_classes: 1,
-                class_map: None,
-                max_bytes: None,
-            },
-        )
-        .unwrap(),
-    );
+    let data = unwrap_f32(burn(&grid, &[f1, f2], fractional_classes("cls", 1, None)).unwrap());
     assert!(
         data.iter().all(|&v| (v - 1.0).abs() < 1e-5),
         "overlapping same-class polygons must clamp to 1.0, got {data:?}"
@@ -1590,48 +1041,13 @@ fn exact_fractional_same_class_overlap_clamps_to_one() {
 }
 
 #[test]
-fn exact_fractional_rejects_zero_num_classes_with_attribute() {
-    let affine = utm_grid(0.0, 4.0, 1.0);
-    let res = burn_zones_to_grid(
-        &BurnGrid {
-            affine,
-            width: 4,
-            height: 4,
-            geographic: false,
-        },
-        &[],
-        BurnMode::ExactFractional {
-            attribute: Some("cls"),
-            num_classes: 0,
-            class_map: None,
-            max_bytes: None,
-        },
-    );
-    assert!(matches!(res, Err(Error::BadRequest(_))));
-}
-
-#[test]
 fn exact_fractional_rejects_out_of_range_class_index() {
-    let affine = utm_grid(0.0, 4.0, 1.0);
+    let grid = planar(utm_grid(0.0, 4.0, 1.0), 4, 4);
     let f = feat(
         ZoneGeometry::Polygon(vec![rect(0.0, 0.0, 2.0, 2.0)]),
         vec![("cls", ZoneValue::Int(3))],
     );
-    let res = burn_zones_to_grid(
-        &BurnGrid {
-            affine,
-            width: 4,
-            height: 4,
-            geographic: false,
-        },
-        &[f],
-        BurnMode::ExactFractional {
-            attribute: Some("cls"),
-            num_classes: 3,
-            class_map: None,
-            max_bytes: None,
-        },
-    );
+    let res = burn(&grid, &[f], fractional_classes("cls", 3, None));
     assert!(matches!(
         res,
         Err(Error::InvalidClassId { num_classes: 3, .. })
@@ -1640,7 +1056,7 @@ fn exact_fractional_rejects_out_of_range_class_index() {
 
 #[test]
 fn instance_id_skips_null_geometry_without_incrementing() {
-    let affine = utm_grid(0.0, 4.0, 1.0);
+    let grid = planar(utm_grid(0.0, 4.0, 1.0), 4, 4);
     let feats = [
         feat(ZoneGeometry::Null, vec![]),
         feat(
@@ -1654,13 +1070,8 @@ fn instance_id_skips_null_geometry_without_incrementing() {
         ),
     ];
     let data = unwrap_u32(
-        burn_zones_to_grid(
-            &BurnGrid {
-                affine,
-                width: 4,
-                height: 4,
-                geographic: false,
-            },
+        burn(
+            &grid,
             &feats,
             BurnMode::InstanceId {
                 all_touched: false,
@@ -1676,7 +1087,7 @@ fn instance_id_skips_null_geometry_without_incrementing() {
 
 #[test]
 fn occupied_bits_multi_word_first_merge() {
-    let affine = utm_grid(0.0, 10.0, 1.0);
+    let grid = planar(utm_grid(0.0, 10.0, 1.0), 10, 10);
     // Feature 1 covers bottom rows (idx 70..100, in word 1 of OccupiedBits) with class 0 == background.
     // Feature 2 covers the entire grid with class 5.
     let f1 = feat(
@@ -1687,25 +1098,7 @@ fn occupied_bits_multi_word_first_merge() {
         ZoneGeometry::Polygon(vec![rect(0.0, 0.0, 10.0, 10.0)]),
         vec![("cls", ZoneValue::Int(5))],
     );
-    let data = unwrap_i32(
-        burn_zones_to_grid(
-            &BurnGrid {
-                affine,
-                width: 10,
-                height: 10,
-                geographic: false,
-            },
-            &[f1, f2],
-            BurnMode::ClassId {
-                attribute: "cls",
-                class_map: None,
-                background: 0,
-                all_touched: false,
-                merge: BurnMerge::First,
-            },
-        )
-        .unwrap(),
-    );
+    let data = unwrap_i32(burn(&grid, &[f1, f2], class_id("cls", 0, BurnMerge::First)).unwrap());
     // Row 8, col 5 -> idx = 85 (> 64) must stay 0 (first feature).
     assert_eq!(data[8 * 10 + 5], 0);
     // Row 2, col 5 -> idx = 25 (only covered by f2) must be 5.
@@ -1714,77 +1107,43 @@ fn occupied_bits_multi_word_first_merge() {
 
 #[test]
 fn geometry_collection_exceeding_max_depth_rejected() {
-    let affine = utm_grid(0.0, 4.0, 1.0);
+    let grid = planar(utm_grid(0.0, 4.0, 1.0), 4, 4);
     let mut g = ZoneGeometry::Point([1.5, 1.5]);
     for _ in 0..=MAX_GEOM_COLLECTION_DEPTH {
         g = ZoneGeometry::GeometryCollection(vec![g]);
     }
-    let res = burn_zones_to_grid(
-        &BurnGrid {
-            affine,
-            width: 4,
-            height: 4,
-            geographic: false,
-        },
-        &[feat(g, vec![])],
-        BurnMode::Constant {
-            fill_value: 1,
-            background: 0,
-            all_touched: false,
-        },
+    let res = burn(&grid, &[feat(g, vec![])], constant(1, 0, false));
+    assert!(
+        matches!(
+            res,
+            Err(Error::GeometryTooComplex {
+                limit: MAX_GEOM_COLLECTION_DEPTH,
+                ..
+            })
+        ),
+        "{res:?}"
     );
-    assert!(matches!(res, Err(Error::InvalidGeometry(_))));
+    assert_eq!(res.unwrap_err().kind(), ErrorKind::LimitExceeded);
 }
 
 #[test]
 fn geometry_collection_exceeding_max_leaves_rejected() {
-    let affine = utm_grid(0.0, 4.0, 1.0);
-    let leaves: Vec<ZoneGeometry> = (0..=MAX_GEOM_COLLECTION_LEAVES)
+    let grid = planar(utm_grid(0.0, 4.0, 1.0), 4, 4);
+    let leaves: Vec<ZoneGeometry> = (0..=MAX_LEAF_GEOMETRIES)
         .map(|_| ZoneGeometry::Point([1.5, 1.5]))
         .collect();
     let g = ZoneGeometry::GeometryCollection(leaves);
-    let res = burn_zones_to_grid(
-        &BurnGrid {
-            affine,
-            width: 4,
-            height: 4,
-            geographic: false,
-        },
-        &[feat(g, vec![])],
-        BurnMode::Constant {
-            fill_value: 1,
-            background: 0,
-            all_touched: false,
-        },
+    let res = burn(&grid, &[feat(g, vec![])], constant(1, 0, false));
+    assert!(
+        matches!(
+            res,
+            Err(Error::GeometryTooComplex {
+                limit: MAX_LEAF_GEOMETRIES,
+                ..
+            })
+        ),
+        "{res:?}"
     );
-    assert!(matches!(res, Err(Error::InvalidGeometry(_))));
-}
-
-#[test]
-fn burn_zone_iter_propagates_stream_error() {
-    let affine = utm_grid(0.0, 4.0, 1.0);
-    let iter = vec![
-        Ok(feat(
-            ZoneGeometry::Polygon(vec![rect(0.0, 0.0, 2.0, 2.0)]),
-            vec![],
-        )),
-        Err(Error::BadRequest("upstream failure".into())),
-    ];
-    let res = burn_zone_iter_to_grid(
-        &BurnGrid {
-            affine,
-            width: 4,
-            height: 4,
-            geographic: false,
-        },
-        iter,
-        BurnMode::Constant {
-            fill_value: 1,
-            background: 0,
-            all_touched: false,
-        },
-    );
-    assert!(matches!(res, Err(Error::BadRequest(_))));
 }
 
 #[test]
@@ -1798,29 +1157,13 @@ fn non_square_pixel_affine_exact_fractional() {
         e: -5.0,
         f: 1020.0,
     };
+    let grid = planar(affine, 5, 4);
     // Polygon [101..107] x [1002.5..1017.5] maps to pixel box [0.5..3.5] x [0.5..3.5] => 9.0 px.
     let f = feat(
         ZoneGeometry::Polygon(vec![rect(101.0, 1002.5, 107.0, 1017.5)]),
         vec![],
     );
-    let data = unwrap_f32(
-        burn_zones_to_grid(
-            &BurnGrid {
-                affine,
-                width: 5,
-                height: 4,
-                geographic: false,
-            },
-            &[f],
-            BurnMode::ExactFractional {
-                attribute: None,
-                num_classes: 1,
-                class_map: None,
-                max_bytes: None,
-            },
-        )
-        .unwrap(),
-    );
+    let data = unwrap_f32(burn(&grid, &[f], BurnMode::FractionalForeground).unwrap());
     assert!((data[0] - 0.25).abs() < 1e-5); // corner (0,0)
     assert!((data[1] - 0.5).abs() < 1e-5); // top edge (1,0)
     assert!((data[5 + 1] - 1.0).abs() < 1e-5); // interior (1,1)
@@ -1840,28 +1183,13 @@ fn south_up_affine_rasterization() {
         e: 1.0,
         f: 0.0,
     };
+    let grid = planar(affine, 4, 4);
     // Polygon [0..2] x [0..1] must land on row 0 (cols 0..2), NOT row 3.
     let f = feat(
         ZoneGeometry::Polygon(vec![rect(0.0, 0.0, 2.0, 1.0)]),
         vec![],
     );
-    let data = unwrap_i32(
-        burn_zones_to_grid(
-            &BurnGrid {
-                affine,
-                width: 4,
-                height: 4,
-                geographic: false,
-            },
-            &[f],
-            BurnMode::Constant {
-                fill_value: 1,
-                background: 0,
-                all_touched: false,
-            },
-        )
-        .unwrap(),
-    );
+    let data = unwrap_i32(burn(&grid, &[f], constant(1, 0, false)).unwrap());
     #[rustfmt::skip]
     let expected = vec![
         1, 1, 0, 0,
@@ -1883,28 +1211,13 @@ fn rotated_affine_rasterization() {
         e: 0.0,
         f: 0.0,
     };
+    let grid = planar(affine, 4, 4);
     // World [0..1] x [0..3] => pixel py in [0..1], px in [0..3] => row 0, cols 0..3.
     let f = feat(
         ZoneGeometry::Polygon(vec![rect(0.0, 0.0, 1.0, 3.0)]),
         vec![],
     );
-    let data = unwrap_i32(
-        burn_zones_to_grid(
-            &BurnGrid {
-                affine,
-                width: 4,
-                height: 4,
-                geographic: false,
-            },
-            &[f],
-            BurnMode::Constant {
-                fill_value: 1,
-                background: 0,
-                all_touched: false,
-            },
-        )
-        .unwrap(),
-    );
+    let data = unwrap_i32(burn(&grid, &[f], constant(1, 0, false)).unwrap());
     #[rustfmt::skip]
     let expected = vec![
         1, 1, 1, 0,
@@ -1917,7 +1230,7 @@ fn rotated_affine_rasterization() {
 
 #[test]
 fn cross_crs_geographic_to_utm_exact_fractional() {
-    let affine = utm_grid(500_000.0, 4_200_100.0, 10.0);
+    let grid = planar(utm_grid(500_000.0, 4_200_100.0, 10.0), 10, 10);
     // Interior 60m x 60m UTM square [500_020..500_080] x [4_200_020..4_200_080] = 36.0 px.
     let corners_utm = [
         (500_020.0, 4_200_020.0),
@@ -1935,21 +1248,11 @@ fn cross_crs_geographic_to_utm_exact_fractional() {
         .collect();
     let f = feat(ZoneGeometry::Polygon(vec![ring_ll]), vec![]);
     let data = unwrap_f32(
-        burn_zones_to_grid_with(
-            &BurnGrid {
-                affine,
-                width: 10,
-                height: 10,
-                geographic: false,
-            },
+        burn_with(
+            &grid,
             &[f],
-            BurnMode::ExactFractional {
-                attribute: None,
-                num_classes: 1,
-                class_map: None,
-                max_bytes: None,
-            },
-            lonlat_to_local,
+            BurnMode::FractionalForeground,
+            &lonlat_to_local,
         )
         .unwrap(),
     );
@@ -1973,27 +1276,12 @@ fn cross_crs_mercator_point_to_geographic_grid() {
         e: -1.0,
         f: 4.0,
     };
+    let grid = geographic(affine, 4, 4);
     // Point at lon=2.5, lat=1.5 => col=2, row=2 in geographic grid.
     let (mx, my) = web_mercator_xy(2.5, 1.5);
     let f = feat(ZoneGeometry::Point([mx, my]), vec![]);
-    let data = unwrap_i32(
-        burn_zones_to_grid_with(
-            &BurnGrid {
-                affine,
-                width: 4,
-                height: 4,
-                geographic: true,
-            },
-            &[f],
-            BurnMode::Constant {
-                fill_value: 7,
-                background: 0,
-                all_touched: false,
-            },
-            web_mercator_lonlat,
-        )
-        .unwrap(),
-    );
+    let data =
+        unwrap_i32(burn_with(&grid, &[f], constant(7, 0, false), &web_mercator_lonlat).unwrap());
     let mut expected = vec![0; 16];
     expected[2 * 4 + 2] = 7;
     assert_eq!(data, expected);
@@ -2001,30 +1289,19 @@ fn cross_crs_mercator_point_to_geographic_grid() {
 
 #[test]
 fn exact_fractional_keeps_tiny_positive_coverage() {
-    let affine = utm_grid(0.0, 1.0, 1.0);
+    let grid = planar(utm_grid(0.0, 1.0, 1.0), 1, 1);
     let side = 2f64.powi(-20);
     let f = feat(
         ZoneGeometry::Polygon(vec![rect(0.25, 0.25, 0.25 + side, 0.25 + side)]),
         vec![],
     );
-    let out = burn_zones_to_grid(
-        &BurnGrid {
-            affine,
-            width: 1,
-            height: 1,
-            geographic: false,
-        },
-        std::slice::from_ref(&f),
-        BurnMode::ExactFractional {
-            attribute: None,
-            num_classes: 0,
-            class_map: None,
-            max_bytes: None,
-        },
-    )
-    .unwrap();
-    let BurnedLabels::FractionalF32 { data, .. } = out else {
-        panic!("expected FractionalF32");
-    };
+    let data = unwrap_f32(
+        burn(
+            &grid,
+            std::slice::from_ref(&f),
+            BurnMode::FractionalForeground,
+        )
+        .unwrap(),
+    );
     assert_eq!(data, vec![2f32.powi(-40)]);
 }

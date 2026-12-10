@@ -1,67 +1,68 @@
 //! Weighted zonal reducer integration tests.
 
-#![cfg(feature = "json")]
-
+use exactcover::histogram::HistDtype;
 use exactcover::{
-    HistDtype, StatsOptions, WeightedGeom, WeightedStatsParams,
-    compute_typed_weighted_f64_band_stats,
+    BandStats, Coverage, Histogram, HistogramSpec, StatsOptions, Weighting, Window, ZonalWeights,
+    weighted_stats,
 };
-use serde_json::{Value, json};
 
-fn weighted(values: &[f64], cov: &[f64], opts: &StatsOptions) -> Value {
-    compute_typed_weighted_f64_band_stats(
-        values,
-        &WeightedStatsParams {
-            cov,
-            win_w: values.len(),
-            win_h: 1,
-            geom: WeightedGeom::Point,
-            area_weighted: false,
-            description: "",
-            opts,
-        },
-    )
+/// Coverage-weighted point-zone statistics of a single row of `values`.
+fn weighted(values: &[f64], cov: &[f64], opts: &StatsOptions) -> BandStats {
+    let cov = Coverage::new(Window::new(0, 0, values.len(), 1), cov.to_vec()).unwrap();
+    let opts = opts.clone().with_weighting(Weighting::Coverage);
+    weighted_stats(values, &cov, ZonalWeights::Point, &opts).unwrap()
+}
+
+fn numeric_histogram(stats: &BandStats) -> (&[f64], &[f64]) {
+    match &stats.histogram {
+        Some(Histogram::Numeric { counts, edges }) => (counts, edges),
+        other => panic!("expected a numeric histogram, got {other:?}"),
+    }
 }
 
 #[test]
 fn typed_histogram_preserves_f64_endpoints_and_explicit_override() {
-    let mut opts = StatsOptions {
-        histogram_bins: 2,
-        ..Default::default()
+    let mut opts = StatsOptions::default().with_histogram(HistogramSpec::bins(2));
+    let stats = weighted(&[0.1, 0.7], &[1., 1.], &opts);
+    assert_eq!(numeric_histogram(&stats).0, [1.0, 1.0]);
+    opts.histogram = HistogramSpec::Bins {
+        count: 2,
+        range: None,
+        dtype: Some(HistDtype::Float32),
     };
     let stats = weighted(&[0.1, 0.7], &[1., 1.], &opts);
-    assert_eq!(stats["histogram"][0], json!([1.0, 1.0]));
-    opts.hist_dtype = Some(HistDtype::Float32);
-    let stats = weighted(&[0.1, 0.7], &[1., 1.], &opts);
-    assert_eq!(stats["histogram"][1][0], f64::from(0.1_f32));
-    assert_eq!(stats["histogram"][1][2], f64::from(0.7_f32));
+    let edges = numeric_histogram(&stats).1;
+    assert_eq!(edges[0], f64::from(0.1_f32));
+    assert_eq!(edges[2], f64::from(0.7_f32));
 }
 
 #[test]
 fn midpoint_quantiles_group_equal_values_before_interpolation() {
-    let opts = StatsOptions {
-        percentiles: vec![50.0],
-        ..Default::default()
-    };
+    let opts = StatsOptions::default().with_percentiles([50.0]);
     for cov in [[0.25, 0.75, 1.], [0.75, 0.25, 1.]] {
         let stats = weighted(&[0., 0., 10.], &cov, &opts);
-        assert_eq!(stats["median"], 5.0);
-        assert_eq!(stats["percentile_50"], 5.0);
+        assert_eq!(stats.median.map(|m| m.as_f64()), Some(5.0));
+        let [(p, v)] = stats.percentiles[..] else {
+            panic!("expected one percentile, got {:?}", stats.percentiles);
+        };
+        assert_eq!(p, 50.0);
+        assert_eq!(v.map(|v| v.as_f64()), Some(5.0));
     }
     let stats = weighted(&[0., 0., 10.], &[1.; 3], &opts);
-    assert_eq!(stats["median"], 0.0);
+    assert_eq!(stats.median.map(|m| m.as_f64()), Some(0.0));
 }
 
 #[test]
 fn weighted_moments_and_quantiles_survive_extreme_ranges_and_offsets() {
     for cov in [[1., 1.], [0.5, 0.5]] {
         let stats = weighted(&[-1e308, 1e308], &cov, &StatsOptions::default());
-        assert_eq!(stats["std"], 1e308);
-        assert_eq!(stats["median"], 0.0);
+        assert_eq!(stats.std, Some(1e308));
+        assert_eq!(stats.median.map(|m| m.as_f64()), Some(0.0));
         let a = 2.0_f64.powi(53);
         let stats = weighted(&[a, a + 2.], &cov, &StatsOptions::default());
-        assert_eq!(stats["std"], 1.0);
-        assert!(stats["histogram"]["error"].is_string());
+        assert_eq!(stats.std, Some(1.0));
+        // Ten equal-width bins over [2^53, 2^53 + 2] are not representable in f64.
+        assert!(stats.histogram.is_none(), "{:?}", stats.histogram);
     }
 }
 
@@ -69,7 +70,16 @@ fn weighted_moments_and_quantiles_survive_extreme_ranges_and_offsets() {
 fn error_kind_classifies_invalid_input_and_limits() {
     use exactcover::{Error, ErrorKind};
     assert_eq!(
-        Error::BadRequest("x".into()).kind(),
+        Error::InvalidInput("x".into()).kind(),
         ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        Error::WindowTooLarge {
+            width: 2,
+            height: 2,
+            max_cells: 1
+        }
+        .kind(),
+        ErrorKind::LimitExceeded
     );
 }
