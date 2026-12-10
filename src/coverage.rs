@@ -813,6 +813,12 @@ fn containing_cell(a: f64, b: f64) -> i64 {
 /// stitched subwindows, which produce bit-identical results.
 pub(crate) const MAX_COVERAGE_WINDOW_CELLS: usize = 1 << 26;
 
+/// Cap on the number of cells in an all-touched mask (one byte per cell, `2^32` ≈ 4 GiB).
+///
+/// Checked before the mask is allocated so a hostile grid cannot trigger a capacity-overflow
+/// panic or exhaust memory.
+pub(crate) const MAX_TOUCHED_MASK_CELLS: usize = 1 << 32;
+
 /// Largest window origin + extent accepted on either axis (`2^53`), so every cell index is an
 /// exactly representable `f64` and `i64` arithmetic on window bounds cannot overflow.
 const MAX_WINDOW_COORD: u64 = 1 << 53;
@@ -2438,7 +2444,7 @@ impl PolygonMask {
     /// Rasterize onto `grid` with GDAL's `ALL_TOUCHED=TRUE` semantics: a pixel is `true` if the
     /// geometry covers any positive part of it, a line passes through it, or a point lies in it.
     /// Mask coordinates are taken to already be in the grid's coordinate system. Fails with
-    /// [`Error::WindowTooLarge`] when the grid's pixel count overflows `usize`.
+    /// [`Error::WindowTooLarge`] when the grid has more than `2^32` pixels.
     pub fn rasterize_all_touched(&self, grid: &Grid) -> Result<Vec<bool>> {
         self.touched_impl(grid, None)
     }
@@ -2455,11 +2461,15 @@ impl PolygonMask {
 
     fn touched_impl(&self, grid: &Grid, to_grid: ToGrid<'_>) -> Result<Vec<bool>> {
         let (w, h) = grid.dims();
-        let n = w.checked_mul(h).ok_or(Error::WindowTooLarge {
+        let too_large = || Error::WindowTooLarge {
             width: w,
             height: h,
-            max_cells: usize::MAX,
-        })?;
+            max_cells: MAX_TOUCHED_MASK_CELLS,
+        };
+        let n = w.checked_mul(h).ok_or_else(too_large)?;
+        if n > MAX_TOUCHED_MASK_CELLS {
+            return Err(too_large());
+        }
         let mut mask = vec![false; n];
         let proj = GridProjector::new(grid, to_grid);
         let mut rast =

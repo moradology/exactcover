@@ -1107,3 +1107,13 @@ fn coverage_with_huge_negative_coordinates_does_not_panic() {
     let cov = Coverage::rasterize(&[poly], &[], &[], Window::new(0, 0, 2, 2)).unwrap();
     assert!(cov.as_slice().iter().all(|v| v.is_finite() && *v >= 0.0));
 }
+
+#[test]
+fn all_touched_rejects_oversized_grid_before_allocation() {
+    let grid = Grid::from_bbox([0.0, 0.0, 1.0, 1.0], u32::MAX, u32::MAX, GridKind::Planar).unwrap();
+    let empty = PolygonMask::empty();
+    let err = empty.rasterize_all_touched(&grid).unwrap_err();
+    assert!(matches!(err, Error::WindowTooLarge { .. }), "{err:?}");
+    let err = empty.rasterize_all_touched_bits(&grid).unwrap_err();
+    assert!(matches!(err, Error::WindowTooLarge { .. }), "{err:?}");
+}
