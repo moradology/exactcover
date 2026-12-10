@@ -309,6 +309,11 @@ pub struct BandStats {
     /// Number of distinct valid values (`None` when the reducer does not track them).
     pub unique: Option<StatCount>,
     /// Percentage of valid pixels on the `0.0..=100.0` scale.
+    ///
+    /// Note: unweighted and step reducers ([`BandStatsAcc`], [`dense_stats`],
+    /// [`weighted_step_stats`]) round this value to 2 decimal places for rio-tiler parity, whereas
+    /// exact zonal reducers ([`crate::weighted_stats`], [`crate::zonal_stats`],
+    /// [`crate::StreamingZonalAcc`]) preserve full `f64` precision.
     pub valid_percent: f64,
     /// Masked pixel count or equivalent coverage.
     pub masked_pixels: StatCount,
@@ -1507,6 +1512,48 @@ impl BandStatsAcc {
             acc: Acc::for_sample_type(sample, capacity_hint),
             transform,
             dtype: DtypeRule::Sample(sample),
+        }
+    }
+
+    /// Build an accumulator taking ownership of an `f32` sample vector without copying.
+    ///
+    /// Non-finite values and values matching `transform.nodata()` are removed in place, and any
+    /// `transform.scale_offset()` is applied in place.
+    pub fn from_f32_vec(mut values: Vec<f32>, transform: ValueTransform) -> Self {
+        let nd_ov = transform.nodata;
+        values.retain(|&v| v.is_finite() && nd_ov != Some(f64::from(v)));
+        if transform.unscale() {
+            let sc = transform.scale() as f32;
+            let off = transform.offset() as f32;
+            for v in &mut values {
+                *v = *v * sc + off;
+            }
+        }
+        Self {
+            acc: Acc::Floats(values),
+            transform,
+            dtype: DtypeRule::Sample(SampleType::Float32),
+        }
+    }
+
+    /// Build an accumulator taking ownership of an `f64` sample vector without copying.
+    ///
+    /// Non-finite values and values matching `transform.nodata()` are removed in place, and any
+    /// `transform.scale_offset()` is applied in place.
+    pub fn from_f64_vec(mut values: Vec<f64>, transform: ValueTransform) -> Self {
+        let nd_ov = transform.nodata;
+        values.retain(|&v| v.is_finite() && nd_ov != Some(v));
+        if transform.unscale() {
+            let sc = transform.scale();
+            let off = transform.offset();
+            for v in &mut values {
+                *v = *v * sc + off;
+            }
+        }
+        Self {
+            acc: Acc::Floats64(values),
+            transform,
+            dtype: DtypeRule::Sample(SampleType::Float64),
         }
     }
 

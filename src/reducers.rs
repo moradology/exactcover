@@ -859,11 +859,7 @@ fn weighted_stats_inner<P: PixelReader>(
     // Answer all weighted empirical-CDF queries on the same pass that counts distinct values.
     // A run of equal values keeps a flat plateau (exact jump boundaries take the midpoint),
     // invariant to splitting a weight across identical samples.
-    let pcts = if opts.percentiles.is_empty() {
-        &[2.0, 98.0]
-    } else {
-        opts.percentiles.as_slice()
-    };
+    let pcts = opts.percentiles.as_slice();
     let mut targets: Vec<_> = std::iter::once(&50.0)
         .chain(pcts)
         .enumerate()
@@ -1119,6 +1115,48 @@ impl CellWeight {
     }
 }
 
+/// A [`CellWeight`] already validated to have finite, non-negative fields, for zero-check inner
+/// loops in [`StreamingZonalAcc::push_valid`] and [`StreamingZonalAcc::push_slice`].
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ValidCellWeight(CellWeight);
+
+impl ValidCellWeight {
+    /// Validate `weight` once so repeated pushes can skip per-pixel validation branches.
+    #[inline]
+    pub fn new(weight: CellWeight) -> Result<Self> {
+        weight.validate()?;
+        Ok(Self(weight))
+    }
+
+    /// The underlying validated [`CellWeight`].
+    #[inline]
+    pub const fn get(self) -> CellWeight {
+        self.0
+    }
+
+    /// Whether this cell's coverage exceeds [`crate::PIXEL_SET_EPS`].
+    #[inline]
+    pub fn in_pixel_set(self) -> bool {
+        self.0.cov > PIXEL_SET_EPS
+    }
+}
+
+impl TryFrom<CellWeight> for ValidCellWeight {
+    type Error = Error;
+
+    #[inline]
+    fn try_from(value: CellWeight) -> Result<Self> {
+        Self::new(value)
+    }
+}
+
+impl From<ValidCellWeight> for CellWeight {
+    #[inline]
+    fn from(value: ValidCellWeight) -> Self {
+        value.0
+    }
+}
+
 /// Every statistic of one membership set: a cell either contributes to all of them or to none.
 #[derive(Debug, Clone, Default)]
 struct SetAcc {
@@ -1218,21 +1256,67 @@ impl StreamingZonalAcc {
     /// recording anything) when a weight is negative or non-finite.
     #[inline]
     pub fn push(&mut self, v: f64, w: CellWeight, in_pixel_set: bool) -> Result<()> {
-        w.validate()?;
+        let valid = ValidCellWeight::new(w)?;
+        self.push_valid(v, valid, in_pixel_set);
+        Ok(())
+    }
+
+    /// Like [`Self::push`], automatically deriving `in_pixel_set` from `w.cov > PIXEL_SET_EPS`.
+    #[inline]
+    pub fn push_coverage(&mut self, v: f64, w: CellWeight) -> Result<()> {
+        let valid = ValidCellWeight::new(w)?;
+        self.push_valid_coverage(v, valid);
+        Ok(())
+    }
+
+    /// Infallible fast path for [`Self::push`] using a pre-validated [`ValidCellWeight`], avoiding
+    /// per-pixel finiteness/sign checks in tight loops.
+    #[inline]
+    pub fn push_valid(&mut self, v: f64, w: ValidCellWeight, in_pixel_set: bool) {
         if !v.is_finite() {
             self.push_masked(1, usize::from(in_pixel_set));
-            return Ok(());
+            return;
         }
-        self.all.push(v, w);
+        self.all.push(v, w.0);
         if in_pixel_set {
-            self.strict.push(v, w);
+            self.strict.push(v, w.0);
+        }
+    }
+
+    /// Infallible fast path for [`Self::push_coverage`] using a pre-validated [`ValidCellWeight`].
+    #[inline]
+    pub fn push_valid_coverage(&mut self, v: f64, w: ValidCellWeight) {
+        self.push_valid(v, w, w.in_pixel_set());
+    }
+
+    /// Push a slice of cell values paired with pre-validated weights (`in_pixel_set` derived from
+    /// `w.cov > PIXEL_SET_EPS`; cells with `w.cov <= COV_EPS` are skipped).
+    ///
+    /// Fails with [`Error::LengthMismatch`] when `values.len() != weights.len()`.
+    pub fn push_slice<T: Sample>(
+        &mut self,
+        values: &[T],
+        weights: &[ValidCellWeight],
+    ) -> Result<()> {
+        if values.len() != weights.len() {
+            return Err(Error::LengthMismatch {
+                what: "weights",
+                expected: values.len(),
+                actual: weights.len(),
+            });
+        }
+        for (&val, &w) in values.iter().zip(weights) {
+            if w.0.cov <= COV_EPS {
+                continue;
+            }
+            self.push_valid_coverage(val.to_f64(), w);
         }
         Ok(())
     }
 
     /// The statistics so far. `total_geom_area_px` is the zone's full polygon area in squared
-    /// pixels, for `masked_pixels` / `valid_percent`. Histogram, quantiles and distinct-value
-    /// statistics are not tracked and stay empty.
+    /// pixels, for `masked_pixels` / `valid_percent` (exact unrounded `f64`). Histogram, quantiles
+    /// and distinct-value statistics are not tracked and stay empty.
     pub fn finish(&self, total_geom_area_px: Option<f64>) -> BandStats {
         let residual = self.strict.valid == 0;
         let set = if residual { &self.all } else { &self.strict };
@@ -1284,21 +1368,13 @@ impl StreamingZonalAcc {
     }
 }
 
-/// One band of a [`zonal_stats`] request: a row-major plane covering the whole grid.
-#[derive(Debug, Clone, Copy)]
-pub struct Band<'a, T> {
-    /// Caller's name for the band (for bookkeeping; results come back in band order).
-    pub name: &'a str,
-    /// Row-major samples, `width * height` of the grid; non-finite values are masked.
-    pub data: &'a [T],
-}
-
 /// Coordinate mappings between a zone mask's WGS84 `(lon, lat)` and a projected grid.
 #[derive(Clone, Copy)]
 pub struct CrsMapping<'a> {
-    /// Mask `(lon, lat)` to grid coordinates; `None` marks an unmappable vertex.
+    /// Mask `(lon, lat)` to grid coordinates; `None` marks an unmappable vertex (dropped).
     pub lonlat_to_grid: &'a dyn Fn(f64, f64) -> Option<(f64, f64)>,
-    /// Grid coordinates to `(lon, lat)` degrees, for ground area and geodesic length.
+    /// Grid coordinates to `(lon, lat)` degrees, for ground area and geodesic length (`NaN` marks
+    /// an unmappable point).
     pub grid_to_lonlat: &'a dyn Fn(f64, f64) -> (f64, f64),
 }
 
@@ -1362,7 +1438,33 @@ fn zonal_reduce_with(
     Ok(reduce(cov.as_slice(), (full.width, full.height), weights))
 }
 
-/// Exact zonal statistics of `bands` (each covering the whole `grid`) inside `mask`.
+/// Exact zonal statistics of a single band (`width * height` row-major samples covering `grid`)
+/// inside `mask`.
+///
+/// Shorthand for [`zonal_stats`] with one band.
+///
+/// ```
+/// use exactcover::{Grid, GridKind, PolygonMask, StatsOptions, ZoneGeometry, zonal_stats_band};
+/// let grid = Grid::from_bbox([0.0, 0.0, 4.0, 4.0], 4, 4, GridKind::Geographic).unwrap();
+/// let square = ZoneGeometry::Polygon(vec![vec![[0.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0]]]);
+/// let mask = PolygonMask::from_geometry(&square).unwrap();
+/// let band: Vec<f32> = (0..16).map(|i| i as f32).collect();
+/// let stats = zonal_stats_band(&grid, &mask, &band, &StatsOptions::default(), None).unwrap();
+/// assert_eq!(stats.count.as_f64(), 4.0);
+/// ```
+pub fn zonal_stats_band<T: Sample>(
+    grid: &Grid,
+    mask: &PolygonMask,
+    pixels: &[T],
+    opts: &StatsOptions,
+    crs: Option<CrsMapping<'_>>,
+) -> Result<BandStats> {
+    let mut results = zonal_stats(grid, mask, &[pixels], opts, crs)?;
+    Ok(results.remove(0))
+}
+
+/// Exact zonal statistics of `bands` (each a row-major `width * height` slice covering `grid`)
+/// inside `mask`, returned in band order.
 ///
 /// Without a [`CrsMapping`] the mask is taken to be in the grid's coordinates: on a geographic
 /// grid, ground areas are exact WGS84 authalic cell areas and line lengths geodesic; on a planar
@@ -1370,21 +1472,21 @@ fn zonal_reduce_with(
 /// projected through `lonlat_to_grid` (densifying curved edges) and areas and lengths are
 /// measured on the ellipsoid through `grid_to_lonlat`.
 ///
+/// For a single band, [`zonal_stats_band`] avoids slice wrapping and indexing.
+///
 /// ```
-/// use exactcover::{Band, Grid, GridKind, PolygonMask, StatsOptions, ZoneGeometry, zonal_stats};
+/// use exactcover::{Grid, GridKind, PolygonMask, StatsOptions, ZoneGeometry, zonal_stats};
 /// let grid = Grid::from_bbox([0.0, 0.0, 4.0, 4.0], 4, 4, GridKind::Geographic).unwrap();
 /// let square = ZoneGeometry::Polygon(vec![vec![[0.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0]]]);
 /// let mask = PolygonMask::from_geometry(&square).unwrap();
 /// let band: Vec<f32> = (0..16).map(|i| i as f32).collect();
-/// let stats = zonal_stats(
-///     &grid, &mask, &[Band { name: "b1", data: &band }], &StatsOptions::default(), None,
-/// ).unwrap();
+/// let stats = zonal_stats(&grid, &mask, &[&band], &StatsOptions::default(), None).unwrap();
 /// assert_eq!(stats[0].count.as_f64(), 4.0);
 /// ```
 pub fn zonal_stats<T: Sample>(
     grid: &Grid,
     mask: &PolygonMask,
-    bands: &[Band<'_, T>],
+    bands: &[&[T]],
     opts: &StatsOptions,
     crs: Option<CrsMapping<'_>>,
 ) -> Result<Vec<BandStats>> {
@@ -1396,18 +1498,18 @@ pub fn zonal_stats<T: Sample>(
         max_cells: usize::MAX,
     })?;
     for band in bands {
-        if band.data.len() != n {
+        if band.len() != n {
             return Err(Error::LengthMismatch {
                 what: "band",
                 expected: n,
-                actual: band.data.len(),
+                actual: band.len(),
             });
         }
     }
     zonal_reduce_with(grid, mask, crs, |cov, dims, weights| {
         bands
             .iter()
-            .map(|band| weighted_stats_inner(band.data, cov, dims, weights, opts))
+            .map(|&band| weighted_stats_inner(band, cov, dims, weights, opts))
             .collect()
     })
 }

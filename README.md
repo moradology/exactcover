@@ -15,11 +15,11 @@ Dependencies: `thiserror`, plus `serde_json` with the default `geojson` feature.
 
 ```rust
 use exactcover::{
-    Affine2D, Band, Coverage, Grid, GridKind, PolygonMask, StatsOptions, Window, zonal_stats,
+    Coverage, Grid, GridKind, PolygonMask, StatsOptions, Window, zonal_stats_band,
 };
 
-let polygon = vec![vec![[0.5, 1.0], [2.5, 1.0], [2.5, 3.0], [0.5, 3.0], [0.5, 1.0]]];
-let cov = Coverage::rasterize(&[polygon], &[], &[], Window::new(0, 0, 4, 4)).unwrap();
+let ring = vec![[0.5, 1.0], [2.5, 1.0], [2.5, 3.0], [0.5, 3.0], [0.5, 1.0]];
+let cov = Coverage::rasterize_polygon(&[ring], Window::new(0, 0, 4, 4)).unwrap();
 assert_eq!(cov.at(0, 1), 0.5);
 assert_eq!(cov.at(1, 1), 1.0);
 assert!((cov.sum() - 4.0).abs() < 1e-12);
@@ -31,15 +31,8 @@ let mask = PolygonMask::from_geojson(&serde_json::json!({
 .unwrap();
 let grid = Grid::from_bbox([0.0, 0.0, 4.0, 4.0], 4, 4, GridKind::Planar).unwrap();
 let band: Vec<f32> = (0..16).map(|i| i as f32).collect();
-let stats = zonal_stats(
-    &grid,
-    &mask,
-    &[Band { name: "b1", data: &band }],
-    &StatsOptions::default(),
-    None,
-)
-.unwrap();
-assert_eq!(stats[0].count.as_f64(), 4.0);
+let stats = zonal_stats_band(&grid, &mask, &band, &StatsOptions::default(), None).unwrap();
+assert_eq!(stats.count.as_f64(), 4.0);
 ```
 
 ### Bring your own CRS
@@ -50,9 +43,10 @@ Functions assume geometries are in the grid's coordinate system. To transform on
 # use exactcover::*;
 # let grid = Grid::new(Affine2D::from_gdal([0.0, 1.0, 0.0, 4.0, 0.0, -1.0]), 4, 4, GridKind::Planar).unwrap();
 # let features: Vec<ZoneFeature> = vec![];
-let to_grid = |lon: f64, lat: f64| Some((lon * 111_320.0, lat * 110_574.0));
 let mode = BurnMode::Constant { fill_value: 1, background: 0, all_touched: false };
-let mut burner = Burner::new(&grid, mode).unwrap().reproject(&to_grid);
+let mut burner = Burner::new(&grid, mode)
+    .unwrap()
+    .reproject(|lon, lat| Some((lon * 111_320.0, lat * 110_574.0)));
 for feature in &features {
     burner.push(feature).unwrap();
 }

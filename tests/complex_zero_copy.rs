@@ -5,7 +5,7 @@ use std::num::NonZeroUsize;
 
 use exactcover::histogram::HistDtype;
 use exactcover::{
-    AreaWeights, Band, BandData, BandStatsAcc, CellAreas, Coverage, Grid, GridKind, HistogramSpec,
+    AreaWeights, BandData, BandStatsAcc, CellAreas, Coverage, Grid, GridKind, HistogramSpec,
     PolygonMask, SampleType, StatsOptions, TileRegion, ValueTransform, Weighting, ZonalWeights,
     ZoneGeometry, dense_band_stats, dense_stats, weighted_band_stats, weighted_stats,
     zonal_band_stats, zonal_stats,
@@ -141,7 +141,7 @@ fn sparse_polygon_weighted_band_stats_parity() {
         [10.25, 35.75],
     ]]);
     let mask = PolygonMask::from_geometry(&poly).unwrap();
-    let projected = mask.project(&grid).unwrap();
+    let projected = mask.project(&grid);
     let sub_cov = projected.coverage().unwrap();
     let mut full_cov_vals = vec![0.0_f64; n];
     let sw = sub_cov.window();
@@ -252,34 +252,8 @@ fn dense_band_stats_and_zonal_band_stats_match_precomputed_across_all_variants()
         },
     ];
     let z_out = zonal_band_stats(&grid, &mask, &bands, &opts, None).unwrap();
-    let z_ref32 = zonal_stats(
-        &grid,
-        &mask,
-        &[
-            Band {
-                name: "c32",
-                data: &mags32,
-            },
-            Band {
-                name: "u8",
-                data: &u8_f32,
-            },
-        ],
-        &opts,
-        None,
-    )
-    .unwrap();
-    let z_ref64 = zonal_stats(
-        &grid,
-        &mask,
-        &[Band {
-            name: "c64",
-            data: &mags64,
-        }],
-        &opts,
-        None,
-    )
-    .unwrap();
+    let z_ref32 = zonal_stats(&grid, &mask, &[&mags32, &u8_f32], &opts, None).unwrap();
+    let z_ref64 = zonal_stats(&grid, &mask, &[&mags64], &opts, None).unwrap();
 
     assert_eq!(z_out[0], z_ref32[0]);
     assert_eq!(z_out[1], z_ref32[0]);

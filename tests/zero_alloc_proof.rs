@@ -106,7 +106,7 @@ fn complex_band_data_zero_copy_allocation_proof() {
         [10.25, 35.75],
     ]]);
     let pmask = PolygonMask::from_geometry(&poly).unwrap();
-    let projected = pmask.project(&grid).unwrap();
+    let projected = pmask.project(&grid);
     let sub_cov = projected.coverage().unwrap();
     let mut full_cov = vec![0.0_f64; n];
     let sw = sub_cov.window();

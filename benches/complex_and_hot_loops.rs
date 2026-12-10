@@ -55,7 +55,7 @@ fn main() {
         [1.0025, 2.0275],
     ]]);
     let mask_1pct = PolygonMask::from_geometry(&poly_1pct).unwrap();
-    let proj_1pct = mask_1pct.project(&grid).unwrap();
+    let proj_1pct = mask_1pct.project(&grid);
     let sub_cov = proj_1pct.coverage().unwrap();
     let mut full_cov_1pct = vec![0.0_f64; n];
     let sw = sub_cov.window();

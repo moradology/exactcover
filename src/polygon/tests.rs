@@ -205,6 +205,40 @@ fn bbox_in_grid_returns_none_for_single_point() {
     );
 }
 
+#[test]
+fn from_parts_and_from_polygons_take_owned_geometries() {
+    assert_eq!(
+        PolygonMask::from_parts(vec![], vec![], vec![]).unwrap(),
+        PolygonMask::empty()
+    );
+    let poly = vec![vec![
+        [500_000.0, 4_200_000.0],
+        [500_100.0, 4_200_000.0],
+        [500_100.0, 4_200_100.0],
+        [500_000.0, 4_200_100.0],
+    ]];
+    let mask = PolygonMask::from_polygons(vec![poly.clone()]).unwrap();
+    assert_eq!(mask.polygons().len(), 1);
+    assert_eq!(mask.kind(), Some(GeomKind::Polygon));
+    assert_eq!(
+        mask.bbox(),
+        Some([500_000.0, 4_200_000.0, 500_100.0, 4_200_100.0])
+    );
+
+    let mixed = PolygonMask::from_parts(
+        vec![poly, vec![]],
+        vec![vec![[0.0, 0.0], [1.0, 1.0]]],
+        vec![[2.0, 3.0]],
+    )
+    .unwrap();
+    assert_eq!(mixed.polygons().len(), 1, "empty polygon dropped");
+    assert_eq!(mixed.lines().len(), 1);
+    assert_eq!(mixed.points(), [[2.0, 3.0]]);
+
+    assert!(PolygonMask::from_parts(vec![], vec![vec![[0.0, 0.0]]], vec![]).is_err());
+    assert!(PolygonMask::from_parts(vec![], vec![], vec![[f64::NAN, 0.0]]).is_err());
+}
+
 #[cfg(feature = "geojson")]
 mod geojson {
     use super::*;

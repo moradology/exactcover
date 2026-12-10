@@ -30,17 +30,16 @@
 //! * `geo-types` — `From<geo_types::Geometry<f64>>` for [`ZoneGeometry`].
 //!
 //! ```
-//! use exactcover::{Affine2D, Band, Grid, GridKind, PolygonMask, StatsOptions, ZoneGeometry, zonal_stats};
+//! use exactcover::{Affine2D, Grid, GridKind, PolygonMask, StatsOptions, ZoneGeometry, zonal_stats_band};
 //!
 //! let grid = Grid::new(Affine2D::from_gdal([0.0, 1.0, 0.0, 4.0, 0.0, -1.0]), 4, 4, GridKind::Planar)
 //!     .unwrap();
 //! let square = ZoneGeometry::Polygon(vec![vec![[0.0, 2.0], [2.0, 2.0], [2.0, 4.0], [0.0, 4.0]]]);
 //! let mask = PolygonMask::from_geometry(&square).unwrap();
 //! let band: Vec<f32> = (0..16).map(|i| i as f32).collect();
-//! let stats = zonal_stats(&grid, &mask, &[Band { name: "b1", data: &band }], &StatsOptions::default(), None)
-//!     .unwrap();
-//! assert_eq!(stats[0].count.as_f64(), 4.0);
-//! assert_eq!(stats[0].mean, Some(2.5));
+//! let stats = zonal_stats_band(&grid, &mask, &band, &StatsOptions::default(), None).unwrap();
+//! assert_eq!(stats.count.as_f64(), 4.0);
+//! assert_eq!(stats.mean, Some(2.5));
 //! ```
 
 #![forbid(unsafe_code)]
@@ -98,7 +97,7 @@ pub use self::error::{Error, ErrorKind, Result};
 pub use self::grid::{Grid, GridKind, Window};
 pub use self::polygon::{GeomKind, Polygon, PolygonMask, Ring};
 pub use self::reducers::{
-    AreaWeights, Band, CellWeight, CrsMapping, StreamingZonalAcc, ZonalWeights,
-    weighted_band_stats, weighted_stats, zonal_band_stats, zonal_stats,
+    AreaWeights, CellWeight, CrsMapping, StreamingZonalAcc, ValidCellWeight, ZonalWeights,
+    weighted_band_stats, weighted_stats, zonal_band_stats, zonal_stats, zonal_stats_band,
 };
 pub use self::zone::{ZoneFeature, ZoneGeometry, ZoneValue};

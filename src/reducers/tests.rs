@@ -77,21 +77,13 @@ fn overlapping_geometry_collection_is_fully_valid_over_valid_data() {
     ]);
     let pm = PolygonMask::from_geometry(&gc).unwrap();
     let grid = Grid::from_bbox([0.0, 0.0, 10.0, 10.0], 10, 10, GridKind::Geographic).unwrap();
-    let out = zonal_stats(
-        &grid,
-        &pm,
-        &[Band {
-            name: "b1",
-            data: &data,
-        }],
-        &StatsOptions::default(),
-        None,
-    )
-    .unwrap();
+    let out = zonal_stats(&grid, &pm, &[&data], &StatsOptions::default(), None).unwrap();
     let b1 = &out[0];
     assert!((b1.count.as_f64() - 46.0).abs() < 1e-6, "{b1:?}");
     assert_eq!(b1.valid_percent, 100.0, "{b1:?}");
     assert_eq!(b1.masked_pixels.as_f64(), 0.0, "{b1:?}");
+    let single = zonal_stats_band(&grid, &pm, &data, &StatsOptions::default(), None).unwrap();
+    assert_eq!(single, out[0]);
 }
 
 #[test]
@@ -728,17 +720,7 @@ fn line_plus_disjoint_point_geometry_collection_gives_point_zero_length_weight()
         .with_weighting(Weighting::Area)
         .with_percentiles([0.0, 50.0, 100.0]);
     let grid = Grid::from_bbox([0.0, 0.0, 4.0, 1.0], 4, 1, GridKind::Geographic).unwrap();
-    let out = zonal_stats(
-        &grid,
-        &pm,
-        &[Band {
-            name: "b1",
-            data: &pixels,
-        }],
-        &opts,
-        None,
-    )
-    .unwrap();
+    let out = zonal_stats(&grid, &pm, &[&pixels], &opts, None).unwrap();
     let b1 = stats_json(&out[0]);
     assert!(
         (b1["mean"].as_f64().unwrap() - 10.0).abs() < 1e-9,
@@ -828,16 +810,7 @@ fn weighted_stats_rejects_mismatched_inputs() {
     let mask =
         PolygonMask::from_geometry(&ZoneGeometry::Polygon(vec![rect(0.0, 0.0, 2.0, 2.0)])).unwrap();
     assert!(matches!(
-        zonal_stats(
-            &grid,
-            &mask,
-            &[Band {
-                name: "b1",
-                data: &[1.0_f32; 15]
-            }],
-            &opts,
-            None
-        ),
+        zonal_stats(&grid, &mask, &[&[1.0_f32; 15]], &opts, None),
         Err(Error::LengthMismatch {
             what: "band",
             expected: 16,
@@ -854,17 +827,7 @@ fn exact_grid_line_stats_propagates_geodesic_measurement_error() {
     let pm = PolygonMask::from_geometry_with(&line, |x, y| Some((x, y))).unwrap();
     let data = vec![10.0_f32; 4];
     let grid = Grid::from_bbox([0.0, 0.0, 2.0, 1e305], 2, 2, GridKind::Geographic).unwrap();
-    let err = zonal_stats(
-        &grid,
-        &pm,
-        &[Band {
-            name: "b1",
-            data: &data,
-        }],
-        &StatsOptions::default(),
-        None,
-    )
-    .unwrap_err();
+    let err = zonal_stats(&grid, &pm, &[&data], &StatsOptions::default(), None).unwrap_err();
     assert!(
         matches!(err, Error::InvalidGeometry(_)),
         "expected InvalidGeometry error, got {err:?}"
@@ -922,4 +885,38 @@ fn streaming_zonal_acc_non_finite_inputs_do_not_poison_state() {
         assert!(json[k].as_f64().is_some_and(f64::is_finite), "{k}: {json}");
     }
     assert_eq!(stats.mean, Some(2.0));
+}
+
+#[test]
+fn weighted_stats_honors_empty_percentiles() {
+    let opts = StatsOptions::default().with_percentiles([]);
+    let c = cov(3, 1, &[1.0, 1.0, 1.0]);
+    let st = weighted_stats(&[1.0_f32, 2.0, 3.0], &c, ZonalWeights::Point, &opts).unwrap();
+    assert!(st.percentiles.is_empty(), "{:?}", st.percentiles);
+}
+
+#[test]
+fn streaming_zonal_acc_push_coverage_and_push_slice_fast_path() {
+    let w1 = ValidCellWeight::new(CellWeight::new(0.25, 0.25).with_area_m2(25.0)).unwrap();
+    let w2 = ValidCellWeight::new(CellWeight::new(0.75, 0.75).with_area_m2(75.0)).unwrap();
+    let w_zero = ValidCellWeight::new(CellWeight::new(0.0, 0.0)).unwrap();
+
+    let mut via_cov = StreamingZonalAcc::new(GeomKind::Polygon);
+    via_cov.push_coverage(10.0, w1.get()).unwrap();
+    via_cov.push_coverage(30.0, w2.get()).unwrap();
+
+    let mut via_slice = StreamingZonalAcc::new(GeomKind::Polygon);
+    via_slice
+        .push_slice(&[10.0_f32, 999.0, 30.0], &[w1, w_zero, w2])
+        .unwrap();
+
+    assert_eq!(via_cov.finish(Some(1.0)), via_slice.finish(Some(1.0)));
+    assert!(matches!(
+        via_slice.push_slice(&[1.0_f32], &[w1, w2]),
+        Err(Error::LengthMismatch {
+            what: "weights",
+            expected: 1,
+            actual: 2
+        })
+    ));
 }

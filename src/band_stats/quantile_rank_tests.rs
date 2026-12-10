@@ -329,3 +329,20 @@ fn band_stats_acc_finish_all_nan_single_pixel_extreme_and_categorical() {
     assert_eq!(f64_json["min"], 100_000_000.000_001);
     assert_eq!(f64_json["max"], 100_000_000.000_002);
 }
+
+#[test]
+fn from_f32_vec_and_from_f64_vec_filter_nodata_and_apply_transform_in_place() {
+    let tf = scaled(2.0, 10.0).with_nodata(-9999.0);
+    let acc32 = BandStatsAcc::from_f32_vec(vec![1.0, f32::NAN, -9999.0, 3.0], tf);
+    let st32 = acc32.finish(4, &StatsOptions::default()).unwrap();
+    // Valid values after transform: 1*2+10 = 12, 3*2+10 = 16 -> mean 14.
+    assert_eq!(st32.mean, Some(14.0));
+    assert_eq!(st32.count, StatCount::Int(2));
+    assert_eq!(st32.valid_percent, 50.0);
+
+    let acc64 = BandStatsAcc::from_f64_vec(vec![1.0, f64::INFINITY, -9999.0, 3.0], tf);
+    let st64 = acc64.finish(4, &StatsOptions::default()).unwrap();
+    assert_eq!(st64.mean, Some(14.0));
+    assert_eq!(st64.count, StatCount::Int(2));
+    assert_eq!(st64.valid_percent, 50.0);
+}

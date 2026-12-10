@@ -435,6 +435,78 @@ impl PolygonMask {
         })
     }
 
+    /// Build a mask directly from owned `polygons`, `lines`, and `points` without cloning.
+    ///
+    /// Validates finiteness, ring/line minimum lengths, complexity caps ([`Self::MAX_VERTICES`],
+    /// [`Self::MAX_RINGS`]), and non-degeneracy. Empty polygons (zero rings) are dropped; if all
+    /// collections are empty, returns [`Self::empty`].
+    pub fn from_parts(
+        mut polygons: Vec<Polygon>,
+        lines: Vec<Ring>,
+        points: Vec<[f64; 2]>,
+    ) -> Result<Self> {
+        polygons.retain(|p| !p.is_empty());
+        if polygons.is_empty() && lines.is_empty() && points.is_empty() {
+            return Ok(Self::empty());
+        }
+        let mut total_rings = 0usize;
+        let mut total_vertices = 0usize;
+        let mut check_seq = |pts: &[[f64; 2]], min_len: usize| -> Result<()> {
+            if pts.len() < min_len {
+                return Err(Error::invalid(format!(
+                    "zone geometry ring/line must have at least {min_len} vertices"
+                )));
+            }
+            total_rings += 1;
+            if total_rings > MAX_POLYGON_RINGS {
+                return Err(Error::GeometryTooComplex {
+                    what: "geometry ring/line count",
+                    limit: MAX_POLYGON_RINGS,
+                });
+            }
+            total_vertices = total_vertices.saturating_add(pts.len());
+            if total_vertices > MAX_POLYGON_VERTICES {
+                return Err(Error::GeometryTooComplex {
+                    what: "geometry vertex count",
+                    limit: MAX_POLYGON_VERTICES,
+                });
+            }
+            for &[x, y] in pts {
+                if !x.is_finite() || !y.is_finite() {
+                    return Err(Error::invalid("zone coordinates must be finite"));
+                }
+            }
+            Ok(())
+        };
+        for poly in &polygons {
+            for ring in poly {
+                check_seq(ring, 3)?;
+            }
+        }
+        for line in &lines {
+            check_seq(line, 2)?;
+        }
+        total_vertices = total_vertices.saturating_add(points.len());
+        if total_vertices > MAX_POLYGON_VERTICES {
+            return Err(Error::GeometryTooComplex {
+                what: "geometry vertex count",
+                limit: MAX_POLYGON_VERTICES,
+            });
+        }
+        for &[x, y] in &points {
+            if !x.is_finite() || !y.is_finite() {
+                return Err(Error::invalid("zone coordinates must be finite"));
+            }
+        }
+        Self::finalize_parts(polygons, lines, points)
+    }
+
+    /// Build a mask directly from owned `polygons` without cloning (shorthand for
+    /// [`Self::from_parts`]`(polygons, Vec::new(), Vec::new())`).
+    pub fn from_polygons(polygons: Vec<Polygon>) -> Result<Self> {
+        Self::from_parts(polygons, Vec::new(), Vec::new())
+    }
+
     /// Build a mask from a [`ZoneGeometry`] in WGS84 degrees. [`ZoneGeometry::Null`] (or an
     /// empty collection) gives [`Self::empty`].
     pub fn from_geometry(geom: &ZoneGeometry) -> Result<Self> {
