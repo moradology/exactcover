@@ -1,59 +1,61 @@
-//! GeoJSON geometry parsing, CRS extraction, and ray-casting / ALL_TOUCHED polygon masking.
+//! Zone masks ([`PolygonMask`]): validated, flattened polygons, lines and points in WGS84
+//! `(lon, lat)` degrees, parsed from [`ZoneGeometry`] or GeoJSON.
 
-use crate::error::Error;
-#[cfg(feature = "json")]
+use crate::error::{Error, Result};
+#[cfg(feature = "geojson")]
 use crate::geojson::{
     GeoJsonError, GeoJsonKind, GeoJsonLimits, GeoJsonMode, GeoJsonVisitor, walk_geojson,
 };
 use crate::zone::ZoneGeometry;
-#[cfg(feature = "json")]
-use crate::zone::ZoneValue;
 
-#[cfg(feature = "json")]
+#[cfg(feature = "geojson")]
 impl From<GeoJsonError> for Error {
     fn from(e: GeoJsonError) -> Self {
-        Self::BadRequest(e.0)
+        Self::InvalidInput(e.0)
     }
 }
 
 /// A source-to-WGS84 coordinate mapping: `(x, y) -> Some((lon, lat))`, `None` if unmappable.
 type ToLonLat<'a> = Option<&'a dyn Fn(f64, f64) -> Option<(f64, f64)>>;
 
-/// A linear ring: a sequence of `(x, y)` vertices (implicitly closed).
-pub type Ring = Vec<(f64, f64)>;
+/// A linear ring or polyline: a sequence of `[x, y]` vertices (rings are implicitly closed).
+pub type Ring = Vec<[f64; 2]>;
 
 /// A polygon: `[outer_ring, hole1, hole2, ...]`.
 pub type Polygon = Vec<Ring>;
 
-/// Maximum total vertices permitted across a single parsed polygon/zone geometry.
-pub const MAX_POLYGON_VERTICES: usize = 65_536;
-/// Maximum total rings or polylines permitted across a single parsed polygon/zone geometry.
-pub const MAX_POLYGON_RINGS: usize = 4_096;
+/// Maximum total vertices permitted across a single parsed geometry.
+pub(crate) const MAX_POLYGON_VERTICES: usize = 65_536;
+/// Maximum total rings or polylines permitted across a single parsed geometry.
+pub(crate) const MAX_POLYGON_RINGS: usize = 4_096;
 /// Maximum nesting depth permitted for `GeometryCollection` containers.
-pub const MAX_GEOM_COLLECTION_DEPTH: usize = 8;
-/// Maximum flattened leaf geometries permitted in a single parsed polygon/zone geometry.
-pub const MAX_LEAF_GEOMETRIES: usize = 64;
+pub(crate) const MAX_GEOM_COLLECTION_DEPTH: usize = 8;
+/// Maximum flattened leaf geometries permitted in a single parsed geometry.
+pub(crate) const MAX_LEAF_GEOMETRIES: usize = 64;
 
-/// Simple ray-casting / `ALL_TOUCHED` rasterizer for GeoJSON feature masking and zonal
-/// statistics, supporting `Polygon`, `MultiPolygon`, `LineString`, `MultiLineString`,
-/// `Point`, `MultiPoint`, and `GeometryCollection`.
-#[derive(Debug, Clone)]
+/// Dominant geometry dimension of a zone, which selects its zonal weighting scheme.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GeomKind {
+    /// Areal zone: pixels weighted by fractional coverage and ground area.
+    Polygon,
+    /// Linear zone: pixels weighted by clipped line length.
+    Line,
+    /// Point zone: each containing pixel weighted by point count.
+    Point,
+}
+
+/// A zone geometry flattened into polygons, polylines and points, with WGS84 `(lon, lat)` degree
+/// coordinates (or coordinates already in a target grid's system when used that way).
+///
+/// Every constructor validates finiteness, ring/line minimum lengths and the complexity caps
+/// ([`Self::MAX_VERTICES`], [`Self::MAX_RINGS`], [`Self::MAX_COMPONENTS`],
+/// [`Self::MAX_COLLECTION_DEPTH`]).
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct PolygonMask {
-    /// List of polygons; each polygon is `[outer_ring, hole1, ...]`, each ring is `Vec<(lon, lat)>`.
-    pub polygons: Vec<Polygon>,
-    /// List of polylines (`LineString` / `MultiLineString`) in `(lon, lat)`.
-    pub lines: Vec<Vec<(f64, f64)>>,
-    /// List of points (`Point` / `MultiPoint`) in `(lon, lat)`.
-    pub points: Vec<(f64, f64)>,
-    /// Precomputed `[min_lon, min_lat, max_lon, max_lat]` for fast bounding-box rejection.
-    pub bbox: [f64; 4],
-    /// Raw `[min_x, min_y, max_x, max_y]` of the incoming coordinates in their source system,
-    /// exact before the round trip through WGS84 (equals [`Self::bbox`] when no transform was
-    /// supplied).
-    pub raw_bbox: [f64; 4],
-    /// `true` when the incoming coordinates went through a caller-supplied source-to-WGS84
-    /// transform (`from_geojson_with` / `from_zone_geometry_with`).
-    pub coord_crs_projected: bool,
+    polygons: Vec<Polygon>,
+    lines: Vec<Ring>,
+    points: Vec<[f64; 2]>,
+    bbox: Option<[f64; 4]>,
 }
 
 struct MaskBuilder<'a> {
@@ -62,10 +64,9 @@ struct MaskBuilder<'a> {
     crs_hint: &'static str,
     total_vertices: usize,
     total_rings: usize,
-    raw_bounds: [f64; 4],
     polygons: Vec<Polygon>,
-    lines: Vec<Vec<(f64, f64)>>,
-    points: Vec<(f64, f64)>,
+    lines: Vec<Ring>,
+    points: Vec<[f64; 2]>,
 }
 
 impl<'a> MaskBuilder<'a> {
@@ -76,73 +77,63 @@ impl<'a> MaskBuilder<'a> {
             crs_hint,
             total_vertices: 0,
             total_rings: 0,
-            raw_bounds: [
-                f64::INFINITY,
-                f64::INFINITY,
-                f64::NEG_INFINITY,
-                f64::NEG_INFINITY,
-            ],
             polygons: Vec::new(),
             lines: Vec::new(),
             points: Vec::new(),
         }
     }
 
-    fn charge_vertices(&mut self, n: usize) -> Result<(), Error> {
+    fn charge_vertices(&mut self, n: usize) -> Result<()> {
         self.total_vertices = self.total_vertices.saturating_add(n);
         if self.total_vertices > MAX_POLYGON_VERTICES {
-            return Err(Error::BadRequest(format!(
-                "{} geometry exceeds max {MAX_POLYGON_VERTICES} vertices",
-                self.label
-            )));
+            return Err(Error::GeometryTooComplex {
+                what: "geometry vertex count",
+                limit: MAX_POLYGON_VERTICES,
+            });
         }
         Ok(())
     }
 
-    fn map_xy(&mut self, x: f64, y: f64) -> Result<(f64, f64), Error> {
+    fn map_xy(&mut self, x: f64, y: f64) -> Result<[f64; 2]> {
         if !x.is_finite() || !y.is_finite() {
-            return Err(Error::BadRequest(format!(
+            return Err(Error::invalid(format!(
                 "{} coordinates must be finite",
                 self.label
             )));
         }
-        self.raw_bounds[0] = self.raw_bounds[0].min(x);
-        self.raw_bounds[1] = self.raw_bounds[1].min(y);
-        self.raw_bounds[2] = self.raw_bounds[2].max(x);
-        self.raw_bounds[3] = self.raw_bounds[3].max(y);
         if let Some(f) = self.transform {
             let (lo, la) = f(x, y).unwrap_or((f64::NAN, f64::NAN));
             if !lo.is_finite() || !la.is_finite() {
-                return Err(Error::BadRequest(format!(
+                return Err(Error::invalid(format!(
                     "reprojected {} coordinates are non-finite",
                     self.label
                 )));
             }
-            Ok((lo, la))
+            Ok([lo, la])
         } else {
             if x.abs() > 360.0 || y.abs() > 90.0 {
-                return Err(Error::BadRequest(format!(
+                return Err(Error::invalid(format!(
                     "{} coordinate [{x}, {y}] is outside WGS84 lon/lat bounds ([-360, 360] x [-90, 90]); {}",
                     self.label, self.crs_hint
                 )));
             }
-            Ok((x, y))
+            Ok([x, y])
         }
     }
 
-    fn begin_seq(&mut self, len: usize, min_len: usize) -> Result<Vec<(f64, f64)>, Error> {
+    fn begin_seq(&mut self, len: usize, min_len: usize) -> Result<Ring> {
         if len < min_len {
-            return Err(Error::BadRequest(format!(
+            return Err(Error::invalid(format!(
                 "{} geometry ring/line must have at least {min_len} vertices",
                 self.label
             )));
         }
         self.total_rings += 1;
         if self.total_rings > MAX_POLYGON_RINGS {
-            return Err(Error::BadRequest(format!(
-                "{} geometry exceeds max {MAX_POLYGON_RINGS} rings/lines",
-                self.label
-            )));
+            return Err(Error::GeometryTooComplex {
+                what: "geometry ring/line count",
+                limit: MAX_POLYGON_RINGS,
+            });
         }
         self.charge_vertices(len)?;
         Ok(Vec::with_capacity(len))
@@ -153,7 +144,7 @@ impl<'a> MaskBuilder<'a> {
         self.polygons.push(Vec::with_capacity(cap));
     }
 
-    fn begin_ring(&mut self, len: usize) -> Result<(), Error> {
+    fn begin_ring(&mut self, len: usize) -> Result<()> {
         let ring = self.begin_seq(len, 3)?;
         if let Some(poly) = self.polygons.last_mut() {
             poly.push(ring);
@@ -161,19 +152,19 @@ impl<'a> MaskBuilder<'a> {
         Ok(())
     }
 
-    fn begin_line(&mut self, len: usize) -> Result<(), Error> {
+    fn begin_line(&mut self, len: usize) -> Result<()> {
         let line = self.begin_seq(len, 2)?;
         self.lines.push(line);
         Ok(())
     }
 
-    fn push_point(&mut self, x: f64, y: f64) -> Result<(), Error> {
+    fn push_point(&mut self, x: f64, y: f64) -> Result<()> {
         let pt = self.map_xy(x, y)?;
         self.points.push(pt);
         Ok(())
     }
 
-    fn push_line_xy(&mut self, x: f64, y: f64) -> Result<(), Error> {
+    fn push_line_xy(&mut self, x: f64, y: f64) -> Result<()> {
         let pt = self.map_xy(x, y)?;
         if let Some(line) = self.lines.last_mut() {
             line.push(pt);
@@ -181,7 +172,7 @@ impl<'a> MaskBuilder<'a> {
         Ok(())
     }
 
-    fn push_ring_xy(&mut self, x: f64, y: f64) -> Result<(), Error> {
+    fn push_ring_xy(&mut self, x: f64, y: f64) -> Result<()> {
         let pt = self.map_xy(x, y)?;
         if let Some(ring) = self.polygons.last_mut().and_then(|p| p.last_mut()) {
             ring.push(pt);
@@ -189,7 +180,7 @@ impl<'a> MaskBuilder<'a> {
         Ok(())
     }
 
-    fn push_line_slice(&mut self, pts: &[[f64; 2]]) -> Result<(), Error> {
+    fn push_line_slice(&mut self, pts: &[[f64; 2]]) -> Result<()> {
         self.begin_line(pts.len())?;
         for &[x, y] in pts {
             self.push_line_xy(x, y)?;
@@ -197,7 +188,7 @@ impl<'a> MaskBuilder<'a> {
         Ok(())
     }
 
-    fn push_polygon_slices(&mut self, rings: &[Vec<[f64; 2]>]) -> Result<(), Error> {
+    fn push_polygon_slices(&mut self, rings: &[Vec<[f64; 2]>]) -> Result<()> {
         self.begin_polygon(rings.len());
         for r in rings {
             self.begin_ring(r.len())?;
@@ -208,7 +199,7 @@ impl<'a> MaskBuilder<'a> {
         Ok(())
     }
 
-    fn push_points_slice(&mut self, pts: &[[f64; 2]]) -> Result<(), Error> {
+    fn push_points_slice(&mut self, pts: &[[f64; 2]]) -> Result<()> {
         self.charge_vertices(pts.len())?;
         for &[x, y] in pts {
             self.push_point(x, y)?;
@@ -216,35 +207,29 @@ impl<'a> MaskBuilder<'a> {
         Ok(())
     }
 
-    fn finish(self) -> Result<(PolygonMask, [f64; 4]), Error> {
-        PolygonMask::finalize_parts(
-            self.polygons,
-            self.lines,
-            self.points,
-            self.raw_bounds,
-            self.transform.is_some(),
-        )
+    fn finish(self) -> Result<PolygonMask> {
+        PolygonMask::finalize_parts(self.polygons, self.lines, self.points)
     }
 }
 
-#[cfg(feature = "json")]
+#[cfg(feature = "geojson")]
 enum MaskTarget {
     Point,
     Line,
     Ring,
 }
 
-#[cfg(feature = "json")]
+#[cfg(feature = "geojson")]
 struct MaskGeoJsonVisitor<'a> {
     builder: MaskBuilder<'a>,
     target: MaskTarget,
 }
 
-#[cfg(feature = "json")]
+#[cfg(feature = "geojson")]
 impl GeoJsonVisitor for MaskGeoJsonVisitor<'_> {
     type Error = Error;
 
-    fn begin_geometry(&mut self, kind: GeoJsonKind, count: usize) -> Result<(), Error> {
+    fn begin_geometry(&mut self, kind: GeoJsonKind, count: usize) -> Result<()> {
         match kind {
             GeoJsonKind::Point => {
                 self.builder.charge_vertices(1)?;
@@ -269,13 +254,13 @@ impl GeoJsonVisitor for MaskGeoJsonVisitor<'_> {
         Ok(())
     }
 
-    fn begin_ring(&mut self, len: usize) -> Result<(), Error> {
+    fn begin_ring(&mut self, len: usize) -> Result<()> {
         self.builder.begin_ring(len)?;
         self.target = MaskTarget::Ring;
         Ok(())
     }
 
-    fn on_xy(&mut self, [x, y]: [f64; 2]) -> Result<(), Error> {
+    fn on_xy(&mut self, [x, y]: [f64; 2]) -> Result<()> {
         match self.target {
             MaskTarget::Point => self.builder.push_point(x, y),
             MaskTarget::Line => self.builder.push_line_xy(x, y),
@@ -285,17 +270,19 @@ impl GeoJsonVisitor for MaskGeoJsonVisitor<'_> {
 }
 
 impl PolygonMask {
-    /// Empty mask (e.g. RFC 7946 §3.2 Feature with `"geometry": null`), producing zero-count
-    /// null statistics identical to a feature outside the dataset.
+    /// Cap on total vertices across one geometry.
+    pub const MAX_VERTICES: usize = MAX_POLYGON_VERTICES;
+    /// Cap on total rings and polylines across one geometry.
+    pub const MAX_RINGS: usize = MAX_POLYGON_RINGS;
+    /// Cap on flattened leaf geometries (and GeoJSON `FeatureCollection` features).
+    pub const MAX_COMPONENTS: usize = MAX_LEAF_GEOMETRIES;
+    /// Cap on `GeometryCollection` nesting depth.
+    pub const MAX_COLLECTION_DEPTH: usize = MAX_GEOM_COLLECTION_DEPTH;
+
+    /// Empty mask (e.g. RFC 7946 §3.2 Feature with `"geometry": null`). Statistics over it are
+    /// the zero-count statistics of a zone outside the raster.
     pub fn empty() -> Self {
-        Self {
-            polygons: Vec::new(),
-            lines: Vec::new(),
-            points: Vec::new(),
-            bbox: [0.0; 4],
-            raw_bbox: [0.0; 4],
-            coord_crs_projected: false,
-        }
+        Self::default()
     }
 
     /// Whether the mask holds no polygons, lines or points.
@@ -303,59 +290,91 @@ impl PolygonMask {
         self.polygons.is_empty() && self.lines.is_empty() && self.points.is_empty()
     }
 
-    #[cfg(feature = "json")]
+    /// `[min_x, min_y, max_x, max_y]` over polygon exteriors, lines and points; `None` for an
+    /// empty mask.
+    #[inline]
+    pub fn bbox(&self) -> Option<[f64; 4]> {
+        self.bbox
+    }
+
+    /// Highest-dimension geometry kind present: polygons, else lines, else points; `None` for an
+    /// empty mask.
+    pub fn kind(&self) -> Option<GeomKind> {
+        if !self.polygons.is_empty() {
+            Some(GeomKind::Polygon)
+        } else if !self.lines.is_empty() {
+            Some(GeomKind::Line)
+        } else if !self.points.is_empty() {
+            Some(GeomKind::Point)
+        } else {
+            None
+        }
+    }
+
+    /// Polygons, each `[outer_ring, hole1, ...]`.
+    #[inline]
+    pub fn polygons(&self) -> &[Polygon] {
+        &self.polygons
+    }
+
+    /// Polylines.
+    #[inline]
+    pub fn lines(&self) -> &[Ring] {
+        &self.lines
+    }
+
+    /// Points.
+    #[inline]
+    pub fn points(&self) -> &[[f64; 2]] {
+        &self.points
+    }
+
+    #[cfg(feature = "geojson")]
     /// Parse a GeoJSON `Geometry`, `Feature`, or `FeatureCollection` whose coordinates are WGS84
-    /// `(lon, lat)` degrees (`|lon| <= 360`, `|lat| <= 90`). Returns the mask and its bbox.
-    pub fn from_geojson(val: &serde_json::Value) -> Result<(Self, [f64; 4]), Error> {
+    /// `(lon, lat)` degrees (`|lon| <= 360`, `|lat| <= 90`).
+    pub fn from_geojson(val: &serde_json::Value) -> Result<Self> {
         Self::from_geojson_impl(val, None)
     }
 
-    #[cfg(feature = "json")]
+    #[cfg(feature = "geojson")]
     /// Like [`Self::from_geojson`], but coordinates are in an arbitrary source system and
     /// `to_lonlat` maps each `(x, y)` to WGS84 `(lon, lat)` (`None` rejects the geometry).
     pub fn from_geojson_with(
         val: &serde_json::Value,
         to_lonlat: impl Fn(f64, f64) -> Option<(f64, f64)>,
-    ) -> Result<(Self, [f64; 4]), Error> {
+    ) -> Result<Self> {
         Self::from_geojson_impl(val, Some(&to_lonlat))
     }
 
-    #[cfg(feature = "json")]
-    fn from_geojson_impl(
-        val: &serde_json::Value,
-        transform: ToLonLat<'_>,
-    ) -> Result<(Self, [f64; 4]), Error> {
+    #[cfg(feature = "geojson")]
+    fn from_geojson_impl(val: &serde_json::Value, transform: ToLonLat<'_>) -> Result<Self> {
         let mut geometries: Vec<&serde_json::Value> = Vec::new();
         match val.get("type").and_then(|v| v.as_str()) {
             Some("FeatureCollection") => {
                 let feats = val
                     .get("features")
                     .and_then(|v| v.as_array())
-                    .ok_or_else(|| {
-                        Error::BadRequest("GeoJSON FeatureCollection missing features".into())
-                    })?;
+                    .ok_or_else(|| Error::invalid("GeoJSON FeatureCollection missing features"))?;
                 if feats.is_empty() {
-                    return Err(Error::BadRequest(
-                        "GeoJSON FeatureCollection has no features".into(),
-                    ));
+                    return Err(Error::invalid("GeoJSON FeatureCollection has no features"));
                 }
-                if feats.len() > 64 {
-                    return Err(Error::BadRequest(format!(
-                        "GeoJSON FeatureCollection has {} features (max 64)",
-                        feats.len()
-                    )));
+                if feats.len() > MAX_LEAF_GEOMETRIES {
+                    return Err(Error::GeometryTooComplex {
+                        what: "GeoJSON FeatureCollection feature count",
+                        limit: MAX_LEAF_GEOMETRIES,
+                    });
                 }
                 for f in feats {
-                    let g = f.get("geometry").ok_or_else(|| {
-                        Error::BadRequest("GeoJSON Feature missing geometry".into())
-                    })?;
+                    let g = f
+                        .get("geometry")
+                        .ok_or_else(|| Error::invalid("GeoJSON Feature missing geometry"))?;
                     geometries.push(g);
                 }
             }
             Some("Feature") => {
                 let g = val
                     .get("geometry")
-                    .ok_or_else(|| Error::BadRequest("GeoJSON Feature missing geometry".into()))?;
+                    .ok_or_else(|| Error::invalid("GeoJSON Feature missing geometry"))?;
                 geometries.push(g);
             }
             _ => {
@@ -387,133 +406,55 @@ impl PolygonMask {
 
     fn finalize_parts(
         polygons: Vec<Polygon>,
-        lines: Vec<Vec<(f64, f64)>>,
-        points: Vec<(f64, f64)>,
-        raw_bounds: [f64; 4],
-        coord_crs_projected: bool,
-    ) -> Result<(Self, [f64; 4]), Error> {
-        let mut min_x = f64::INFINITY;
-        let mut min_y = f64::INFINITY;
-        let mut max_x = f64::NEG_INFINITY;
-        let mut max_y = f64::NEG_INFINITY;
-        for poly in &polygons {
-            if let Some(outer) = poly.first() {
-                for &(x, y) in outer {
-                    min_x = min_x.min(x);
-                    max_x = max_x.max(x);
-                    min_y = min_y.min(y);
-                    max_y = max_y.max(y);
-                }
-            }
-        }
-        for line in &lines {
-            for &(x, y) in line {
-                min_x = min_x.min(x);
-                max_x = max_x.max(x);
-                min_y = min_y.min(y);
-                max_y = max_y.max(y);
-            }
-        }
-        for &(x, y) in &points {
-            min_x = min_x.min(x);
-            max_x = max_x.max(x);
-            min_y = min_y.min(y);
-            max_y = max_y.max(y);
+        lines: Vec<Ring>,
+        points: Vec<[f64; 2]>,
+    ) -> Result<Self> {
+        let mut b = [
+            f64::INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+        ];
+        let exteriors = polygons.iter().filter_map(|p| p.first()).flatten();
+        for &[x, y] in exteriors.chain(lines.iter().flatten()).chain(&points) {
+            b = [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)];
         }
         let has_only_polygons = lines.is_empty() && points.is_empty();
-        if !min_x.is_finite()
-            || !min_y.is_finite()
-            || !max_x.is_finite()
-            || !max_y.is_finite()
-            || (has_only_polygons && (min_x >= max_x || min_y >= max_y))
+        if !b.iter().all(|v| v.is_finite()) || (has_only_polygons && (b[0] >= b[2] || b[1] >= b[3]))
         {
-            return Err(Error::BadRequest(
-                "empty or degenerate GeoJSON geometry".into(),
-            ));
+            return Err(Error::invalid("empty or degenerate geometry"));
         }
-        let bbox = [min_x, min_y, max_x, max_y];
-        let raw_bbox = if raw_bounds.iter().all(|v| v.is_finite()) {
-            raw_bounds
-        } else {
-            bbox
-        };
-        Ok((
-            Self {
-                polygons,
-                lines,
-                points,
-                bbox,
-                raw_bbox,
-                coord_crs_projected,
-            },
-            bbox,
-        ))
+        Ok(Self {
+            polygons,
+            lines,
+            points,
+            bbox: Some(b),
+        })
     }
 
-    /// Build a [`PolygonMask`] directly from a [`ZoneGeometry`] in WGS84 degrees.
-    pub fn from_zone_geometry(geom: &ZoneGeometry) -> Result<(Self, [f64; 4]), Error> {
-        Self::from_zone_geometry_impl(geom, None)
+    /// Build a mask from a [`ZoneGeometry`] in WGS84 degrees. [`ZoneGeometry::Null`] (or an
+    /// empty collection) gives [`Self::empty`].
+    pub fn from_geometry(geom: &ZoneGeometry) -> Result<Self> {
+        Self::from_geometry_impl(geom, None)
     }
 
-    /// Like [`Self::from_zone_geometry`] with a source-to-WGS84 coordinate mapping.
-    pub fn from_zone_geometry_with(
+    /// Like [`Self::from_geometry`] with a source-to-WGS84 coordinate mapping.
+    pub fn from_geometry_with(
         geom: &ZoneGeometry,
         to_lonlat: impl Fn(f64, f64) -> Option<(f64, f64)>,
-    ) -> Result<(Self, [f64; 4]), Error> {
-        Self::from_zone_geometry_impl(geom, Some(&to_lonlat))
+    ) -> Result<Self> {
+        Self::from_geometry_impl(geom, Some(&to_lonlat))
     }
 
-    fn from_zone_geometry_impl(
-        geom: &ZoneGeometry,
-        transform: ToLonLat<'_>,
-    ) -> Result<(Self, [f64; 4]), Error> {
-        if matches!(geom, ZoneGeometry::Null) {
-            return Ok((Self::empty(), [0.0, 0.0, 0.0, 0.0]));
-        }
-
-        let mut flat: Vec<&ZoneGeometry> = Vec::new();
-        let mut stack: Vec<(&ZoneGeometry, usize)> = vec![(geom, 0)];
-        while let Some((g, depth)) = stack.pop() {
-            match g {
-                ZoneGeometry::Null => {}
-                ZoneGeometry::GeometryCollection(children) => {
-                    if depth >= MAX_GEOM_COLLECTION_DEPTH {
-                        return Err(Error::BadRequest(format!(
-                            "zone GeometryCollection exceeds max nesting depth {MAX_GEOM_COLLECTION_DEPTH}"
-                        )));
-                    }
-                    if children
-                        .len()
-                        .saturating_add(stack.len())
-                        .saturating_add(flat.len())
-                        > MAX_LEAF_GEOMETRIES
-                    {
-                        return Err(Error::BadRequest(format!(
-                            "zone geometry exceeds max {MAX_LEAF_GEOMETRIES} components"
-                        )));
-                    }
-                    for c in children.iter().rev() {
-                        stack.push((c, depth + 1));
-                    }
-                }
-                other => {
-                    flat.push(other);
-                    if flat.len() > MAX_LEAF_GEOMETRIES {
-                        return Err(Error::BadRequest(format!(
-                            "zone geometry exceeds max {MAX_LEAF_GEOMETRIES} components"
-                        )));
-                    }
-                }
-            }
-        }
+    fn from_geometry_impl(geom: &ZoneGeometry, transform: ToLonLat<'_>) -> Result<Self> {
+        let flat = flatten_geometry(geom)?;
         if flat.is_empty() {
-            return Ok((Self::empty(), [0.0, 0.0, 0.0, 0.0]));
+            return Ok(Self::empty());
         }
-
         let mut builder = MaskBuilder::new(
             transform,
             "zone",
-            "if coordinates are not WGS84 degrees, use `from_zone_geometry_with` to supply a transform",
+            "if coordinates are not WGS84 degrees, use `from_geometry_with` to supply a transform",
         );
         for g in flat {
             match g {
@@ -540,57 +481,35 @@ impl PolygonMask {
         builder.finish()
     }
 
-    /// Tight bounding box of this feature's vertices after mapping each `(lon, lat)` through
+    /// Tight bounding box of this mask's vertices after mapping each `(lon, lat)` through
     /// `to_grid` (avoids the area expansion of transforming an axis-aligned WGS84 envelope).
-    /// Returns `None` when fewer than two distinct extents result.
+    /// Returns `None` when the result has no area.
     pub fn bbox_in_grid(
         &self,
         to_grid: impl Fn(f64, f64) -> Option<(f64, f64)>,
     ) -> Option<[f64; 4]> {
-        let mut x0 = f64::INFINITY;
-        let mut y0 = f64::INFINITY;
-        let mut x1 = f64::NEG_INFINITY;
-        let mut y1 = f64::NEG_INFINITY;
-        let mut visit = |lon: f64, lat: f64| {
-            let Some((x, y)) = to_grid(lon, lat) else {
-                return;
-            };
-            if x.is_finite() && y.is_finite() {
-                x0 = x0.min(x);
-                x1 = x1.max(x);
-                y0 = y0.min(y);
-                y1 = y1.max(y);
-            }
-        };
-        for poly in &self.polygons {
-            if let Some(outer) = poly.first() {
-                for &(lo, la) in outer {
-                    visit(lo, la);
-                }
-            }
-        }
-        for line in &self.lines {
-            for &(lo, la) in line {
-                visit(lo, la);
-            }
-        }
-        for &(lo, la) in &self.points {
-            visit(lo, la);
-        }
-        if x0.is_finite()
-            && y0.is_finite()
-            && x1.is_finite()
-            && y1.is_finite()
-            && x0 < x1
-            && y0 < y1
+        let mut b = [
+            f64::INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+        ];
+        let exteriors = self.polygons.iter().filter_map(|p| p.first()).flatten();
+        for &[lo, la] in exteriors
+            .chain(self.lines.iter().flatten())
+            .chain(&self.points)
         {
-            Some([x0, y0, x1, y1])
-        } else {
-            None
+            if let Some((x, y)) = to_grid(lo, la)
+                && x.is_finite()
+                && y.is_finite()
+            {
+                b = [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)];
+            }
         }
+        (b.iter().all(|v| v.is_finite()) && b[0] < b[2] && b[1] < b[3]).then_some(b)
     }
 
-    fn ring_contains(ring: &[(f64, f64)], x: f64, y: f64) -> bool {
+    fn ring_contains(ring: &[[f64; 2]], x: f64, y: f64) -> bool {
         let mut inside = false;
         let n = ring.len();
         if n < 3 {
@@ -598,8 +517,8 @@ impl PolygonMask {
         }
         let mut j = n - 1;
         for i in 0..n {
-            let (xi, yi) = ring[i];
-            let (xj, yj) = ring[j];
+            let [xi, yi] = ring[i];
+            let [xj, yj] = ring[j];
             if ((yi > y) != (yj > y)) && (x < (xj - xi) * (y - yi) / (yj - yi) + xi) {
                 inside = !inside;
             }
@@ -608,134 +527,84 @@ impl PolygonMask {
         inside
     }
 
-    /// Total number of geometry vertices across all rings, lines, and points.
+    /// Total number of vertices across all rings, lines, and points.
     pub fn vertex_count(&self) -> usize {
-        let poly_v: usize = self
-            .polygons
-            .iter()
-            .flat_map(|rings| rings.iter())
-            .map(|ring| ring.len())
-            .sum();
-        let line_v: usize = self.lines.iter().map(|l| l.len()).sum();
+        let poly_v: usize = self.polygons.iter().flatten().map(Vec::len).sum();
+        let line_v: usize = self.lines.iter().map(Vec::len).sum();
         poly_v + line_v + self.points.len()
     }
 
-    /// Guard against `O(pixels * vertices)` point-in-polygon CPU exhaustion.
-    pub fn check_work_budget(&self, pixels: usize) -> Result<(), Error> {
+    /// Guard against `O(pixels * vertices)` point-in-polygon work: fails with
+    /// [`Error::GeometryTooComplex`] when `pixels * vertex_count()` exceeds 256 million.
+    pub fn check_work_budget(&self, pixels: usize) -> Result<()> {
         const MAX_POLYGON_WORK: usize = 256_000_000;
-        let verts = self.vertex_count();
-        if pixels.saturating_mul(verts) > MAX_POLYGON_WORK {
-            return Err(Error::BadRequest(format!(
-                "polygon complexity ({verts} vertices x {pixels} pixels) exceeds work budget ({MAX_POLYGON_WORK})"
-            )));
+        if pixels.saturating_mul(self.vertex_count()) > MAX_POLYGON_WORK {
+            return Err(Error::GeometryTooComplex {
+                what: "point-in-polygon work (vertices x pixels)",
+                limit: MAX_POLYGON_WORK,
+            });
         }
         Ok(())
     }
 
     /// Whether `(lon, lat)` lies inside any polygon (inside its outer ring and outside its holes).
-    #[inline(always)]
+    #[inline]
     pub fn contains(&self, lon: f64, lat: f64) -> bool {
-        if lon < self.bbox[0] || lon > self.bbox[2] || lat < self.bbox[1] || lat > self.bbox[3] {
+        let Some(b) = self.bbox else {
+            return false;
+        };
+        if lon < b[0] || lon > b[2] || lat < b[1] || lat > b[3] {
             return false;
         }
-        for poly in &self.polygons {
-            if let Some(outer) = poly.first()
-                && Self::ring_contains(outer, lon, lat)
-            {
-                let in_hole = poly[1..].iter().any(|h| Self::ring_contains(h, lon, lat));
-                if !in_hole {
-                    return true;
+        self.polygons.iter().any(|poly| {
+            poly.first()
+                .is_some_and(|outer| Self::ring_contains(outer, lon, lat))
+                && !poly[1..].iter().any(|h| Self::ring_contains(h, lon, lat))
+        })
+    }
+}
+
+/// Flatten `GeometryCollection`s iteratively, bounding nesting depth and leaf count. `Null`
+/// members are dropped.
+pub(crate) fn flatten_geometry(geom: &ZoneGeometry) -> Result<Vec<&ZoneGeometry>> {
+    let mut flat = Vec::new();
+    let mut stack = vec![(geom, 0usize)];
+    let too_many = || Error::GeometryTooComplex {
+        what: "geometry component count",
+        limit: MAX_LEAF_GEOMETRIES,
+    };
+    while let Some((g, depth)) = stack.pop() {
+        match g {
+            ZoneGeometry::Null => {}
+            ZoneGeometry::GeometryCollection(children) => {
+                if depth >= MAX_GEOM_COLLECTION_DEPTH {
+                    return Err(Error::GeometryTooComplex {
+                        what: "GeometryCollection nesting depth",
+                        limit: MAX_GEOM_COLLECTION_DEPTH,
+                    });
+                }
+                if children
+                    .len()
+                    .saturating_add(stack.len())
+                    .saturating_add(flat.len())
+                    > MAX_LEAF_GEOMETRIES
+                {
+                    return Err(too_many());
+                }
+                for c in children.iter().rev() {
+                    stack.push((c, depth + 1));
+                }
+            }
+            other => {
+                flat.push(other);
+                if flat.len() > MAX_LEAF_GEOMETRIES {
+                    return Err(too_many());
                 }
             }
         }
-        false
     }
+    Ok(flat)
 }
 
-#[cfg(feature = "json")]
-/// Convert a typed FlatGeobuf/zone attribute value into a `serde_json::Value`.
-pub fn zone_value_to_json(val: &ZoneValue) -> serde_json::Value {
-    match val {
-        ZoneValue::Null => serde_json::Value::Null,
-        ZoneValue::Bool(b) => serde_json::Value::Bool(*b),
-        ZoneValue::Int(i) => serde_json::json!(i),
-        ZoneValue::UInt(u) => serde_json::json!(u),
-        ZoneValue::Float(f) => serde_json::Number::from_f64(*f)
-            .map(serde_json::Value::Number)
-            .unwrap_or(serde_json::Value::Null),
-        ZoneValue::String(s) => serde_json::Value::String(s.clone()),
-        ZoneValue::Json(raw) => {
-            serde_json::from_str(raw).unwrap_or_else(|_| serde_json::Value::String(raw.clone()))
-        }
-    }
-}
-
-#[cfg(feature = "json")]
-/// Serialize a [`ZoneGeometry`] to RFC 7946 GeoJSON, leaving coordinates unchanged.
-pub fn zone_geometry_to_geojson(geom: &ZoneGeometry) -> serde_json::Value {
-    zone_geometry_to_geojson_impl(geom, &|x, y| (x, y))
-}
-
-#[cfg(feature = "json")]
-/// Serialize a [`ZoneGeometry`] to GeoJSON, mapping every `(x, y)` through `to_lonlat`
-/// (e.g. to reproject to WGS84).
-pub fn zone_geometry_to_geojson_with(
-    geom: &ZoneGeometry,
-    to_lonlat: impl Fn(f64, f64) -> (f64, f64),
-) -> serde_json::Value {
-    zone_geometry_to_geojson_impl(geom, &to_lonlat)
-}
-
-#[cfg(feature = "json")]
-fn zone_geometry_to_geojson_impl(
-    geom: &ZoneGeometry,
-    to_lonlat: &dyn Fn(f64, f64) -> (f64, f64),
-) -> serde_json::Value {
-    let map_xy = |[x, y]: &[f64; 2]| -> serde_json::Value {
-        let (lon, lat) = to_lonlat(*x, *y);
-        serde_json::json!([lon, lat])
-    };
-    let map_seq = |pts: &[[f64; 2]]| -> serde_json::Value {
-        serde_json::Value::Array(pts.iter().map(map_xy).collect())
-    };
-    match geom {
-        ZoneGeometry::Null => serde_json::Value::Null,
-        ZoneGeometry::Point(pt) => serde_json::json!({
-            "type": "Point",
-            "coordinates": map_xy(pt),
-        }),
-        ZoneGeometry::MultiPoint(pts) => serde_json::json!({
-            "type": "MultiPoint",
-            "coordinates": map_seq(pts),
-        }),
-        ZoneGeometry::LineString(pts) => serde_json::json!({
-            "type": "LineString",
-            "coordinates": map_seq(pts),
-        }),
-        ZoneGeometry::MultiLineString(ls) => serde_json::json!({
-            "type": "MultiLineString",
-            "coordinates": ls.iter().map(|l| map_seq(l)).collect::<Vec<_>>(),
-        }),
-        ZoneGeometry::Polygon(rings) => serde_json::json!({
-            "type": "Polygon",
-            "coordinates": rings.iter().map(|r| map_seq(r)).collect::<Vec<_>>(),
-        }),
-        ZoneGeometry::MultiPolygon(polys) => serde_json::json!({
-            "type": "MultiPolygon",
-            "coordinates": polys
-                .iter()
-                .map(|p| serde_json::Value::Array(p.iter().map(|r| map_seq(r)).collect()))
-                .collect::<Vec<_>>(),
-        }),
-        ZoneGeometry::GeometryCollection(geoms) => serde_json::json!({
-            "type": "GeometryCollection",
-            "geometries": geoms
-                .iter()
-                .map(|g| zone_geometry_to_geojson_impl(g, to_lonlat))
-                .collect::<Vec<_>>(),
-        }),
-    }
-}
-
-#[cfg(all(test, feature = "json"))]
+#[cfg(test)]
 mod tests;

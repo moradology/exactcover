@@ -9,13 +9,13 @@
 use std::f64::consts::PI;
 
 /// WGS84 semi-major axis in metres.
-pub const WGS84_A: f64 = 6_378_137.0;
+pub(crate) const WGS84_A: f64 = 6_378_137.0;
 /// WGS84 flattening.
-pub const WGS84_F: f64 = 1.0 / 298.257_223_563;
+pub(crate) const WGS84_F: f64 = 1.0 / 298.257_223_563;
 /// WGS84 semi-minor axis in metres.
-pub const WGS84_B: f64 = WGS84_A * (1.0 - WGS84_F);
+pub(crate) const WGS84_B: f64 = WGS84_A * (1.0 - WGS84_F);
 /// WGS84 first eccentricity squared (`2f - f^2`).
-pub const WGS84_E2: f64 = WGS84_F * (2.0 - WGS84_F);
+pub(crate) const WGS84_E2: f64 = WGS84_F * (2.0 - WGS84_F);
 
 /// `1 - f` on WGS84.
 const F1: f64 = 1.0 - WGS84_F;
@@ -34,13 +34,13 @@ const XTHRESH: f64 = 1000.0 * TOL2;
 
 /// Result of solving the WGS84 inverse geodesic problem between two points.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct GeodesicInverse {
+pub(crate) struct GeodesicInverse {
     /// Geodesic arc length along the WGS84 ellipsoid in metres (`>= 0`).
-    pub distance_m: f64,
+    pub(crate) distance_m: f64,
     /// Initial forward azimuth at point 1 in degrees clockwise from north (`[-180, 180]`).
-    pub azi1_deg: f64,
+    pub(crate) azi1_deg: f64,
     /// Forward azimuth arriving at point 2 in degrees clockwise from north (`[-180, 180]`).
-    pub azi2_deg: f64,
+    pub(crate) azi2_deg: f64,
 }
 
 /// Exact quadrant-reduced `(sin(deg), cos(deg))` so cardinal angles (`0°`, `±90°`, `±180°`)
@@ -471,7 +471,7 @@ fn inverse_start(
 }
 
 /// Solve the WGS84 inverse geodesic problem from `(lon1_deg, lat1_deg)` to `(lon2_deg, lat2_deg)`.
-pub fn geodesic_inverse(
+pub(crate) fn geodesic_inverse(
     lon1_deg: f64,
     lat1_deg: f64,
     lon2_deg: f64,

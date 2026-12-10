@@ -1,20 +1,17 @@
-//! Weighted zonal statistics reducers, radix sort, streaming Welford accumulator,
-//! and pre-rendered grid exact polygon statistics.
+//! Coverage- and area-weighted zonal statistics ([`weighted_stats`], [`zonal_stats`]) and the
+//! streaming accumulator ([`StreamingZonalAcc`]).
 
-use crate::affine::Affine2D;
-pub use crate::band_stats::sort_f32_radix;
 use crate::band_stats::{
-    BandHistogram, BandStats, StatCount, StatScalar, StatsOptions, compute_f32_band_stats,
-    f32_to_sortable_u32, f64_to_sortable_u64, format_category_key, radix_sort_by_u32,
-    sortable_u32_to_f32,
+    BandStats, CategoryStat, GeomMeasure, Histogram, Sample, StatCount, StatScalar, StatsOptions,
+    Weighting,
 };
 use crate::coverage::{
-    COV_EPS, GridProjector, PIXEL_SET_EPS, PixelAreaModel, PlanarParts, ToGrid, ZonalGeomKind,
-    lon_period_px, polygon_total_area_px, polygon_union_area_px, rasterize_line_geodesic_lengths_m,
-    rasterize_lines_and_points_into, snap_near_int, try_rasterize_exact_coverage,
+    AreaModel, COV_EPS, CellAreas, Coverage, CoveredAreas, PIXEL_SET_EPS, snap_near_int,
 };
+use crate::error::{Error, Result};
+use crate::grid::Grid;
 use crate::histogram::{HistDtype, sorted_bin_ranges};
-use crate::polygon::PolygonMask;
+use crate::polygon::{GeomKind, PolygonMask};
 
 /// Ordered finite `f64` wrapper for exact categorical keying (normalizing `-0.0` to `+0.0`).
 #[derive(Debug, Clone, Copy)]
@@ -47,119 +44,93 @@ impl Ord for OrderedF64 {
     }
 }
 
-#[inline(always)]
-fn sortable_u64_to_f64(k: u64) -> f64 {
-    let mask = (((k ^ 0x8000_0000_0000_0000) as i64) >> 63) as u64 | 0x8000_0000_0000_0000;
-    f64::from_bits(k ^ mask)
-}
-
-trait ZonalSample: Copy {
-    type SortKey: Copy + Eq;
-    const HIST_DTYPE: Option<HistDtype>;
-    fn to_f64(self) -> f64;
-    fn to_sort_key(self) -> Self::SortKey;
-    fn sort_key_to_f64(k: Self::SortKey) -> f64;
-    fn sort_keys(keys: &mut [Self::SortKey]);
-    fn sort_cov_vals(items: &mut [(Self::SortKey, f64)]);
-    fn sort_weighted_vals(items: &mut [(Self::SortKey, f64, f64)]);
-}
-
-impl ZonalSample for f32 {
-    type SortKey = u32;
-    const HIST_DTYPE: Option<HistDtype> = None;
-    #[inline(always)]
-    fn to_f64(self) -> f64 {
-        self as f64
-    }
-    #[inline(always)]
-    fn to_sort_key(self) -> u32 {
-        f32_to_sortable_u32(self)
-    }
-    #[inline(always)]
-    fn sort_key_to_f64(k: u32) -> f64 {
-        sortable_u32_to_f32(k) as f64
-    }
-    #[inline]
-    fn sort_keys(keys: &mut [u32]) {
-        radix_sort_by_u32(keys, |&k| k);
-    }
-    #[inline]
-    fn sort_cov_vals(items: &mut [(u32, f64)]) {
-        radix_sort_by_u32(items, |&(k, _)| k);
-    }
-    #[inline]
-    fn sort_weighted_vals(items: &mut [(u32, f64, f64)]) {
-        radix_sort_by_u32(items, |&(k, _, _)| k);
-    }
-}
-
-impl ZonalSample for f64 {
-    type SortKey = u64;
-    const HIST_DTYPE: Option<HistDtype> = Some(HistDtype::Float64);
-    #[inline(always)]
-    fn to_f64(self) -> f64 {
-        self
-    }
-    #[inline(always)]
-    fn to_sort_key(self) -> u64 {
-        f64_to_sortable_u64(self)
-    }
-    #[inline(always)]
-    fn sort_key_to_f64(k: u64) -> f64 {
-        sortable_u64_to_f64(k)
-    }
-    #[inline]
-    fn sort_keys(keys: &mut [u64]) {
-        keys.sort_unstable();
-    }
-    #[inline]
-    fn sort_cov_vals(items: &mut [(u64, f64)]) {
-        items.sort_unstable_by_key(|&(k, _)| k);
-    }
-    #[inline]
-    fn sort_weighted_vals(items: &mut [(u64, f64, f64)]) {
-        items.sort_unstable_by_key(|&(k, _, _)| k);
-    }
-}
-
-/// Borrowed geometry kind and required physical measures for weighted zonal reduction.
-///
-/// Carrying per-cell physical lengths (`line_len_m`) inside [`Self::Line`] makes it impossible
-/// for a caller to omit them and silently publish pixel-space coverage as physical metres.
+/// Ground areas of a polygon zone's cells.
 #[derive(Debug, Clone, Copy)]
-pub enum WeightedGeom<'a> {
-    /// For a clipped polygon, prepare the area model with [`PixelAreaModel::for_polygon`]
-    /// while polygon-only coverage and the projected rings are available.
+pub enum AreaWeights<'a> {
+    /// Full-cell areas; a cell's covered area is `coverage * area`.
+    Cells(&'a CellAreas),
+    /// Covered areas already integrated over each cell (see
+    /// [`crate::ProjectedMask::integrate_area`]).
+    Covered(&'a CoveredAreas),
+}
+
+/// Geometry kind of a zone and the physical measures its weighting needs.
+#[derive(Debug, Clone, Copy)]
+pub enum ZonalWeights<'a> {
+    /// Areal zone weighted by coverage or covered ground area.
     Polygon {
-        /// Per-pixel ground-area model over the window.
-        area_model: &'a PixelAreaModel,
-        /// Exact polygon area in squared pixels (including any part outside the raster), used
-        /// to derive `masked_pixels` / `valid_percent`; `None` when unknown.
+        /// Ground areas over the coverage window.
+        areas: AreaWeights<'a>,
+        /// Polygon area in squared pixels including any part outside the raster (see
+        /// [`crate::ProjectedMask::area_px`]), used for `masked_pixels` and `valid_percent`;
+        /// `None` when unknown.
         total_area_px: Option<f64>,
     },
     /// Linear zone weighted by physical clipped length.
     Line {
-        /// Per-cell physical line lengths in metres (length `win_w * win_h`).
-        line_len_m: &'a [f64],
+        /// Per-cell physical line lengths in metres over the coverage window.
+        length_m: &'a [f64],
     },
     /// Point zone weighted by point count.
     Point,
 }
 
-impl WeightedGeom<'_> {
-    /// The [`ZonalGeomKind`] of this geometry.
+/// Resolved per-cell area lookup.
+#[derive(Clone, Copy)]
+enum AreaLookup<'a> {
+    Cells(&'a AreaModel),
+    Covered(&'a [f64], usize),
+}
+
+impl AreaLookup<'_> {
     #[inline]
-    pub fn kind(&self) -> ZonalGeomKind {
+    fn is_constant(&self) -> bool {
+        matches!(self, Self::Cells(m) if m.is_constant())
+    }
+
+    #[inline]
+    fn constant(&self) -> Option<f64> {
+        self.is_constant().then(|| match self {
+            Self::Cells(m) => m.area_at(0, 0),
+            Self::Covered(..) => 0.0,
+        })
+    }
+
+    /// Covered ground area of cell `(dx, dy)` with coverage `c`.
+    #[inline(always)]
+    fn covered(&self, dx: usize, dy: usize, c: f64) -> f64 {
         match self {
-            Self::Polygon { .. } => ZonalGeomKind::Polygon,
-            Self::Line { .. } => ZonalGeomKind::Line,
-            Self::Point => ZonalGeomKind::Point,
+            Self::Cells(m) => c * m.area_at(dx, dy),
+            Self::Covered(v, w) => v[dy * w + dx],
+        }
+    }
+}
+
+/// Validated [`ZonalWeights`].
+#[derive(Clone, Copy)]
+enum Geom<'a> {
+    Polygon {
+        areas: AreaLookup<'a>,
+        total_area_px: Option<f64>,
+    },
+    Line {
+        line_len_m: &'a [f64],
+    },
+    Point,
+}
+
+impl Geom<'_> {
+    #[inline]
+    fn kind(&self) -> GeomKind {
+        match self {
+            Self::Polygon { .. } => GeomKind::Polygon,
+            Self::Line { .. } => GeomKind::Line,
+            Self::Point => GeomKind::Point,
         }
     }
 
-    /// Total polygon area in squared pixels, for polygon zones that carry one.
     #[inline]
-    pub fn total_poly_area_px(&self) -> Option<f64> {
+    fn total_poly_area_px(&self) -> Option<f64> {
         match self {
             Self::Polygon { total_area_px, .. } => *total_area_px,
             Self::Line { .. } | Self::Point => None,
@@ -167,165 +138,113 @@ impl WeightedGeom<'_> {
     }
 }
 
-/// Owned geometry kind and required physical measures for a prepared zonal window.
-///
-/// Carrying per-cell physical lengths (`line_len_m`) inside [`Self::Line`] guarantees that
-/// prepared line zones always hold physical metre lengths rather than falling back to
-/// pixel-space coverage.
-#[derive(Debug, Clone)]
-pub enum PreparedZonalGeom {
-    /// Areal zone weighted by fractional coverage and ground area.
-    Polygon {
-        /// Per-pixel ground-area model over the window.
-        area_model: PixelAreaModel,
-        /// Exact polygon area in squared pixels (including any part outside the raster), used
-        /// to derive `masked_pixels` / `valid_percent`; `None` when unknown.
-        total_area_px: Option<f64>,
-    },
-    /// Linear zone weighted by physical clipped length.
-    Line {
-        /// Per-cell physical line lengths in metres (length `win_w * win_h`).
-        line_len_m: Vec<f64>,
-    },
-    /// Point zone weighted by point count.
-    Point,
-}
-
-impl PreparedZonalGeom {
-    /// The [`ZonalGeomKind`] of this geometry.
-    #[inline]
-    pub fn kind(&self) -> ZonalGeomKind {
-        self.as_weighted_geom().kind()
-    }
-
-    /// Total polygon area in squared pixels, for polygon zones that carry one.
-    #[inline]
-    pub fn total_poly_area_px(&self) -> Option<f64> {
-        self.as_weighted_geom().total_poly_area_px()
-    }
-
-    /// Borrow as a [`WeightedGeom`] for the weighted reducers.
-    #[inline]
-    pub fn as_weighted_geom(&self) -> WeightedGeom<'_> {
-        match self {
-            Self::Polygon {
-                area_model,
-                total_area_px,
-            } => WeightedGeom::Polygon {
-                area_model,
-                total_area_px: *total_area_px,
-            },
-            Self::Line { line_len_m } => WeightedGeom::Line {
-                line_len_m: line_len_m.as_slice(),
-            },
-            Self::Point => WeightedGeom::Point,
-        }
+fn measure(kind: GeomKind, area_m2: f64, length_m: f64) -> GeomMeasure {
+    match kind {
+        GeomKind::Polygon => GeomMeasure::Polygon {
+            area_m2: Some(area_m2),
+        },
+        GeomKind::Line => GeomMeasure::Line { length_m },
+        GeomKind::Point => GeomMeasure::Point,
     }
 }
 
-/// Geometry, weighting, and statistics configuration for weighted zonal band reducers
-/// ([`compute_weighted_band_stats_with_params`] and [`compute_weighted_f64_band_stats_with_params`]).
+/// Exact weighted zonal statistics of `pixels` (row-major over `cov`'s window).
 ///
-/// Geometry-specific metadata (polygon [`PixelAreaModel`] or line physical lengths in metres) is
-/// carried by [`WeightedGeom`] so a `Line` request can never omit `line_len_m` and silently
-/// publish pixel coverage as metres.
-#[derive(Debug, Clone, Copy)]
-pub struct WeightedStatsParams<'a> {
-    /// Row-major per-pixel coverage weights (`win_w * win_h` long), e.g. from
-    /// [`crate::rasterize_exact_coverage`].
-    pub cov: &'a [f64],
-    /// Window width in pixels.
-    pub win_w: usize,
-    /// Window height in pixels.
-    pub win_h: usize,
-    /// Geometry kind and its physical measures.
-    pub geom: WeightedGeom<'a>,
-    /// Weight by ground area (polygons) or physical length (lines) instead of raw coverage.
-    pub area_weighted: bool,
-    /// Band description copied into the output (omitted when empty).
-    pub description: &'a str,
-    /// Statistics selection and options.
-    pub opts: &'a StatsOptions,
-}
-
-/// Compute weighted zonal statistics for `f32` pixels using a [`WeightedStatsParams`] bundle.
-pub fn compute_typed_weighted_band_stats(
-    pixels: &[f32],
-    params: &WeightedStatsParams<'_>,
-) -> serde_json::Value {
-    compute_weighted_band_stats_inner(pixels, params)
-}
-
-/// Compute weighted zonal statistics for `f64` pixels using a [`WeightedStatsParams`] bundle,
-/// preserving full 64-bit precision for `Int32`/`Uint32`/`Int64`/`Uint64`/`Float64` rasters.
-pub fn compute_typed_weighted_f64_band_stats(
-    pixels: &[f64],
-    params: &WeightedStatsParams<'_>,
-) -> serde_json::Value {
-    compute_weighted_band_stats_inner(pixels, params)
-}
-
-/// Compute weighted zonal statistics for `f32` pixels using a [`WeightedStatsParams`] bundle.
+/// * `count`: sum of cell coverage; `sum`: coverage-weighted sum of valid values.
+/// * `mean`, `std`, `median`, percentiles: weighted by covered ground area (polygons) or
+///   physical length (lines) under [`Weighting::Area`], otherwise by coverage. Equal values share
+///   one midpoint in the weighted quantile CDF.
+/// * `histogram` and `categories`: coverage sums.
+/// * `min`, `max`, `unique`, `majority`, `minority`, `valid_pixels`, `masked_pixels`,
+///   `valid_percent`: over cells with coverage above `1e-6` (see
+///   [`BandStats::residual_pixel_set`]).
 ///
-/// Semantics:
-/// - `count`: sum of pixel coverage fractions (equals true area in pixels).
-/// - `sum`: coverage-weighted sum of valid pixel values (`sum(cov_i * v_i)`).
-/// - `area`: ellipsoidal ground area (m²) of the valid polygon coverage.
-/// - `mean`, `std`, `median`, `percentiles`: weighted by covered ground area or line length
-///   when `area_weighted` is enabled, otherwise by pixel coverage. Equal values share a
-///   single midpoint in the weighted quantile CDF.
-/// - `histogram`: counts weighted by pixel coverage.
-/// - `min`, `max`, `unique`, `majority`, `minority`: over valid pixels with `cov > 0`.
-/// - `valid_pixels`, `masked_pixels`, `valid_percent`: counts of pixels with `cov > 0`.
-pub fn compute_weighted_band_stats_with_params(
-    pixels: &[f32],
-    params: &WeightedStatsParams<'_>,
-) -> serde_json::Value {
-    compute_weighted_band_stats_inner(pixels, params)
-}
-
-/// Compute weighted zonal statistics for `f64` pixels using a [`WeightedStatsParams`] bundle,
-/// preserving full 64-bit precision for `Int32`/`Uint32`/`Int64`/`Uint64`/`Float64` rasters.
-pub fn compute_weighted_f64_band_stats_with_params(
-    pixels: &[f64],
-    params: &WeightedStatsParams<'_>,
-) -> serde_json::Value {
-    compute_weighted_band_stats_inner(pixels, params)
-}
-
-fn compute_weighted_band_stats_inner<T: ZonalSample>(
+/// Fails when `pixels`, line lengths, or area windows do not match the coverage window, or the
+/// histogram request is invalid.
+pub fn weighted_stats<T: Sample>(
     pixels: &[T],
-    params: &WeightedStatsParams<'_>,
-) -> serde_json::Value {
-    let &WeightedStatsParams {
-        cov,
-        win_w,
-        win_h,
-        geom,
-        area_weighted,
-        description,
-        opts,
-    } = params;
-    let total = win_w * win_h;
-    if let WeightedGeom::Line { line_len_m } = geom {
-        assert!(
-            line_len_m.len() >= total,
-            "WeightedGeom::Line requires physical line_len_m of length >= {total}, got {}",
-            line_len_m.len()
-        );
+    cov: &Coverage,
+    weights: ZonalWeights<'_>,
+    opts: &StatsOptions,
+) -> Result<BandStats> {
+    opts.histogram.validate()?;
+    let w = cov.window();
+    let n = cov.as_slice().len();
+    if pixels.len() != n {
+        return Err(Error::LengthMismatch {
+            what: "pixels",
+            expected: n,
+            actual: pixels.len(),
+        });
     }
+    let geom = match weights {
+        ZonalWeights::Polygon {
+            areas,
+            total_area_px,
+        } => {
+            let areas = match areas {
+                AreaWeights::Cells(cells) => {
+                    cells.check_window(w)?;
+                    AreaLookup::Cells(cells.model())
+                }
+                AreaWeights::Covered(covered) => {
+                    if covered.window() != w {
+                        return Err(Error::WindowMismatch {
+                            what: "covered areas",
+                            expected: w,
+                            actual: covered.window(),
+                        });
+                    }
+                    AreaLookup::Covered(covered.as_slice(), w.width)
+                }
+            };
+            Geom::Polygon {
+                areas,
+                total_area_px,
+            }
+        }
+        ZonalWeights::Line { length_m } => {
+            if length_m.len() != n {
+                return Err(Error::LengthMismatch {
+                    what: "line lengths",
+                    expected: n,
+                    actual: length_m.len(),
+                });
+            }
+            Geom::Line {
+                line_len_m: length_m,
+            }
+        }
+        ZonalWeights::Point => Geom::Point,
+    };
+    Ok(weighted_stats_inner(
+        pixels,
+        cov.as_slice(),
+        (w.width, w.height),
+        geom,
+        opts,
+    ))
+}
+
+fn weighted_stats_inner<T: Sample>(
+    pixels: &[T],
+    cov: &[f64],
+    (win_w, win_h): (usize, usize),
+    geom: Geom<'_>,
+    opts: &StatsOptions,
+) -> BandStats {
+    let area_weighted = opts.weighting == Weighting::Area;
+    let total = win_w * win_h;
     let geom_kind = geom.kind();
     let total_geom_area_px = geom.total_poly_area_px();
-    let use_area_w = matches!(geom, WeightedGeom::Polygon { area_model, .. } if area_weighted && !area_model.is_constant());
+    let use_area_w =
+        matches!(geom, Geom::Polygon { areas, .. } if area_weighted && !areas.is_constant());
     let const_poly_area = match geom {
-        WeightedGeom::Polygon { area_model, .. } if area_model.is_constant() => {
-            Some(area_model.area_at(0, 0))
-        }
+        Geom::Polygon { areas, .. } => areas.constant(),
         _ => None,
     };
-    let w_eq_c = !(use_area_w || (geom_kind == ZonalGeomKind::Line && area_weighted));
-    let is_categorical =
-        opts.categorical || opts.categories.as_ref().is_some_and(|c| !c.is_empty());
+    let w_eq_c = !(use_area_w || (geom_kind == GeomKind::Line && area_weighted));
+    let is_categorical = opts.histogram.is_categorical();
 
     let mut valid_pixels = 0usize;
     let mut masked_pixels = 0usize;
@@ -400,14 +319,14 @@ fn compute_weighted_band_stats_inner<T: ZonalSample>(
             }
             let key_k = vs.to_sort_key();
             let cell_area_m2 = match geom {
-                WeightedGeom::Polygon { area_model, .. } if const_poly_area.is_none() => {
+                Geom::Polygon { areas, .. } if const_poly_area.is_none() => {
                     let dy = i / win_w;
                     let dx = i - dy * win_w;
-                    let covered_area = area_model.covered_area_at(dx, dy, c);
+                    let covered_area = areas.covered(dx, dy, c);
                     area_valid_m2 += covered_area;
                     covered_area
                 }
-                WeightedGeom::Line { line_len_m } => {
+                Geom::Line { line_len_m } => {
                     length_valid_m += line_len_m[i];
                     0.0
                 }
@@ -456,17 +375,17 @@ fn compute_weighted_band_stats_inner<T: ZonalSample>(
                 }
                 let mut cell_area_m2 = 0.0_f64;
                 let w = match geom {
-                    WeightedGeom::Polygon { area_model, .. } => {
-                        cell_area_m2 = area_model.covered_area_at(dx, dy, c);
+                    Geom::Polygon { areas, .. } => {
+                        cell_area_m2 = areas.covered(dx, dy, c);
                         area_valid_m2 += cell_area_m2;
                         if use_area_w { cell_area_m2 } else { c }
                     }
-                    WeightedGeom::Line { line_len_m } => {
+                    Geom::Line { line_len_m } => {
                         let lm = line_len_m[i];
                         length_valid_m += lm;
                         if area_weighted { lm } else { c }
                     }
-                    WeightedGeom::Point => c,
+                    Geom::Point => c,
                 };
                 w_total += w;
                 w_sum += w * vf;
@@ -494,22 +413,10 @@ fn compute_weighted_band_stats_inner<T: ZonalSample>(
         let masked_out = total_geom_area_px
             .filter(|&a| a > COV_EPS)
             .unwrap_or(masked_pixels as f64);
-        let dtype = opts.hist_dtype.unwrap_or(HistDtype::Float64);
-        let mut bs = BandStats::empty(
-            StatCount::Float(masked_out),
-            Some(description.to_string()),
-            opts,
-            dtype,
-        );
-        match geom_kind {
-            ZonalGeomKind::Polygon => bs.area = Some(Some(0.0)),
-            ZonalGeomKind::Line => {
-                bs.area = Some(None);
-                bs.length = Some(0.0);
-            }
-            ZonalGeomKind::Point => bs.area = Some(None),
-        }
-        return bs.to_json();
+        let dtype = opts.histogram.dtype().unwrap_or(HistDtype::Float64);
+        let mut bs = BandStats::empty(StatCount::Float(masked_out), opts, dtype);
+        bs.measure = measure(geom_kind, 0.0, 0.0);
+        return bs;
     }
 
     // Center before scaling so even offsets smaller than an ulp of the output
@@ -648,28 +555,20 @@ fn compute_weighted_band_stats_inner<T: ZonalSample>(
     }
 
     let count_out = snap_count(count_cov);
-    let (histogram, categories, category_areas) = if is_categorical {
+    let (histogram, categories) = if is_categorical {
         // T2 + T4: categorical histogram and `categories` always report exact coverage counts
         // summing to `count` (preserving float keys on float rasters), and `category_areas`
         // reports per-class ground area in m² (summing to `area`) for polygons.
-        let mut cat_counts: Vec<f64> = Vec::new();
-        let mut cat_vals: Vec<f64> = Vec::new();
-        let mut cats_obj = serde_json::Map::new();
-        let mut cat_areas_obj = serde_json::Map::new();
+        let mut cats: Vec<CategoryStat> = Vec::new();
         let mut push_cat = |val: f64, cov_c: f64, area_c: f64| {
-            let cc = snap_count(cov_c);
-            let kstr = format_category_key(val);
-            cat_counts.push(cc);
-            cat_vals.push(val);
-            cats_obj.insert(kstr.clone(), serde_json::json!(cc));
-            if geom_kind == ZonalGeomKind::Polygon {
-                cat_areas_obj.insert(kstr, serde_json::json!(area_c));
-            }
+            cats.push(CategoryStat {
+                value: val,
+                count: snap_count(cov_c),
+                area_m2: (geom_kind == GeomKind::Polygon).then_some(area_c),
+            });
         };
-        if let Some(ref cats) = opts.categories
-            && !cats.is_empty()
-        {
-            for &c_val in cats {
+        if let Some(requested) = opts.histogram.categories() {
+            for &c_val in requested {
                 let key = OrderedF64::new(c_val);
                 let (cov_c, area_c) = cat_map.get(&key).copied().unwrap_or((0.0, 0.0));
                 push_cat(key.0, cov_c, area_c);
@@ -679,15 +578,12 @@ fn compute_weighted_band_stats_inner<T: ZonalSample>(
                 push_cat(key.0, cov_c, area_c);
             }
         }
-        (
-            BandHistogram::Categorical(serde_json::json!([cat_counts, cat_vals])),
-            Some(cats_obj),
-            (geom_kind == ZonalGeomKind::Polygon).then_some(cat_areas_obj),
-        )
+        let pairs = cats.iter().map(|c| (c.value, c.count)).collect();
+        (Some(Histogram::Categorical(pairs)), Some(cats))
     } else {
         // T4: numeric histogram always reports coverage counts summing to `count`, in numpy's
         // bins (the values are sorted, so each bin is a run of them).
-        let dtype = opts.hist_dtype.or(T::HIST_DTYPE).unwrap_or_else(|| {
+        let dtype = opts.histogram.dtype().or(T::HIST_DTYPE).unwrap_or_else(|| {
             if all_unit {
                 HistDtype::infer(unit_keys.iter().map(|&k| T::sort_key_to_f64(k) as f32))
             } else if w_eq_c {
@@ -700,8 +596,8 @@ fn compute_weighted_band_stats_inner<T: ZonalSample>(
                 )
             }
         });
-        let edges = opts.histogram_bin_edges(Some((min_v, max_v)), dtype);
-        let histogram = BandHistogram::from_edges(edges, |edges| {
+        let edges = opts.histogram.edges(Some((min_v, max_v)), dtype);
+        let histogram = edges.map(|edges| {
             let value = |k: T::SortKey| T::sort_key_to_f64(k);
             let hist_w: Vec<f64> = if all_unit {
                 sorted_bin_ranges(&unit_keys, &edges, |&k| value(k))
@@ -719,14 +615,12 @@ fn compute_weighted_band_stats_inner<T: ZonalSample>(
                     .map(|r| weighted_vals[r].iter().fold(0.0, |acc, &(_, _, c)| acc + c))
                     .collect()
             };
-            BandHistogram::NumericFloat(hist_w, edges)
+            Histogram::Numeric {
+                counts: hist_w,
+                edges,
+            }
         });
-        (histogram, None, None)
-    };
-    let (area, length) = match geom_kind {
-        ZonalGeomKind::Polygon => (Some(Some(area_valid_m2)), None),
-        ZonalGeomKind::Line => (Some(None), Some(length_valid_m)),
-        ZonalGeomKind::Point => (Some(None), None),
+        (histogram, None)
     };
     BandStats {
         min: Some(StatScalar::F64(min_v)),
@@ -738,7 +632,7 @@ fn compute_weighted_band_stats_inner<T: ZonalSample>(
         median: (w_total > 0.0).then_some(StatScalar::F64(quantiles[0])),
         majority: Some(StatScalar::F64(maj_val)),
         minority: Some(StatScalar::F64(min_val_freq)),
-        unique: StatCount::Float(unique_count as f64),
+        unique: Some(StatCount::Float(unique_count as f64)),
         valid_percent,
         masked_pixels: StatCount::Float(masked_pixels_out),
         valid_pixels: StatCount::Float(valid_pixels as f64),
@@ -749,24 +643,20 @@ fn compute_weighted_band_stats_inner<T: ZonalSample>(
             .collect(),
         histogram,
         categories,
-        category_areas,
-        area,
-        length,
-        description: (!description.is_empty()).then(|| description.to_string()),
+        measure: measure(geom_kind, area_valid_m2, length_valid_m),
+        residual_pixel_set: !use_set_eps,
     }
-    .to_json()
 }
 
 /// Snap near-integer coverage totals while preserving positive subpixel counts.
 #[inline]
-pub fn snap_count(c: f64) -> f64 {
+pub(crate) fn snap_count(c: f64) -> f64 {
     if c < 0.5 { c } else { snap_near_int(c) }
 }
 
-/// Shared CPU+GPU polygon-relative `(valid_percent, masked_pixels)` computation.
-/// Snaps floating-point coverage sum drift (`<= 1e-6 * poly_area`) to `(100.0, 0.0)` when no
-/// pixels were masked so CPU and GPU agree identically on fully-valid polygons.
-pub fn weighted_valid_percent_and_masked(
+/// Polygon-relative `(valid_percent, masked_pixels)`. Snaps floating-point coverage sum drift
+/// (`<= 1e-6 * poly_area`) to `(100.0, 0.0)` when no pixels were masked.
+pub(crate) fn weighted_valid_percent_and_masked(
     count_cov: f64,
     valid_pixels: usize,
     masked_pixels: usize,
@@ -792,530 +682,344 @@ pub fn weighted_valid_percent_and_masked(
     }
 }
 
-/// Lightweight single-pass `f64` streaming zonal statistics accumulator (#797).
-///
-/// Computes exact weighted `min`, `max`, `mean`, `std`, `sum`, `count`, `area`, `valid_pixels`,
-/// `masked_pixels`, and `valid_percent` over pre-computed `(cov, area_model)` weights for one
-/// timestep without per-slice heap allocations or geometry re-rasterization.
-#[derive(Debug, Clone)]
-pub struct StreamingZonalAcc {
-    valid_pixels: usize,
-    masked_pixels: usize,
-    valid_pixels_all: usize,
-    masked_pixels_all: usize,
+/// Per-cell weights pushed into a [`StreamingZonalAcc`]. Every field must be finite and
+/// non-negative.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct CellWeight {
+    /// Coverage of the cell (summed into `count`; weights `sum`).
+    pub cov: f64,
+    /// Statistic weight for `mean` and `std` (zero excludes the value from both).
+    pub weight: f64,
+    /// Covered ground area (m²), summed into the polygon measure.
+    pub area_m2: f64,
+    /// Physical line length (m), summed into the line measure.
+    pub length_m: f64,
+}
+
+impl CellWeight {
+    /// Coverage and statistic weight, with no area or length.
+    pub const fn new(cov: f64, weight: f64) -> Self {
+        Self {
+            cov,
+            weight,
+            area_m2: 0.0,
+            length_m: 0.0,
+        }
+    }
+
+    /// Builder: set the covered ground area.
+    #[must_use]
+    pub const fn with_area_m2(mut self, area_m2: f64) -> Self {
+        self.area_m2 = area_m2;
+        self
+    }
+
+    /// Builder: set the physical line length.
+    #[must_use]
+    pub const fn with_length_m(mut self, length_m: f64) -> Self {
+        self.length_m = length_m;
+        self
+    }
+
+    fn validate(&self) -> Result<()> {
+        for (what, value) in [
+            ("coverage", self.cov),
+            ("weight", self.weight),
+            ("area", self.area_m2),
+            ("length", self.length_m),
+        ] {
+            if !(value.is_finite() && value >= 0.0) {
+                return Err(Error::InvalidMeasure { what, value });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Every statistic of one membership set: a cell either contributes to all of them or to none.
+#[derive(Debug, Clone, Default)]
+struct SetAcc {
+    valid: usize,
+    masked: usize,
     count_cov: f64,
     sum_cov: f64,
-    area_valid_m2: f64,
-    length_valid_m: f64,
+    area_m2: f64,
+    length_m: f64,
     w_total: f64,
     w_anchor: Option<f64>,
     w_mean: f64,
     w_m2: f64,
-    min_v: f64,
-    max_v: f64,
-    min_v_all: f64,
-    max_v_all: f64,
+    min: Option<f64>,
+    max: Option<f64>,
 }
 
-impl Default for StreamingZonalAcc {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl StreamingZonalAcc {
-    /// Create an empty accumulator.
-    pub fn new() -> Self {
-        Self {
-            valid_pixels: 0,
-            masked_pixels: 0,
-            valid_pixels_all: 0,
-            masked_pixels_all: 0,
-            count_cov: 0.0,
-            sum_cov: 0.0,
-            area_valid_m2: 0.0,
-            length_valid_m: 0.0,
-            w_total: 0.0,
-            w_anchor: None,
-            w_mean: 0.0,
-            w_m2: 0.0,
-            min_v: f64::INFINITY,
-            max_v: f64::NEG_INFINITY,
-            min_v_all: f64::INFINITY,
-            max_v_all: f64::NEG_INFINITY,
-        }
-    }
-
-    /// Clear all accumulated state so the accumulator can be reused.
-    #[inline]
-    pub fn reset(&mut self) {
-        self.valid_pixels = 0;
-        self.masked_pixels = 0;
-        self.valid_pixels_all = 0;
-        self.masked_pixels_all = 0;
-        self.count_cov = 0.0;
-        self.sum_cov = 0.0;
-        self.area_valid_m2 = 0.0;
-        self.length_valid_m = 0.0;
-        self.w_total = 0.0;
-        self.w_anchor = None;
-        self.w_mean = 0.0;
-        self.w_m2 = 0.0;
-        self.min_v = f64::INFINITY;
-        self.max_v = f64::NEG_INFINITY;
-        self.min_v_all = f64::INFINITY;
-        self.max_v_all = f64::NEG_INFINITY;
-    }
-
-    /// Record masked (nodata / non-finite) pixels: `all_count` over the whole window and
-    /// `in_set_count` among pixels in the pixel set (coverage above [`PIXEL_SET_EPS`]).
+impl SetAcc {
     #[inline(always)]
-    pub fn push_masked(&mut self, all_count: usize, in_set_count: usize) {
-        self.masked_pixels_all += all_count;
-        self.masked_pixels += in_set_count;
-    }
-
-    /// Push one pixel value `v` with coverage `cov`, statistic weight `weight` and covered ground
-    /// area `area_m2`; `in_pixel_set` marks pixels counted by pixel-set statistics. Non-finite
-    /// values are recorded as masked.
-    #[inline(always)]
-    pub fn push(&mut self, v: f64, cov: f64, weight: f64, area_m2: f64, in_pixel_set: bool) {
-        self.push_with_length(v, cov, weight, area_m2, 0.0, in_pixel_set);
-    }
-
-    /// [`Self::push`] that also accumulates a physical line length `length_m` (metres).
-    #[inline(always)]
-    pub fn push_with_length(
-        &mut self,
-        v: f64,
-        cov: f64,
-        weight: f64,
-        area_m2: f64,
-        length_m: f64,
-        in_pixel_set: bool,
-    ) {
-        if !v.is_finite() {
-            self.masked_pixels_all += 1;
-            if in_pixel_set {
-                self.masked_pixels += 1;
-            }
-            return;
-        }
-        // Non-finite or negative measures contribute nothing, so they cannot poison the sums.
-        let clean = |x: f64| if x.is_finite() && x >= 0.0 { x } else { 0.0 };
-        let (cov, area_m2, length_m) = (clean(cov), clean(area_m2), clean(length_m));
-        self.valid_pixels_all += 1;
-        self.count_cov += cov;
-        self.sum_cov += cov * v;
-        self.area_valid_m2 += area_m2;
-        self.length_valid_m += length_m;
-        if v < self.min_v_all {
-            self.min_v_all = v;
-        }
-        if v > self.max_v_all {
-            self.max_v_all = v;
-        }
-        if in_pixel_set {
-            self.valid_pixels += 1;
-            if v < self.min_v {
-                self.min_v = v;
-            }
-            if v > self.max_v {
-                self.max_v = v;
-            }
-        }
-        if weight.is_finite() && weight > 0.0 {
+    fn push(&mut self, v: f64, w: CellWeight) {
+        self.valid += 1;
+        self.count_cov += w.cov;
+        self.sum_cov += w.cov * v;
+        self.area_m2 += w.area_m2;
+        self.length_m += w.length_m;
+        self.min = Some(self.min.map_or(v, |m| m.min(v)));
+        self.max = Some(self.max.map_or(v, |m| m.max(v)));
+        if w.weight > 0.0 {
             let anchor = *self.w_anchor.get_or_insert(v);
             let u = v - anchor;
-            let new_w = self.w_total + weight;
+            let new_w = self.w_total + w.weight;
             let delta = u - self.w_mean;
-            self.w_mean += (weight / new_w) * delta;
-            self.w_m2 += weight * delta * (u - self.w_mean);
+            self.w_mean += (w.weight / new_w) * delta;
+            self.w_m2 += w.weight * delta * (u - self.w_mean);
             self.w_total = new_w;
         }
     }
+}
 
-    /// Finish into the zonal statistics JSON object (`min`, `max`, `mean`, `count`, `sum`,
-    /// `std`, `valid_percent`, `masked_pixels`, `valid_pixels` and geometry measures).
-    /// `total_geom_area_px` is the zone's full polygon area used for `masked_pixels` when no
-    /// pixel is valid; `description` is copied in when non-empty.
-    pub fn finalize_json(
-        &self,
-        geom_kind: ZonalGeomKind,
-        total_geom_area_px: Option<f64>,
-        description: &str,
-    ) -> serde_json::Value {
-        let mut valid_pixels = self.valid_pixels;
-        let mut masked_pixels = self.masked_pixels;
-        let mut min_v = self.min_v;
-        let mut max_v = self.max_v;
-        if valid_pixels == 0 {
-            valid_pixels = self.valid_pixels_all;
-            masked_pixels = self.masked_pixels_all;
-            min_v = self.min_v_all;
-            max_v = self.max_v_all;
+/// Single-pass streaming zonal statistics over precomputed per-cell weights, e.g. one timestep
+/// of a datacube, without per-slice allocation or re-rasterization.
+///
+/// Cells pushed with `in_pixel_set` (coverage above the pixel-set threshold) form the result;
+/// when there are none, the result falls back to all pushed cells and says so in
+/// [`BandStats::residual_pixel_set`]. Within the chosen set, `min`, `max`, `count`, `sum`, the
+/// weighted moments and the measures all cover the same cells, so `mean` always lies in
+/// `[min, max]`.
+///
+/// ```
+/// use exactcover::{CellWeight, GeomKind, StreamingZonalAcc};
+/// let mut acc = StreamingZonalAcc::new(GeomKind::Point);
+/// acc.push(1.0, CellWeight::new(1.0, 1.0), true).unwrap();
+/// acc.push(3.0, CellWeight::new(1.0, 1.0), true).unwrap();
+/// assert!(acc.push(2.0, CellWeight::new(1.0, f64::INFINITY), true).is_err());
+/// assert_eq!(acc.finish(None).mean, Some(2.0));
+/// ```
+#[derive(Debug, Clone)]
+pub struct StreamingZonalAcc {
+    kind: GeomKind,
+    strict: SetAcc,
+    all: SetAcc,
+}
+
+impl StreamingZonalAcc {
+    /// Empty accumulator for a zone of `kind`.
+    pub fn new(kind: GeomKind) -> Self {
+        Self {
+            kind,
+            strict: SetAcc::default(),
+            all: SetAcc::default(),
         }
-        let mut obj = serde_json::Map::new();
-        if valid_pixels == 0 || self.w_total <= 0.0 {
-            let masked_out = total_geom_area_px
-                .filter(|&a| a > COV_EPS)
-                .unwrap_or(masked_pixels as f64);
-            obj.insert("min".into(), serde_json::Value::Null);
-            obj.insert("max".into(), serde_json::Value::Null);
-            obj.insert("mean".into(), serde_json::Value::Null);
-            obj.insert("count".into(), serde_json::json!(0));
-            obj.insert("sum".into(), serde_json::json!(0.0));
-            obj.insert("std".into(), serde_json::Value::Null);
-            obj.insert("valid_percent".into(), serde_json::json!(0.0));
-            obj.insert("masked_pixels".into(), serde_json::json!(masked_out));
-            obj.insert("valid_pixels".into(), serde_json::json!(0));
-            match geom_kind {
-                ZonalGeomKind::Polygon => {
-                    obj.insert("area".into(), serde_json::json!(0.0));
-                }
-                ZonalGeomKind::Line => {
-                    obj.insert("area".into(), serde_json::Value::Null);
-                    obj.insert("length".into(), serde_json::json!(0.0));
-                }
-                ZonalGeomKind::Point => {
-                    obj.insert("area".into(), serde_json::Value::Null);
-                }
-            }
-        } else {
-            let std = (self.w_m2 / self.w_total).max(0.0).sqrt();
-            let (valid_percent, masked_pixels_out) = weighted_valid_percent_and_masked(
-                self.count_cov,
-                valid_pixels,
-                masked_pixels,
-                total_geom_area_px,
-            );
-            let count_out = snap_count(self.count_cov);
-            let mean = self.w_anchor.unwrap_or(0.0) + self.w_mean;
-            obj.insert("min".into(), serde_json::json!(min_v));
-            obj.insert("max".into(), serde_json::json!(max_v));
-            obj.insert("mean".into(), serde_json::json!(mean));
-            obj.insert("count".into(), serde_json::json!(count_out));
-            obj.insert("sum".into(), serde_json::json!(self.sum_cov));
-            obj.insert("std".into(), serde_json::json!(std));
-            obj.insert("valid_percent".into(), serde_json::json!(valid_percent));
-            obj.insert("masked_pixels".into(), serde_json::json!(masked_pixels_out));
-            obj.insert(
-                "valid_pixels".into(),
-                serde_json::json!(valid_pixels as f64),
-            );
-            match geom_kind {
-                ZonalGeomKind::Polygon => {
-                    obj.insert("area".into(), serde_json::json!(self.area_valid_m2));
-                }
-                ZonalGeomKind::Line => {
-                    obj.insert("area".into(), serde_json::Value::Null);
-                    obj.insert("length".into(), serde_json::json!(self.length_valid_m));
-                }
-                ZonalGeomKind::Point => {
-                    obj.insert("area".into(), serde_json::Value::Null);
-                }
-            }
-        }
-        if !description.is_empty() {
-            obj.insert("description".into(), serde_json::json!(description));
-        }
-        serde_json::Value::Object(obj)
     }
-}
 
-/// Evaluation grid for [`compute_exact_grid_polygon_stats_with`]: a north-up window covering
-/// `bbox = [min_x, min_y, max_x, max_y]` in the grid's own coordinate system, `win_w × win_h`
-/// pixels.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ExactGridSpec {
-    /// Grid extent `[min_x, min_y, max_x, max_y]` in grid coordinates.
-    pub bbox: [f64; 4],
-    /// Window width in pixels.
-    pub win_w: usize,
-    /// Window height in pixels.
-    pub win_h: usize,
-    /// `true` when grid `x` is longitude in degrees, enabling antimeridian (`±360°`) wrapping.
-    pub geographic: bool,
-}
+    /// The zone's geometry kind.
+    #[inline]
+    pub fn kind(&self) -> GeomKind {
+        self.kind
+    }
 
-/// How an exact-grid evaluation relates masks and pixel area to the grid.
-enum GridGeo<'a> {
-    /// WGS84 degrees: mask coordinates are already grid coordinates; exact authalic band areas.
-    Wgs84,
-    /// Arbitrary grid: `lonlat_to_grid` maps mask lon/lat into the grid; `grid_to_lonlat` back.
-    Mapped {
-        lonlat_to_grid: &'a dyn Fn(f64, f64) -> Option<(f64, f64)>,
-        grid_to_lonlat: &'a dyn Fn(f64, f64) -> (f64, f64),
-    },
-}
+    /// Clear all accumulated state, keeping the geometry kind.
+    #[inline]
+    pub fn reset(&mut self) {
+        self.strict = SetAcc::default();
+        self.all = SetAcc::default();
+    }
 
-/// Compute exact analytical coverage-weighted & ellipsoidal-area-weighted zonal statistics
-/// over pre-rendered band planes on a WGS84 geographic grid covering `wgs_bbox`.
-///
-/// Each `planes` entry is `(key, description, pixels)` with `pixels.len() == win_w * win_h`.
-/// Polygon statistics retain fractional coverage weights, ellipsoidal `area` / `category_areas`,
-/// and polygon-relative `valid_percent` / `masked_pixels`.
-///
-/// ```
-/// use exactcover::{PolygonMask, StatsOptions, compute_exact_grid_polygon_stats};
-/// let (pm, _) = PolygonMask::from_geojson(&serde_json::json!({
-///     "type": "Polygon",
-///     "coordinates": [[[0.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0], [0.0, 0.0]]]
-/// })).unwrap();
-/// let band = vec![1.0_f32; 16];
-/// let out = compute_exact_grid_polygon_stats(
-///     &[("b1", "band 1", &band[..])], [0.0, 0.0, 4.0, 4.0], 4, 4, &pm, &StatsOptions::default(),
-/// ).unwrap();
-/// assert_eq!(out["b1"]["count"], 4.0);
-/// ```
-pub fn compute_exact_grid_polygon_stats(
-    planes: &[(&str, &str, &[f32])],
-    wgs_bbox: [f64; 4],
-    win_w: usize,
-    win_h: usize,
-    pm: &PolygonMask,
-    opts: &StatsOptions,
-) -> Result<serde_json::Value, crate::Error> {
-    let grid = ExactGridSpec {
-        bbox: wgs_bbox,
-        win_w,
-        win_h,
-        geographic: true,
-    };
-    exact_grid_polygon_stats_with(
-        planes,
-        grid,
-        GridGeo::Wgs84,
-        pm,
-        opts,
-        compute_typed_weighted_band_stats,
-    )
-}
+    /// Record masked (nodata / non-finite) cells: `all` over the whole window, `in_set` of them
+    /// in the pixel set.
+    #[inline]
+    pub fn push_masked(&mut self, all: usize, in_set: usize) {
+        self.all.masked += all;
+        self.strict.masked += in_set;
+    }
 
-/// [`compute_exact_grid_polygon_stats`] for `f64` band planes, preserving full precision for
-/// wide integer (`int32`, `uint32`, `int64`, `uint64`) and `float64` rasters.
-pub fn compute_exact_grid_polygon_stats_f64(
-    planes: &[(&str, &str, &[f64])],
-    wgs_bbox: [f64; 4],
-    win_w: usize,
-    win_h: usize,
-    pm: &PolygonMask,
-    opts: &StatsOptions,
-) -> Result<serde_json::Value, crate::Error> {
-    let grid = ExactGridSpec {
-        bbox: wgs_bbox,
-        win_w,
-        win_h,
-        geographic: true,
-    };
-    exact_grid_polygon_stats_with(
-        planes,
-        grid,
-        GridGeo::Wgs84,
-        pm,
-        opts,
-        compute_typed_weighted_f64_band_stats,
-    )
-}
-
-/// [`compute_exact_grid_polygon_stats`] on an arbitrary grid (e.g. a UTM window) described by
-/// `grid`. `lonlat_to_grid` maps the mask's WGS84 `(lon, lat)` into grid coordinates and
-/// `grid_to_lonlat` maps grid coordinates back to `(lon, lat)` for physical area / length.
-pub fn compute_exact_grid_polygon_stats_with(
-    planes: &[(&str, &str, &[f32])],
-    grid: ExactGridSpec,
-    pm: &PolygonMask,
-    opts: &StatsOptions,
-    lonlat_to_grid: impl Fn(f64, f64) -> Option<(f64, f64)>,
-    grid_to_lonlat: impl Fn(f64, f64) -> (f64, f64),
-) -> Result<serde_json::Value, crate::Error> {
-    let geo = GridGeo::Mapped {
-        lonlat_to_grid: &lonlat_to_grid,
-        grid_to_lonlat: &grid_to_lonlat,
-    };
-    exact_grid_polygon_stats_with(
-        planes,
-        grid,
-        geo,
-        pm,
-        opts,
-        compute_typed_weighted_band_stats,
-    )
-}
-
-/// `f64` twin of [`compute_exact_grid_polygon_stats_with`].
-pub fn compute_exact_grid_polygon_stats_with_f64(
-    planes: &[(&str, &str, &[f64])],
-    grid: ExactGridSpec,
-    pm: &PolygonMask,
-    opts: &StatsOptions,
-    lonlat_to_grid: impl Fn(f64, f64) -> Option<(f64, f64)>,
-    grid_to_lonlat: impl Fn(f64, f64) -> (f64, f64),
-) -> Result<serde_json::Value, crate::Error> {
-    let geo = GridGeo::Mapped {
-        lonlat_to_grid: &lonlat_to_grid,
-        grid_to_lonlat: &grid_to_lonlat,
-    };
-    exact_grid_polygon_stats_with(
-        planes,
-        grid,
-        geo,
-        pm,
-        opts,
-        compute_typed_weighted_f64_band_stats,
-    )
-}
-
-fn exact_grid_polygon_stats_with<T>(
-    planes: &[(&str, &str, &[T])],
-    grid: ExactGridSpec,
-    geo: GridGeo<'_>,
-    pm: &PolygonMask,
-    opts: &StatsOptions,
-    eval_plane: impl Fn(&[T], &WeightedStatsParams<'_>) -> serde_json::Value,
-) -> Result<serde_json::Value, crate::Error> {
-    let ExactGridSpec {
-        bbox: grid_bbox,
-        win_w,
-        win_h,
-        geographic,
-    } = grid;
-    let geom_kind = if !pm.polygons.is_empty() {
-        ZonalGeomKind::Polygon
-    } else if !pm.lines.is_empty() {
-        ZonalGeomKind::Line
-    } else {
-        ZonalGeomKind::Point
-    };
-    let p2c = Affine2D::from_bbox(grid_bbox, win_w, win_h);
-    let to_grid: ToGrid<'_> = match &geo {
-        GridGeo::Wgs84 => None,
-        GridGeo::Mapped { lonlat_to_grid, .. } => Some(*lonlat_to_grid),
-    };
-    let Ok(proj) = GridProjector::from_affine(p2c, win_w, win_h, geographic, to_grid) else {
-        let mut out = serde_json::Map::new();
-        for &(key, desc, _) in planes {
-            out.insert(key.to_string(), compute_f32_band_stats(&[], desc, opts));
+    /// Push one cell value with its weights. A non-finite `v` counts as masked. Fails (without
+    /// recording anything) when a weight is negative or non-finite.
+    #[inline]
+    pub fn push(&mut self, v: f64, w: CellWeight, in_pixel_set: bool) -> Result<()> {
+        w.validate()?;
+        if !v.is_finite() {
+            self.push_masked(1, usize::from(in_pixel_set));
+            return Ok(());
         }
-        return Ok(serde_json::Value::Object(out));
-    };
-    let mut polys_px: Vec<Vec<Vec<(f64, f64)>>> = Vec::with_capacity(pm.polygons.len());
-    let mut total_poly_area_px_val = 0.0_f64;
-    let mut planar = PlanarParts::new(pm.polygons.len(), lon_period_px(&p2c, proj.is_geo));
-    for poly in &pm.polygons {
-        let targets: Vec<Vec<(f64, f64)>> =
-            poly.iter().map(|r| proj.densify_target(r, true)).collect();
-        let shifts = targets
-            .first()
-            .map(|outer| proj.lon_shifts(outer))
-            .unwrap_or_else(|| vec![0.0]);
-        let project = |shift: f64| -> Vec<Vec<(f64, f64)>> {
-            targets
-                .iter()
-                .map(|t| proj.project_to_pixels(t, shift, true))
-                .collect()
+        self.all.push(v, w);
+        if in_pixel_set {
+            self.strict.push(v, w);
+        }
+        Ok(())
+    }
+
+    /// The statistics so far. `total_geom_area_px` is the zone's full polygon area in squared
+    /// pixels, for `masked_pixels` / `valid_percent`. Histogram, quantiles and distinct-value
+    /// statistics are not tracked and stay empty.
+    pub fn finish(&self, total_geom_area_px: Option<f64>) -> BandStats {
+        let residual = self.strict.valid == 0;
+        let set = if residual { &self.all } else { &self.strict };
+        let mut stats = BandStats {
+            min: None,
+            max: None,
+            mean: None,
+            count: StatCount::Int(0),
+            sum: 0.0,
+            std: None,
+            median: None,
+            majority: None,
+            minority: None,
+            unique: None,
+            valid_percent: 0.0,
+            masked_pixels: StatCount::Float(0.0),
+            valid_pixels: StatCount::Int(0),
+            percentiles: Vec::new(),
+            histogram: None,
+            categories: None,
+            measure: measure(self.kind, 0.0, 0.0),
+            residual_pixel_set: residual && set.valid > 0,
         };
-        let copies: Vec<_> = shifts.iter().map(|&shift| project(shift)).collect();
-        if let Some(first) = copies.first() {
-            total_poly_area_px_val += polygon_total_area_px(std::slice::from_ref(first));
+        if set.valid == 0 || set.w_total <= 0.0 {
+            stats.masked_pixels = StatCount::Float(
+                total_geom_area_px
+                    .filter(|&a| a > COV_EPS)
+                    .unwrap_or(set.masked as f64),
+            );
+            return stats;
         }
-        planar.add(&shifts, &copies, project);
-        polys_px.extend(copies);
+        let (valid_percent, masked_out) = weighted_valid_percent_and_masked(
+            set.count_cov,
+            set.valid,
+            set.masked,
+            total_geom_area_px,
+        );
+        stats.min = set.min.map(StatScalar::F64);
+        stats.max = set.max.map(StatScalar::F64);
+        stats.mean = Some(set.w_anchor.unwrap_or(0.0) + set.w_mean);
+        stats.count = StatCount::Float(snap_count(set.count_cov));
+        stats.sum = set.sum_cov;
+        stats.std = Some((set.w_m2 / set.w_total).max(0.0).sqrt());
+        stats.valid_percent = valid_percent;
+        stats.masked_pixels = StatCount::Float(masked_out);
+        stats.valid_pixels = StatCount::Float(set.valid as f64);
+        stats.measure = measure(self.kind, set.area_m2, set.length_m);
+        stats
     }
-    let mut lines_px: Vec<Vec<(f64, f64)>> = Vec::with_capacity(pm.lines.len());
-    for line in &pm.lines {
-        lines_px.extend(proj.project_shifted(line, false));
-    }
-    let mut pts_px: Vec<(f64, f64)> = Vec::with_capacity(pm.points.len());
-    for &(lo, la) in &pm.points {
-        pts_px.push(proj.point_to_pixel(lo, la).unwrap_or((f64::NAN, f64::NAN)));
-    }
+}
 
-    let grid_to_lonlat = |x: f64, y: f64| -> (f64, f64) {
-        match &geo {
-            GridGeo::Wgs84 => (x, y),
-            GridGeo::Mapped { grid_to_lonlat, .. } => grid_to_lonlat(x, y),
+/// One band of a [`zonal_stats`] request: a row-major plane covering the whole grid.
+#[derive(Debug, Clone, Copy)]
+pub struct Band<'a, T> {
+    /// Caller's name for the band (for bookkeeping; results come back in band order).
+    pub name: &'a str,
+    /// Row-major samples, `width * height` of the grid; non-finite values are masked.
+    pub data: &'a [T],
+}
+
+/// Coordinate mappings between a zone mask's WGS84 `(lon, lat)` and a projected grid.
+#[derive(Clone, Copy)]
+pub struct CrsMapping<'a> {
+    /// Mask `(lon, lat)` to grid coordinates; `None` marks an unmappable vertex.
+    pub lonlat_to_grid: &'a dyn Fn(f64, f64) -> Option<(f64, f64)>,
+    /// Grid coordinates to `(lon, lat)` degrees, for ground area and geodesic length.
+    pub grid_to_lonlat: &'a dyn Fn(f64, f64) -> (f64, f64),
+}
+
+impl std::fmt::Debug for CrsMapping<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CrsMapping").finish_non_exhaustive()
+    }
+}
+
+/// Exact zonal statistics of `bands` (each covering the whole `grid`) inside `mask`.
+///
+/// Without a [`CrsMapping`] the mask is taken to be in the grid's coordinates: on a geographic
+/// grid, ground areas are exact WGS84 authalic cell areas and line lengths geodesic; on a planar
+/// grid, grid units are treated as metres of an equal-area plane. With a mapping, the mask is
+/// projected through `lonlat_to_grid` (densifying curved edges) and areas and lengths are
+/// measured on the ellipsoid through `grid_to_lonlat`.
+///
+/// ```
+/// use exactcover::{Band, Grid, GridKind, PolygonMask, StatsOptions, ZoneGeometry, zonal_stats};
+/// let grid = Grid::from_bbox([0.0, 0.0, 4.0, 4.0], 4, 4, GridKind::Geographic).unwrap();
+/// let square = ZoneGeometry::Polygon(vec![vec![[0.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0]]]);
+/// let mask = PolygonMask::from_geometry(&square).unwrap();
+/// let band: Vec<f32> = (0..16).map(|i| i as f32).collect();
+/// let stats = zonal_stats(
+///     &grid, &mask, &[Band { name: "b1", data: &band }], &StatsOptions::default(), None,
+/// ).unwrap();
+/// assert_eq!(stats[0].count.as_f64(), 4.0);
+/// ```
+pub fn zonal_stats<T: Sample>(
+    grid: &Grid,
+    mask: &PolygonMask,
+    bands: &[Band<'_, T>],
+    opts: &StatsOptions,
+    crs: Option<CrsMapping<'_>>,
+) -> Result<Vec<BandStats>> {
+    opts.histogram.validate()?;
+    let full = grid.window();
+    let n = full.cells().ok_or(Error::WindowTooLarge {
+        width: full.width,
+        height: full.height,
+        max_cells: usize::MAX,
+    })?;
+    for band in bands {
+        if band.data.len() != n {
+            return Err(Error::LengthMismatch {
+                what: "band",
+                expected: n,
+                actual: band.data.len(),
+            });
         }
+    }
+    let projected = match crs {
+        Some(m) => mask.project_with(grid, m.lonlat_to_grid)?,
+        None => mask.project(grid)?,
     };
-    let mut cov = try_rasterize_exact_coverage(&polys_px, &[], &[], 0, 0, win_w, win_h)?;
-    let geom = match geom_kind {
-        ZonalGeomKind::Polygon => {
-            let base = match geo {
-                GridGeo::Wgs84 => PixelAreaModel::geographic(&p2c, 0, 0, win_w, win_h),
-                GridGeo::Mapped { .. } => {
-                    PixelAreaModel::from_mapping(&p2c, 0, 0, win_w, win_h, grid_to_lonlat)
-                }
+    let mut cov = projected.polygon_coverage_in(full, Coverage::DEFAULT_MAX_CELLS)?;
+    let t = grid.affine();
+    let to_lonlat = crs.map(|m| m.grid_to_lonlat);
+    let covered;
+    let cells;
+    let line_len_m;
+    let weights = match projected.kind() {
+        Some(GeomKind::Polygon) => {
+            let planar = to_lonlat.is_none() && !grid.is_geographic();
+            cells = match to_lonlat {
+                Some(f) => CellAreas::from_mapping(grid, full, f),
+                None if planar => CellAreas::equal_area(grid, 1.0)?,
+                None => CellAreas::geographic(grid, full),
             };
-            let area_model = base.for_polygon(
-                &polys_px,
-                &cov,
-                [0, 0],
-                win_w,
-                !lines_px.is_empty() || !pts_px.is_empty(),
-                |x, y| {
-                    let (sx, sy) = p2c.forward(x, y);
-                    grid_to_lonlat(sx, sy)
-                },
-            )?;
-            let total_area_px = Some(polygon_union_area_px(
-                &planar.polys_px,
-                total_poly_area_px_val,
-                planar.lon_period_px,
-                planar.coverage_matches().then_some(&cov[..]),
-                0,
-                0,
-                win_w,
-                win_h,
-            ));
-            PreparedZonalGeom::Polygon {
-                area_model,
+            let px_to_lonlat = |x: f64, y: f64| {
+                let (gx, gy) = t.forward(x, y);
+                to_lonlat.map_or((gx, gy), |f| f(gx, gy))
+            };
+            covered = projected.covered_values(&cells, &cov, false, !planar, &px_to_lonlat)?;
+            let total_area_px = Some(projected.union_area_px(Some(&cov)));
+            let areas = match &covered {
+                Some(values) => AreaLookup::Covered(values, full.width),
+                None => AreaLookup::Cells(cells.model()),
+            };
+            Geom::Polygon {
+                areas,
                 total_area_px,
             }
         }
-        ZonalGeomKind::Line => {
-            let line_len_m = rasterize_line_geodesic_lengths_m(
-                &lines_px,
-                &p2c,
-                0,
-                0,
-                win_w,
-                win_h,
-                grid_to_lonlat,
-            )?;
-            PreparedZonalGeom::Line { line_len_m }
+        Some(GeomKind::Line) => {
+            line_len_m = projected.line_lengths_in(full, to_lonlat)?;
+            Geom::Line {
+                line_len_m: &line_len_m,
+            }
         }
-        ZonalGeomKind::Point => PreparedZonalGeom::Point,
+        Some(GeomKind::Point) | None => Geom::Point,
     };
-
-    rasterize_lines_and_points_into(
-        &lines_px,
-        &pts_px,
-        !polys_px.is_empty(),
-        0,
-        0,
-        win_w,
-        win_h,
-        &mut cov,
-    );
-    let mut out = serde_json::Map::new();
-    for &(key, desc, plane) in planes {
-        out.insert(
-            key.to_string(),
-            eval_plane(
-                plane,
-                &WeightedStatsParams {
-                    cov: &cov,
-                    win_w,
-                    win_h,
-                    geom: geom.as_weighted_geom(),
-                    area_weighted: opts.area_weighted,
-                    description: desc,
-                    opts,
-                },
-            ),
-        );
-    }
-    Ok(serde_json::Value::Object(out))
+    projected.add_lines_and_points(&mut cov);
+    Ok(bands
+        .iter()
+        .map(|band| {
+            weighted_stats_inner(
+                band.data,
+                cov.as_slice(),
+                (full.width, full.height),
+                weights,
+                opts,
+            )
+        })
+        .collect())
 }
 
 #[cfg(test)]

@@ -1,8 +1,8 @@
 //! Physical area of polygon interiors clipped to pixel cells.
 
 use crate::clip::sutherland_hodgman_clip_ring;
-use crate::coverage::{COV_EPS, PixelAreaModel, wgs84_authalic_q};
-use crate::error::Error;
+use crate::coverage::{AreaModel, COV_EPS, wgs84_authalic_q};
+use crate::error::{Error, Result};
 use crate::geodesic::WGS84_B;
 
 type Pt = [f64; 2];
@@ -60,91 +60,78 @@ fn ground_area(ring: &[Pt], to_lonlat: &impl Fn(f64, f64) -> (f64, f64)) -> f64 
     0.5 * WGS84_B.powi(2) * integral.to_radians().abs()
 }
 
-impl PixelAreaModel {
-    /// Integrate a full pixel through the same nonlinear mapping as a clipped polygon cell.
-    pub fn mapped_cell_area(x: f64, y: f64, to_lonlat: &impl Fn(f64, f64) -> (f64, f64)) -> f64 {
-        ground_area(
-            &[[x, y], [x + 1.0, y], [x + 1.0, y + 1.0], [x, y + 1.0]],
-            to_lonlat,
-        )
+/// Ground area of the polygon interior inside each cell, from polygon-only `coverage` over a
+/// row-major window of `width` columns whose upper-left pixel is `origin`. Full cells reuse
+/// `model`'s area; only partly covered cells are clipped and integrated through `to_lonlat`
+/// (pixel coordinates to `(lon, lat)` degrees). Returns `None` when no cell is partly covered
+/// and `mixed` is unset, so full-cell areas times coverage are already exact.
+pub(crate) fn covered_areas(
+    model: &AreaModel,
+    polygons: &[Vec<Vec<(f64, f64)>>],
+    coverage: &[f64],
+    origin: [usize; 2],
+    width: usize,
+    mixed: bool,
+    to_lonlat: &dyn Fn(f64, f64) -> (f64, f64),
+) -> Result<Option<Vec<f64>>> {
+    if coverage.is_empty() {
+        return Ok(Some(Vec::new()));
     }
-
-    /// Prepare physical weights from polygon-only coverage before adding lines and points.
-    /// Full cells reuse their cached ground area. Only boundary cells require clipping.
-    /// `origin` is the pixel-space upper left of the row-major coverage window. Set
-    /// `mixed` when line or point contributions will subsequently be added to coverage.
-    pub fn for_polygon(
-        self,
-        polygons: &[Vec<Vec<(f64, f64)>>],
-        coverage: &[f64],
-        origin: [usize; 2],
-        width: usize,
-        mixed: bool,
-        to_lonlat: impl Fn(f64, f64) -> (f64, f64),
-    ) -> Result<Self, Error> {
-        if coverage.is_empty() {
-            return Ok(self);
-        }
-        if width == 0 || !coverage.len().is_multiple_of(width) {
-            return Err(Error::BadRequest(
-                "invalid polygon coverage window width".into(),
-            ));
-        }
-        let partial = |c: f64| c > COV_EPS && c < 1.0;
-        let has_boundary = coverage.iter().any(|&c| partial(c));
-        if !mixed && !has_boundary {
-            return Ok(self);
-        }
-        let mut vals: Vec<_> = coverage
-            .iter()
-            .enumerate()
-            .map(|(i, &c)| {
-                if c == 1.0 {
-                    self.area_at(i % width, i / width)
-                } else {
-                    0.0
-                }
-            })
-            .collect();
-        if has_boundary {
-            let [x, y] = origin;
-            let bounds = [x, y, x + width, y + coverage.len() / width];
-            for poly in polygons {
-                for (i, ring) in poly.iter().enumerate() {
-                    let ring: Vec<_> = ring
-                        .iter()
-                        .filter(|(x, y)| x.is_finite() && y.is_finite())
-                        .map(|&(x, y)| [x, y])
-                        .collect();
-                    visit_boundary(
-                        &ring,
-                        bounds,
-                        &|x0, y0, x1, y1| {
-                            (y0..y1).any(|r| {
-                                let off = (r - y) * width;
-                                coverage[off + x0 - x..off + x1 - x]
-                                    .iter()
-                                    .any(|&c| partial(c))
-                            })
-                        },
-                        &mut |c, r, clipped| {
-                            let area = ground_area(clipped, &to_lonlat);
-                            vals[(r - y) * width + c - x] += if i == 0 { area } else { -area };
-                        },
-                    );
-                }
+    if width == 0 || !coverage.len().is_multiple_of(width) {
+        return Err(Error::invalid("invalid polygon coverage window width"));
+    }
+    let partial = |c: f64| c > COV_EPS && c < 1.0;
+    let has_boundary = coverage.iter().any(|&c| partial(c));
+    if !mixed && !has_boundary {
+        return Ok(None);
+    }
+    let mut vals: Vec<_> = coverage
+        .iter()
+        .enumerate()
+        .map(|(i, &c)| {
+            if c == 1.0 {
+                model.area_at(i % width, i / width)
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    if has_boundary {
+        let [x, y] = origin;
+        let bounds = [x, y, x + width, y + coverage.len() / width];
+        for poly in polygons {
+            for (i, ring) in poly.iter().enumerate() {
+                let ring: Vec<_> = ring
+                    .iter()
+                    .filter(|(x, y)| x.is_finite() && y.is_finite())
+                    .map(|&(x, y)| [x, y])
+                    .collect();
+                visit_boundary(
+                    &ring,
+                    bounds,
+                    &|x0, y0, x1, y1| {
+                        (y0..y1).any(|r| {
+                            let off = (r - y) * width;
+                            coverage[off + x0 - x..off + x1 - x]
+                                .iter()
+                                .any(|&c| partial(c))
+                        })
+                    },
+                    &mut |c, r, clipped| {
+                        let area = ground_area(clipped, &to_lonlat);
+                        vals[(r - y) * width + c - x] += if i == 0 { area } else { -area };
+                    },
+                );
             }
         }
-        for area in &mut vals {
-            if !area.is_finite() {
-                return Err(Error::InvalidGeometry(
-                    "non-finite covered polygon area".into(),
-                ));
-            }
-            *area = area.max(0.0);
-        }
-        Ok(Self::Covered { vals, win_w: width })
     }
+    for area in &mut vals {
+        if !area.is_finite() {
+            return Err(Error::geometry("non-finite covered polygon area"));
+        }
+        *area = area.max(0.0);
+    }
+    Ok(Some(vals))
 }
 
 // Partition the window along grid lines, passing only the surviving ring fragments

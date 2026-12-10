@@ -1,50 +1,526 @@
-#![warn(missing_docs)]
+//! Per-band statistics: typed results ([`BandStats`]), request options ([`StatsOptions`]), the
+//! dense / tile accumulator ([`BandStatsAcc`]) and the sealed sample trait ([`Sample`]).
 
-//! Per-band statistics accumulators, histogram builders, and TiTiler `BandStats` serialization.
+use std::num::NonZeroUsize;
 
 use crate::band_data::{BandData, SampleType};
-use crate::error::Error;
+use crate::error::{Error, Result};
 use crate::histogram::{AscendingBins, HistDtype, bin_of, sorted_bin_ranges};
 
-/// Value scaling and nodata-override parameters for accumulating tile pixels into [`BandStatsAcc`].
-#[derive(Debug, Clone, Copy)]
-pub struct TileTransformParams {
-    /// Apply scale and offset to stored sample values.
-    pub unscale: bool,
-    /// Multiplicative scale factor.
-    pub scale: f64,
-    /// Additive offset after scaling.
-    pub offset: f64,
-    /// Stored sample value to exclude.
-    pub nodata_override: Option<f64>,
+// ---------------------------------------------------------------------------------------------
+// Options
+// ---------------------------------------------------------------------------------------------
+
+/// What zonal statistics weight each cell's value by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Weighting {
+    /// Weight by the cell's coverage fraction (or clipped pixel length / point count).
+    Coverage,
+    /// Weight by covered ground area (polygons) or physical length (lines).
+    #[default]
+    Area,
 }
 
-impl Default for TileTransformParams {
+/// Which histogram to build.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum HistogramSpec {
+    /// `count` equal-width bins (clamped to `1..=1000`) between `range`, or the data's own
+    /// minimum and maximum, with edges worked in `dtype` (see [`crate::histogram::bin_edges`]);
+    /// `None` takes the type from the band's sample type.
+    Bins {
+        /// Number of bins.
+        count: usize,
+        /// Lower and upper limits; defaults to the observed range.
+        range: Option<(f64, f64)>,
+        /// Precision numpy would build the edges in.
+        dtype: Option<HistDtype>,
+    },
+    /// Explicit bin edges: at least two finite, non-decreasing values.
+    Edges(Vec<f64>),
+    /// Count each distinct value. `categories` restricts the output to these values, in this
+    /// order; `None` (or an empty list) reports every observed value in ascending order.
+    Categorical {
+        /// Values to report.
+        categories: Option<Vec<f64>>,
+    },
+}
+
+impl Default for HistogramSpec {
     fn default() -> Self {
-        Self {
-            unscale: false,
-            scale: 1.0,
-            offset: 0.0,
-            nodata_override: None,
+        Self::Bins {
+            count: 10,
+            range: None,
+            dtype: None,
         }
     }
 }
 
-/// Strided sub-window of a decoded tile for [`BandStatsAcc::push_tile_strided_with`].
+impl HistogramSpec {
+    /// `count` equal-width bins over the observed range.
+    pub fn bins(count: usize) -> Self {
+        Self::Bins {
+            count,
+            range: None,
+            dtype: None,
+        }
+    }
+
+    pub(crate) fn is_categorical(&self) -> bool {
+        matches!(self, Self::Categorical { .. })
+    }
+
+    /// The requested categories, when a non-empty filter was given.
+    pub(crate) fn categories(&self) -> Option<&[f64]> {
+        match self {
+            Self::Categorical {
+                categories: Some(c),
+            } if !c.is_empty() => Some(c),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn dtype(&self) -> Option<HistDtype> {
+        match self {
+            Self::Bins { dtype, .. } => *dtype,
+            _ => None,
+        }
+    }
+
+    /// Validate the request without data: explicit edges and ranges must be usable.
+    pub(crate) fn validate(&self) -> Result<()> {
+        match self {
+            Self::Edges(e) => {
+                if e.len() < 2
+                    || !e.iter().all(|v| v.is_finite())
+                    || e.windows(2).any(|w| w[0] > w[1])
+                {
+                    return Err(Error::invalid(
+                        "histogram edges need at least two finite, non-decreasing values",
+                    ));
+                }
+            }
+            Self::Bins {
+                range: Some((lo, hi)),
+                ..
+            } if !(lo.is_finite() && hi.is_finite() && lo <= hi) => {
+                return Err(Error::invalid(format!(
+                    "histogram range ({lo}, {hi}) must be finite with lower <= upper"
+                )));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// numpy's bin edges for data spanning `min_max`; `None` when the requested equal-width bins
+    /// cannot be represented at `dtype` (or the spec is categorical).
+    pub(crate) fn edges(&self, min_max: Option<(f64, f64)>, dtype: HistDtype) -> Option<Vec<f64>> {
+        match self {
+            Self::Edges(e) => Some(e.clone()),
+            Self::Bins { count, range, .. } => {
+                crate::histogram::bin_edges((*count).clamp(1, 1000), None, *range, min_max, dtype)
+                    .ok()
+            }
+            Self::Categorical { .. } => None,
+        }
+    }
+}
+
+/// Statistics request options. Start from [`StatsOptions::default`] (percentiles 2 and 98, ten
+/// equal-width bins, area weighting) and adjust fields or use the `with_*` builders.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct StatsOptions {
+    /// Requested percentiles on the `0.0..=100.0` scale.
+    pub percentiles: Vec<f64>,
+    /// Histogram to build.
+    pub histogram: HistogramSpec,
+    /// Zonal weighting (ignored by unweighted dense statistics).
+    pub weighting: Weighting,
+}
+
+impl Default for StatsOptions {
+    fn default() -> Self {
+        Self {
+            percentiles: vec![2.0, 98.0],
+            histogram: HistogramSpec::default(),
+            weighting: Weighting::Area,
+        }
+    }
+}
+
+impl StatsOptions {
+    /// Same as [`StatsOptions::default`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Builder: set the requested percentiles.
+    #[must_use]
+    pub fn with_percentiles(mut self, percentiles: impl Into<Vec<f64>>) -> Self {
+        self.percentiles = percentiles.into();
+        self
+    }
+
+    /// Builder: set the histogram request.
+    #[must_use]
+    pub fn with_histogram(mut self, histogram: HistogramSpec) -> Self {
+        self.histogram = histogram;
+        self
+    }
+
+    /// Builder: set the zonal weighting.
+    #[must_use]
+    pub fn with_weighting(mut self, weighting: Weighting) -> Self {
+        self.weighting = weighting;
+        self
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Results
+// ---------------------------------------------------------------------------------------------
+
+/// Statistic value preserving whether it came from `f32` or `f64` samples.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum StatScalar {
+    /// Single-precision sample.
+    F32(f32),
+    /// Double-precision sample.
+    F64(f64),
+}
+
+impl StatScalar {
+    /// The value as `f64`.
+    #[inline]
+    pub fn as_f64(self) -> f64 {
+        match self {
+            Self::F32(v) => f64::from(v),
+            Self::F64(v) => v,
+        }
+    }
+}
+
+impl From<f32> for StatScalar {
+    fn from(v: f32) -> Self {
+        Self::F32(v)
+    }
+}
+
+impl From<f64> for StatScalar {
+    fn from(v: f64) -> Self {
+        Self::F64(v)
+    }
+}
+
+/// Count: an exact integer for unweighted statistics, a coverage sum for zonal statistics.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum StatCount {
+    /// Exact count of pixels or distinct values.
+    Int(usize),
+    /// Fractional count for coverage-weighted statistics.
+    Float(f64),
+}
+
+impl StatCount {
+    /// The count as `f64`.
+    #[inline]
+    pub fn as_f64(self) -> f64 {
+        match self {
+            Self::Int(v) => v as f64,
+            Self::Float(v) => v,
+        }
+    }
+}
+
+/// Histogram of a band's valid values. Counts are exact integers when [`BandStats::count`] is
+/// [`StatCount::Int`] and coverage sums otherwise.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum Histogram {
+    /// Counts per bin and the `counts.len() + 1` bin edges.
+    Numeric {
+        /// Count per bin.
+        counts: Vec<f64>,
+        /// Bin edges.
+        edges: Vec<f64>,
+    },
+    /// `(value, count)` per category.
+    Categorical(Vec<(f64, f64)>),
+}
+
+/// One category of a categorical request.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct CategoryStat {
+    /// Category value.
+    pub value: f64,
+    /// Count (pixels, or coverage sum for zonal statistics).
+    pub count: f64,
+    /// Covered ground area (m²) for polygon zones.
+    pub area_m2: Option<f64>,
+}
+
+/// Physical measure of the zone that produced a [`BandStats`].
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[non_exhaustive]
+pub enum GeomMeasure {
+    /// Not a zonal statistic.
+    #[default]
+    None,
+    /// Polygon zone: covered ground area of the valid cells (m²).
+    Polygon {
+        /// Area in m², when known.
+        area_m2: Option<f64>,
+    },
+    /// Line zone: physical length of the line over valid cells (m).
+    Line {
+        /// Length in metres.
+        length_m: f64,
+    },
+    /// Point zone.
+    Point,
+}
+
+/// Statistics of one band.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct BandStats {
+    /// Smallest valid value.
+    pub min: Option<StatScalar>,
+    /// Largest valid value.
+    pub max: Option<StatScalar>,
+    /// Mean of valid values (weighted for zonal statistics).
+    pub mean: Option<f64>,
+    /// Valid sample count or summed coverage.
+    pub count: StatCount,
+    /// Sum of valid values, coverage-weighted for zonal statistics.
+    pub sum: f64,
+    /// Population standard deviation.
+    pub std: Option<f64>,
+    /// Median valid value.
+    pub median: Option<StatScalar>,
+    /// Most frequent valid value.
+    pub majority: Option<StatScalar>,
+    /// Least frequent valid value.
+    pub minority: Option<StatScalar>,
+    /// Number of distinct valid values (`None` when the reducer does not track them).
+    pub unique: Option<StatCount>,
+    /// Percentage of valid pixels on the `0.0..=100.0` scale.
+    pub valid_percent: f64,
+    /// Masked pixel count or equivalent coverage.
+    pub masked_pixels: StatCount,
+    /// Valid pixel count or equivalent coverage.
+    pub valid_pixels: StatCount,
+    /// Requested percentages paired with their values.
+    pub percentiles: Vec<(f64, Option<StatScalar>)>,
+    /// Histogram. `None` when the reducer does not build one, or the requested equal-width
+    /// bins cannot be represented at the edge precision.
+    pub histogram: Option<Histogram>,
+    /// Per-category results for categorical requests.
+    pub categories: Option<Vec<CategoryStat>>,
+    /// Physical measure of the zone.
+    pub measure: GeomMeasure,
+    /// `true` when no cell's coverage exceeded the pixel-set threshold (`1e-6`), so pixel-set
+    /// statistics (`min`, `max`, `valid_pixels`, ...) were taken over residual sub-threshold
+    /// coverage instead.
+    pub residual_pixel_set: bool,
+}
+
+impl BandStats {
+    /// Fraction of valid pixels normalized to `[0.0, 1.0]`.
+    #[inline]
+    pub fn valid_fraction(&self) -> f64 {
+        (self.valid_percent / 100.0).clamp(0.0, 1.0)
+    }
+
+    /// Statistics of a band with no valid values.
+    pub(crate) fn empty(masked_pixels: StatCount, opts: &StatsOptions, dtype: HistDtype) -> Self {
+        let histogram = if opts.histogram.is_categorical() {
+            Some(Histogram::Categorical(Vec::new()))
+        } else {
+            opts.histogram
+                .edges(None, dtype)
+                .map(|edges| Histogram::Numeric {
+                    counts: vec![0.0; edges.len().saturating_sub(1)],
+                    edges,
+                })
+        };
+        Self {
+            min: None,
+            max: None,
+            mean: None,
+            count: StatCount::Int(0),
+            sum: 0.0,
+            std: None,
+            median: None,
+            majority: None,
+            minority: None,
+            unique: Some(StatCount::Int(0)),
+            valid_percent: 0.0,
+            masked_pixels,
+            valid_pixels: StatCount::Int(0),
+            percentiles: opts.percentiles.iter().map(|&p| (p, None)).collect(),
+            histogram,
+            categories: opts.histogram.is_categorical().then(Vec::new),
+            measure: GeomMeasure::None,
+            residual_pixel_set: false,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Value transform and tile regions
+// ---------------------------------------------------------------------------------------------
+
+/// Stored-value transform bound to a [`BandStatsAcc`]: an optional nodata value excluded from the
+/// statistics (compared against stored values) and an optional `value * scale + offset`
+/// applied to the remaining values.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ValueTransform {
+    scale_offset: Option<(f64, f64)>,
+    nodata: Option<f64>,
+}
+
+impl ValueTransform {
+    /// No scaling, no nodata.
+    pub const IDENTITY: Self = Self {
+        scale_offset: None,
+        nodata: None,
+    };
+
+    /// Builder: apply `value * scale + offset`. Fails unless both are finite.
+    pub fn with_scale_offset(mut self, scale: f64, offset: f64) -> Result<Self> {
+        if !(scale.is_finite() && offset.is_finite()) {
+            return Err(Error::invalid(format!(
+                "scale {scale} and offset {offset} must be finite"
+            )));
+        }
+        self.scale_offset = Some((scale, offset));
+        Ok(self)
+    }
+
+    /// Builder: exclude stored values equal to `nodata` (a `NaN` nodata is ignored, as
+    /// non-finite values are always excluded).
+    #[must_use]
+    pub fn with_nodata(mut self, nodata: f64) -> Self {
+        self.nodata = (!nodata.is_nan()).then_some(nodata);
+        self
+    }
+
+    /// The `(scale, offset)` pair, when set.
+    #[inline]
+    pub fn scale_offset(&self) -> Option<(f64, f64)> {
+        self.scale_offset
+    }
+
+    /// The nodata value, when set.
+    #[inline]
+    pub fn nodata(&self) -> Option<f64> {
+        self.nodata
+    }
+
+    #[inline]
+    fn unscale(&self) -> bool {
+        self.scale_offset.is_some()
+    }
+
+    #[inline]
+    fn scale(&self) -> f64 {
+        self.scale_offset.map_or(1.0, |s| s.0)
+    }
+
+    #[inline]
+    fn offset(&self) -> f64 {
+        self.scale_offset.map_or(0.0, |s| s.1)
+    }
+}
+
+/// The pixels of a decoded tile to accumulate: the rectangle `[x0, width) × [y0, height)` of a
+/// row-major buffer with `row_stride` samples per row, sampled every `step` pixels on both axes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TileRegion {
+    row_stride: usize,
+    width: usize,
+    height: usize,
+    x0: usize,
+    y0: usize,
+    step: usize,
+}
+
+impl TileRegion {
+    /// Every pixel of `[0, width) × [0, height)` in a buffer of `row_stride` samples per row.
+    pub const fn new(row_stride: usize, width: usize, height: usize) -> Self {
+        Self {
+            row_stride,
+            width,
+            height,
+            x0: 0,
+            y0: 0,
+            step: 1,
+        }
+    }
+
+    /// Builder: sample only `x0, x0 + step, ...` × `y0, y0 + step, ...` (e.g. to preview a large
+    /// tile without overviews). Masks for a strided region are compact: one byte per sample.
+    #[must_use]
+    pub const fn strided(mut self, x0: usize, y0: usize, step: NonZeroUsize) -> Self {
+        self.x0 = x0;
+        self.y0 = y0;
+        self.step = step.get();
+        self
+    }
+
+    /// Samples per buffer row.
+    #[inline]
+    pub const fn row_stride(&self) -> usize {
+        self.row_stride
+    }
+
+    /// Exclusive column bound.
+    #[inline]
+    pub const fn width(&self) -> usize {
+        self.width
+    }
+
+    /// Exclusive row bound.
+    #[inline]
+    pub const fn height(&self) -> usize {
+        self.height
+    }
+
+    fn is_dense(&self) -> bool {
+        self.step == 1 && self.x0 == 0 && self.y0 == 0
+    }
+
+    /// Number of sampled columns and rows.
+    fn sampled_dims(&self) -> (usize, usize) {
+        let n = |lo: usize, hi: usize| hi.saturating_sub(lo).div_ceil(self.step);
+        (n(self.x0, self.width), n(self.y0, self.height))
+    }
+
+    fn stride_window(&self) -> StrideWindow {
+        StrideWindow {
+            tile_width: self.row_stride,
+            x_max: self.width,
+            y_max: self.height,
+            lx0: self.x0,
+            ly0: self.y0,
+            step: self.step,
+        }
+    }
+}
+
+/// Strided sub-window of a decoded tile.
 #[derive(Debug, Clone, Copy)]
-pub struct TileStrideWindow {
-    /// Number of samples per row in the decoded tile.
-    pub tile_width: usize,
-    /// Exclusive local column bound.
-    pub x_max: usize,
-    /// Exclusive local row bound.
-    pub y_max: usize,
-    /// First sampled column within the tile.
-    pub lx0: usize,
-    /// First sampled row within the tile.
-    pub ly0: usize,
-    /// Spacing between successive samples along each axis.
-    pub step: usize,
+struct StrideWindow {
+    tile_width: usize,
+    x_max: usize,
+    y_max: usize,
+    lx0: usize,
+    ly0: usize,
+    step: usize,
 }
 
 trait PixelIndices {
@@ -92,7 +568,7 @@ impl PixelIndices for MaskedRect<'_> {
 }
 
 struct StridedGrid<'a> {
-    win: TileStrideWindow,
+    win: StrideWindow,
     mask_bits: Option<&'a [u8]>,
 }
 
@@ -204,7 +680,7 @@ fn push_hist_f32<const CHECK_ND_OV: bool>(
 }
 
 /// Validate once up front that `data` has at least `required` readable pixels (and valid RGB channel).
-fn validate_band_len(data: &BandData<'_>, required: usize) -> Result<(), Error> {
+fn validate_band_len(data: &BandData<'_>, required: usize) -> Result<()> {
     if required == 0 {
         return Ok(());
     }
@@ -236,7 +712,7 @@ fn validate_band_len(data: &BandData<'_>, required: usize) -> Result<(), Error> 
     if ok {
         Ok(())
     } else {
-        Err(Error::BadRequest(format!(
+        Err(Error::invalid(format!(
             "tile band buffer too short for required {required} pixels (len={})",
             data.len()
         )))
@@ -245,12 +721,7 @@ fn validate_band_len(data: &BandData<'_>, required: usize) -> Result<(), Error> 
 
 /// Validate once up front that the rectangle `[0..x_max) x [0..y_max)` with row stride `tw`
 /// fits within `data` without overflow.
-fn validate_tile_rect(
-    data: &BandData<'_>,
-    tw: usize,
-    x_max: usize,
-    y_max: usize,
-) -> Result<(), Error> {
+fn validate_tile_rect(data: &BandData<'_>, tw: usize, x_max: usize, y_max: usize) -> Result<()> {
     if x_max == 0 || y_max == 0 {
         return Ok(());
     }
@@ -258,104 +729,73 @@ fn validate_tile_rect(
         .checked_mul(tw)
         .and_then(|r| r.checked_add(x_max))
         .ok_or_else(|| {
-            Error::BadRequest(format!(
+            Error::invalid(format!(
                 "tile dimensions overflow: tw={tw}, x_max={x_max}, y_max={y_max}"
             ))
         })?;
     validate_band_len(data, required)
 }
 
-/// Per-band statistics accumulator: uses exact O(1)-memory counting histograms for `U8`/`U16`
-/// bands (zero sort, zero per-pixel enum dispatch) and O(N) radix sort for `F32` bands.
-#[allow(clippy::large_enum_variant)] // Inline 2 KiB U8 histogram avoids a heap alloc per band
-pub enum BandStatsAcc {
-    /// Frequency table for unsigned 8-bit samples.
-    HistU8([u64; 256]),
-    /// Frequency table for unsigned 16-bit samples.
-    HistU16(Vec<u64>),
-    /// Collected single-precision samples.
+/// Accumulator storage: exact counting histograms for 8/16-bit unsigned bands, collected
+/// values otherwise.
+enum Acc {
+    HistU8(Box<[u64; 256]>),
+    HistU16(Box<[u64; 65_536]>),
     Floats(Vec<f32>),
-    /// Collected double-precision samples.
     Floats64(Vec<f64>),
 }
 
-impl std::fmt::Debug for BandStatsAcc {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::HistU8(_) => f
-                .debug_struct("BandStatsAcc::HistU8")
-                .finish_non_exhaustive(),
-            Self::HistU16(v) => f
-                .debug_struct("BandStatsAcc::HistU16")
-                .field("bins", &v.len())
-                .finish_non_exhaustive(),
-            Self::Floats(v) => f
-                .debug_struct("BandStatsAcc::Floats")
-                .field("len", &v.len())
-                .finish_non_exhaustive(),
-            Self::Floats64(v) => f
-                .debug_struct("BandStatsAcc::Floats64")
-                .field("len", &v.len())
-                .finish_non_exhaustive(),
-        }
+fn zeroed_hist<const N: usize>() -> Box<[u64; N]> {
+    match vec![0u64; N].into_boxed_slice().try_into() {
+        Ok(b) => b,
+        Err(_) => unreachable!("boxed slice has length N"),
     }
 }
 
-impl BandStatsAcc {
-    /// Choose an accumulator that preserves the sample precision.
-    pub fn for_sample_type(st: SampleType, capacity_hint: usize) -> Self {
+impl Acc {
+    fn for_sample_type(st: SampleType, capacity_hint: usize) -> Self {
         match st {
-            SampleType::Uint1 | SampleType::Uint4 | SampleType::Uint8 => Self::HistU8([0u64; 256]),
-            SampleType::Uint12 | SampleType::Uint16 => Self::HistU16(vec![0u64; 65_536]),
+            SampleType::Uint1 | SampleType::Uint4 | SampleType::Uint8 => {
+                Self::HistU8(zeroed_hist())
+            }
+            SampleType::Uint12 | SampleType::Uint16 => Self::HistU16(zeroed_hist()),
             s if s.needs_f64() => Self::Floats64(Vec::with_capacity(capacity_hint)),
             _ => Self::Floats(Vec::with_capacity(capacity_hint)),
         }
-    }
-
-    #[inline]
-    fn validate_hist_cap(&self) -> Result<(), Error> {
-        if let Self::HistU16(hist) = self
-            && hist.len() < 65_536
-        {
-            return Err(Error::BadRequest(format!(
-                "HistU16 accumulator requires 65536 bins, got {}",
-                hist.len()
-            )));
-        }
-        Ok(())
     }
 
     #[inline(always)]
     fn push_from_indices<const CHECK_HIST_ND_OV: bool>(
         &mut self,
         data: &BandData<'_>,
-        params: TileTransformParams,
+        params: ValueTransform,
         indices: impl PixelIndices,
     ) {
-        let nd_ov = params.nodata_override.filter(|v| !v.is_nan());
+        let nd_ov = params.nodata;
+        let unscale = params.unscale();
         match self {
             Self::Floats64(vals) => indices.for_each_idx(|idx| {
                 let mut v = data.get_f64(idx);
                 if v.is_finite() && nd_ov != Some(v) {
-                    if params.unscale {
-                        v = v * params.scale + params.offset;
+                    if unscale {
+                        v = v * params.scale() + params.offset();
                     }
                     vals.push(v);
                 }
             }),
             Self::HistU8(hist) => indices.for_each_idx(|idx| {
-                push_hist_f32::<CHECK_HIST_ND_OV>(hist, 255.0, data.get_f32(idx), nd_ov);
+                push_hist_f32::<CHECK_HIST_ND_OV>(&mut hist[..], 255.0, data.get_f32(idx), nd_ov);
             }),
             Self::HistU16(hist) => indices.for_each_idx(|idx| {
-                push_hist_f32::<CHECK_HIST_ND_OV>(hist, 65535.0, data.get_f32(idx), nd_ov);
+                push_hist_f32::<CHECK_HIST_ND_OV>(&mut hist[..], 65535.0, data.get_f32(idx), nd_ov);
             }),
             Self::Floats(vals) => {
-                let sc = params.scale as f32;
-                let off = params.offset as f32;
+                let sc = params.scale() as f32;
+                let off = params.offset() as f32;
                 indices.for_each_idx(|idx| {
                     let mut v = data.get_f32(idx);
                     if v.is_finite() && nd_ov != Some(f64::from(v)) {
-                        if params.unscale {
+                        if unscale {
                             v = v * sc + off;
                         }
                         vals.push(v);
@@ -366,18 +806,17 @@ impl BandStatsAcc {
     }
 
     /// Accumulate an unmasked tile region `[0..x_max) x [0..y_max)` directly from `BandData`.
-    pub fn push_tile_unmasked(
+    fn push_tile_unmasked(
         &mut self,
         data: &BandData<'_>,
         tw: usize,
         x_max: usize,
         y_max: usize,
-        transform: TileTransformParams,
-    ) -> Result<(), Error> {
+        transform: ValueTransform,
+    ) -> Result<()> {
         if x_max == 0 || y_max == 0 {
             return Ok(());
         }
-        self.validate_hist_cap()?;
         validate_tile_rect(data, tw, x_max, y_max)?;
         match (self, data) {
             (
@@ -387,7 +826,7 @@ impl BandStatsAcc {
                     nodata,
                 },
             ) => {
-                push_hist_unmasked_slice(hist, slice, *nodata, tw, x_max, y_max);
+                push_hist_unmasked_slice(&mut hist[..], slice, *nodata, tw, x_max, y_max);
             }
             (
                 Self::HistU8(hist),
@@ -424,14 +863,14 @@ impl BandStatsAcc {
                     nodata,
                 },
             ) => {
-                push_hist_unmasked_slice(hist, slice, *nodata, tw, x_max, y_max);
+                push_hist_unmasked_slice(&mut hist[..], slice, *nodata, tw, x_max, y_max);
             }
             (Self::Floats(vals), BandData::F32(slab)) => {
                 let slice = &slab[..];
-                let nd_ov = transform.nodata_override.filter(|v| !v.is_nan());
-                if transform.unscale {
-                    let sc = transform.scale as f32;
-                    let off = transform.offset as f32;
+                let nd_ov = transform.nodata;
+                if transform.unscale() {
+                    let sc = transform.scale() as f32;
+                    let off = transform.offset() as f32;
                     for ly in 0..y_max {
                         for &v in &slice[ly * tw..ly * tw + x_max] {
                             if v.is_finite() && nd_ov != Some(f64::from(v)) {
@@ -458,34 +897,20 @@ impl BandStatsAcc {
     }
 
     /// Accumulate masked pixels from a tile where `mask_bits[ly * x_max + lx] != 0`.
-    pub fn push_tile_masked(
+    fn push_tile_masked(
         &mut self,
         data: &BandData<'_>,
         tw: usize,
         x_max: usize,
         y_max: usize,
         mask_bits: &[u8],
-        transform: TileTransformParams,
-    ) -> Result<(), Error> {
+        transform: ValueTransform,
+    ) -> Result<()> {
         if x_max == 0 || y_max == 0 {
             return Ok(());
         }
-        self.validate_hist_cap()?;
         validate_tile_rect(data, tw, x_max, y_max)?;
-        let mask_needed = y_max.checked_mul(x_max).ok_or_else(|| {
-            Error::BadRequest(format!(
-                "mask dimensions overflow: x_max={x_max}, y_max={y_max}"
-            ))
-        })?;
-        if mask_bits.len() < mask_needed {
-            return Err(Error::BadRequest(format!(
-                "mask_bits length {} is smaller than required {} ({}x{})",
-                mask_bits.len(),
-                mask_needed,
-                x_max,
-                y_max
-            )));
-        }
+        check_mask_len(mask_bits, x_max, y_max)?;
         match (self, data) {
             (
                 Self::HistU8(hist),
@@ -494,7 +919,7 @@ impl BandStatsAcc {
                     nodata,
                 },
             ) => {
-                push_hist_masked_slice(hist, slice, *nodata, tw, x_max, y_max, mask_bits);
+                push_hist_masked_slice(&mut hist[..], slice, *nodata, tw, x_max, y_max, mask_bits);
             }
             (
                 Self::HistU8(hist),
@@ -525,13 +950,14 @@ impl BandStatsAcc {
                     nodata,
                 },
             ) => {
-                push_hist_masked_slice(hist, slice, *nodata, tw, x_max, y_max, mask_bits);
+                push_hist_masked_slice(&mut hist[..], slice, *nodata, tw, x_max, y_max, mask_bits);
             }
             (Self::Floats(vals), BandData::F32(slab)) => {
                 let slice = &slab[..];
-                let nd_ov = transform.nodata_override.filter(|v| !v.is_nan());
-                let sc = transform.scale as f32;
-                let off = transform.offset as f32;
+                let nd_ov = transform.nodata;
+                let sc = transform.scale() as f32;
+                let off = transform.offset() as f32;
+                let unscale = transform.unscale();
                 for ly in 0..y_max {
                     let mrow = &mask_bits[ly * x_max..(ly + 1) * x_max];
                     let row = &slice[ly * tw..ly * tw + x_max];
@@ -539,7 +965,7 @@ impl BandStatsAcc {
                         if mrow[lx] != 0 {
                             let mut v = row[lx];
                             if v.is_finite() && nd_ov != Some(f64::from(v)) {
-                                if transform.unscale {
+                                if unscale {
                                     v = v * sc + off;
                                 }
                                 vals.push(v);
@@ -564,25 +990,17 @@ impl BandStatsAcc {
         Ok(())
     }
 
-    /// Accumulate strided pixels (`lx0, lx0+step, ...` × `ly0, ly0+step, ...`) when an overview-less
-    /// tile exceeds a preview budget. `mask_bits`, when present, is compact (`nx * ny` bytes matching the
-    /// strided grid).
-    pub fn push_tile_strided_with(
+    /// Accumulate strided pixels; `mask_bits`, when present, is compact (one byte per sample).
+    fn push_tile_strided(
         &mut self,
         data: &BandData<'_>,
-        window: TileStrideWindow,
+        window: StrideWindow,
         mask_bits: Option<&[u8]>,
-        params: TileTransformParams,
-    ) -> Result<(), Error> {
-        if window.step == 0 {
-            return Err(Error::BadRequest(
-                "push_tile_strided requires step >= 1".to_string(),
-            ));
-        }
+        params: ValueTransform,
+    ) -> Result<()> {
         if window.lx0 >= window.x_max || window.ly0 >= window.y_max {
             return Ok(());
         }
-        self.validate_hist_cap()?;
         validate_tile_rect(data, window.tile_width, window.x_max, window.y_max)?;
         self.push_from_indices::<true>(
             data,
@@ -596,18 +1014,17 @@ impl BandStatsAcc {
     }
 
     /// Accumulate the Cartesian product of local column and row indices.
-    pub fn push_tile_coords(
+    fn push_tile_coords(
         &mut self,
         data: &BandData<'_>,
         tw: usize,
         xs: &[usize],
         ys: &[usize],
-        transform: TileTransformParams,
-    ) -> Result<(), Error> {
+        transform: ValueTransform,
+    ) -> Result<()> {
         if xs.is_empty() || ys.is_empty() {
             return Ok(());
         }
-        self.validate_hist_cap()?;
         let max_x = xs.iter().copied().max().unwrap_or(0);
         let max_y = ys.iter().copied().max().unwrap_or(0);
         let required = max_y
@@ -615,7 +1032,7 @@ impl BandStatsAcc {
             .and_then(|row| row.checked_add(max_x))
             .and_then(|idx| idx.checked_add(1))
             .ok_or_else(|| {
-                Error::BadRequest(format!(
+                Error::invalid(format!(
                     "tile coordinate index overflow: tw={tw}, max_x={max_x}, max_y={max_y}"
                 ))
             })?;
@@ -625,687 +1042,462 @@ impl BandStatsAcc {
     }
 }
 
-/// Statistics options. Start with
-/// [`StatsOptions::default`] and set only the desired percentiles or histogram options.
-#[derive(Debug, Clone)]
-pub struct StatsOptions {
-    /// Requested percentiles on the `0.0..=100.0` percentage scale (default `[2.0, 98.0]`).
-    pub percentiles: Vec<f64>,
-    /// Number of equal-width numeric bins (default 10, clamped to 1 through 1000).
-    pub histogram_bins: usize,
-    /// Explicit numeric bin edges, overriding the bin count and range.
-    pub histogram_edges: Option<Vec<f64>>,
-    /// Lower and upper limits for equal-width bins. Defaults to the observed range.
-    pub histogram_range: Option<(f64, f64)>,
-    /// Count occurrences of individual values instead of grouping them into numeric bins.
-    pub categorical: bool,
-    /// Values to include in a categorical histogram, in output order.
-    pub categories: Option<Vec<f64>>,
-    /// Weight zonal statistics by covered area.
-    pub area_weighted: bool,
-    /// The type numpy builds the histogram's bin edges in, for paths that only see `f32` values;
-    /// `None` infers it from the values (see [`HistDtype::infer`]).
-    pub hist_dtype: Option<HistDtype>,
+fn check_mask_len(mask_bits: &[u8], cols: usize, rows: usize) -> Result<()> {
+    let needed = rows
+        .checked_mul(cols)
+        .ok_or_else(|| Error::invalid(format!("mask dimensions overflow: {cols}x{rows}")))?;
+    if mask_bits.len() < needed {
+        return Err(Error::LengthMismatch {
+            what: "tile mask",
+            expected: needed,
+            actual: mask_bits.len(),
+        });
+    }
+    Ok(())
 }
 
-impl StatsOptions {
-    /// numpy's histogram bin edges for this request over data spanning `min_max`.
-    pub fn histogram_bin_edges(
-        &self,
-        min_max: Option<(f64, f64)>,
-        dtype: HistDtype,
-    ) -> Result<Vec<f64>, Error> {
-        crate::histogram::bin_edges(
-            self.histogram_bins.clamp(1, 1000),
-            self.histogram_edges.as_deref(),
-            self.histogram_range,
-            min_max,
-            dtype,
-        )
+fn category(value: f64, count: f64) -> CategoryStat {
+    CategoryStat {
+        value,
+        count,
+        area_m2: None,
     }
 }
 
-impl Default for StatsOptions {
-    fn default() -> Self {
-        Self {
-            percentiles: vec![2.0, 98.0],
-            histogram_bins: 10,
-            histogram_edges: None,
-            histogram_range: None,
-            categorical: false,
-            categories: None,
-            area_weighted: true,
-            hist_dtype: None,
-        }
+/// `(value, count)` pairs: the requested categories in order (zero when unobserved), or every
+/// observed value.
+fn categorical_pairs(observed: &[(f64, u64)], requested: Option<&[f64]>) -> Vec<(f64, f64)> {
+    match requested {
+        Some(req) => req
+            .iter()
+            .map(|&c| {
+                let n = observed
+                    .iter()
+                    .find(|(v, _)| (v - c).abs() <= 1e-6)
+                    .map_or(0, |(_, n)| *n);
+                (c, n as f64)
+            })
+            .collect(),
+        None => observed.iter().map(|&(v, n)| (v, n as f64)).collect(),
     }
 }
 
-fn build_categorical_histogram(
-    observed: &[(f64, u64)],
-    req_cats: &Option<Vec<f64>>,
-) -> serde_json::Value {
-    let val_json = |v: f64| -> serde_json::Value {
-        if v.fract() == 0.0 && v >= (i64::MIN as f64) && v <= (i64::MAX as f64) {
-            serde_json::json!(v as i64)
-        } else {
-            serde_json::json!(v)
-        }
-    };
-    if let Some(req) = req_cats {
-        let mut counts = Vec::with_capacity(req.len());
-        let mut vals = Vec::with_capacity(req.len());
-        for &c in req {
-            let cnt = observed
-                .iter()
-                .find(|(v, _)| (v - c).abs() <= 1e-6)
-                .map(|(_, n)| *n)
-                .unwrap_or(0);
-            counts.push(cnt);
-            vals.push(val_json(c));
-        }
-        serde_json::json!([counts, vals])
-    } else {
-        let counts: Vec<u64> = observed.iter().map(|(_, n)| *n).collect();
-        let vals: Vec<serde_json::Value> = observed.iter().map(|(v, _)| val_json(*v)).collect();
-        serde_json::json!([counts, vals])
-    }
+fn matches_category_filter(v: f64, filter: Option<&[f64]>) -> bool {
+    filter.is_none_or(|list| list.iter().any(|&c| (c - v).abs() <= 1e-6))
 }
 
-fn finalize_dense_acc(
-    acc: BandStatsAcc,
-    denom_pixels: usize,
-    description: &str,
-    opts: &StatsOptions,
-) -> BandStats {
-    acc.finalize_typed(&BandStatsFinalize {
-        denom_pixels,
-        unscale: false,
-        scale: 1.0,
-        offset: 0.0,
-        nodata_override: None,
-        description,
-        opts,
-        dtype: opts.hist_dtype,
-    })
+/// How a [`BandStatsAcc`] picks its histogram edge precision when the request does not.
+#[derive(Debug, Clone, Copy)]
+enum DtypeRule {
+    /// From the band's sample type and transform (rio-tiler's rule).
+    Sample(SampleType),
+    /// From the values (whole numbers are taken to be an integer band).
+    Infer,
 }
 
-/// Compute TiTiler-compatible band statistics from a dense `f32` slice where `NaN` marks masked pixels.
-pub fn compute_f32_band_stats(
-    pixels: &[f32],
-    description: &str,
-    opts: &StatsOptions,
-) -> serde_json::Value {
-    compute_f32_band_stats_typed(pixels, description, opts).to_json()
-}
-
-/// Summarize one dense band, counting all non-finite samples as masked.
+/// Per-band statistics accumulator over decoded tiles.
+///
+/// 8- and 16-bit unsigned bands accumulate into exact counting histograms (constant memory, no
+/// sort); other bands collect their valid values and sort them once at [`Self::finish`]. The
+/// [`ValueTransform`] is bound at construction and applied the same way on every path.
 ///
 /// ```
-/// use exactcover::{compute_f32_band_stats_typed, StatsOptions};
-/// let stats = compute_f32_band_stats_typed(&[1.0, f32::NAN, 3.0], "red", &StatsOptions::default());
+/// use std::borrow::Cow;
+/// use exactcover::{BandData, BandStatsAcc, SampleType, StatsOptions, TileRegion, ValueTransform};
+///
+/// let mut acc = BandStatsAcc::new(SampleType::Uint8, ValueTransform::IDENTITY, 0);
+/// let tile = BandData::U8 { data: Cow::Borrowed(&[1, 2, 3, 4]), nodata: Some(4) };
+/// acc.push_tile(&tile, TileRegion::new(2, 2, 2)).unwrap();
+/// let stats = acc.finish(4, &StatsOptions::default()).unwrap();
 /// assert_eq!(stats.mean, Some(2.0));
+/// assert_eq!(stats.valid_percent, 75.0);
 /// ```
-pub fn compute_f32_band_stats_typed(
-    pixels: &[f32],
-    description: &str,
-    opts: &StatsOptions,
-) -> BandStats {
-    let valid: Vec<f32> = pixels.iter().copied().filter(|v| v.is_finite()).collect();
-    finalize_dense_acc(BandStatsAcc::Floats(valid), pixels.len(), description, opts)
+pub struct BandStatsAcc {
+    acc: Acc,
+    transform: ValueTransform,
+    dtype: DtypeRule,
 }
 
-/// Exact 64-bit `f64` variant of [`compute_f32_band_stats`] preserving >24-bit integer and
-/// double-precision values (`Int32`/`Uint32`/`Int64`/`Uint64`/`Float64`) on CPU.
-pub fn compute_f64_band_stats(
-    pixels: &[f64],
-    description: &str,
-    opts: &StatsOptions,
-) -> serde_json::Value {
-    let valid: Vec<f64> = pixels.iter().copied().filter(|v| v.is_finite()).collect();
-    finalize_dense_acc(
-        BandStatsAcc::Floats64(valid),
-        pixels.len(),
-        description,
-        opts,
-    )
-    .to_json()
-}
-
-/// Scalar band-statistic value preserving native `f32` vs `f64` JSON formatting.
-#[derive(Debug, Clone, Copy)]
-pub enum StatScalar {
-    /// Single-precision sample.
-    F32(f32),
-    /// Double-precision sample.
-    F64(f64),
-}
-
-impl From<f32> for StatScalar {
-    fn from(v: f32) -> Self {
-        Self::F32(v)
-    }
-}
-
-impl From<f64> for StatScalar {
-    fn from(v: f64) -> Self {
-        Self::F64(v)
-    }
-}
-
-impl StatScalar {
-    fn to_json(self) -> serde_json::Value {
-        match self {
-            Self::F32(v) => serde_json::json!(v),
-            Self::F64(v) => serde_json::json!(v),
-        }
-    }
-}
-
-/// Count or pixel-total field: exact integer on regular raster stats, coverage float on zonal stats.
-#[derive(Debug, Clone, Copy)]
-pub enum StatCount {
-    /// Exact count of pixels or distinct values.
-    Int(usize),
-    /// Fractional count for coverage-weighted statistics.
-    Float(f64),
-}
-
-impl StatCount {
-    fn to_json(self) -> serde_json::Value {
-        match self {
-            Self::Int(v) => serde_json::json!(v),
-            Self::Float(v) => serde_json::json!(v),
-        }
-    }
-}
-
-/// Band histogram payload for [`BandStats`].
-#[derive(Debug, Clone)]
-pub enum BandHistogram {
-    /// Integer bin counts and their numeric edges.
-    NumericInt(Vec<u64>, Vec<f64>),
-    /// Coverage-weighted bin totals and their numeric edges.
-    NumericFloat(Vec<f64>, Vec<f64>),
-    /// Category counts and labels in their serialized representation.
-    Categorical(serde_json::Value),
-    /// The requested numeric bins cannot be represented at the selected precision.
-    Error(String),
-}
-
-impl BandHistogram {
-    /// Build a numeric histogram, retaining an edge error alongside other valid band statistics.
-    pub fn from_edges(
-        edges: Result<Vec<f64>, Error>,
-        build: impl FnOnce(Vec<f64>) -> Self,
-    ) -> Self {
-        match edges {
-            Ok(edges) => build(edges),
-            Err(err) => Self::Error(err.to_string()),
-        }
-    }
-
-    fn to_json(&self) -> serde_json::Value {
-        match self {
-            Self::Error(message) => serde_json::json!({"error": message}),
-            Self::NumericInt(counts, edges) => serde_json::json!([counts, edges]),
-            Self::NumericFloat(counts, edges) => serde_json::json!([counts, edges]),
-            Self::Categorical(val) => val.clone(),
-        }
-    }
-}
-
-/// Unified typed representation of a single band's statistics response (#416).
-///
-/// Constructed from the CPU accumulator, the GPU reduction, or the coverage-weighted zonal pass,
-/// and serialised through a single [`BandStats::to_json`] implementation.
-#[derive(Debug, Clone)]
-pub struct BandStats {
-    /// Smallest valid sample.
-    pub min: Option<StatScalar>,
-    /// Largest valid sample.
-    pub max: Option<StatScalar>,
-    /// Mean of valid samples.
-    pub mean: Option<f64>,
-    /// Valid sample count or summed coverage weight.
-    pub count: StatCount,
-    /// Sum of valid sample values, weighted for zonal statistics.
-    pub sum: f64,
-    /// Population standard deviation.
-    pub std: Option<f64>,
-    /// Median valid value.
-    pub median: Option<StatScalar>,
-    /// Most frequent valid value.
-    pub majority: Option<StatScalar>,
-    /// Least frequent observed value.
-    pub minority: Option<StatScalar>,
-    /// Number of distinct valid values.
-    pub unique: StatCount,
-    /// Percentage of valid pixels on the `0.0..=100.0` scale (TiTiler `valid_percent` wire field).
-    /// Use [`Self::valid_fraction`] for the normalized `[0.0, 1.0]` fraction.
-    pub valid_percent: f64,
-    /// Masked pixel count or equivalent coverage.
-    pub masked_pixels: StatCount,
-    /// Valid pixel count or equivalent coverage.
-    pub valid_pixels: StatCount,
-    /// Requested percentages paired with their quantiles.
-    pub percentiles: Vec<(f64, Option<StatScalar>)>,
-    /// Histogram counts and bin edges or category labels.
-    pub histogram: BandHistogram,
-    /// Per-category counts when categorical output is enabled.
-    pub categories: Option<serde_json::Map<String, serde_json::Value>>,
-    /// Per-category covered areas when available.
-    pub category_areas: Option<serde_json::Map<String, serde_json::Value>>,
-    /// `None` omits the key (non-zonal); `Some(None)` emits `"area": null` (Point/Line);
-    /// `Some(Some(m2))` emits `"area": m2` (Polygon).
-    pub area: Option<Option<f64>>,
-    /// Length of a sampled line in meters, when available.
-    pub length: Option<f64>,
-    /// Band description supplied by the caller.
-    pub description: Option<String>,
-}
-
-impl BandStats {
-    /// Fraction of valid pixels normalized to `[0.0, 1.0]` (`valid_percent / 100.0`, clamped).
-    #[inline]
-    pub fn valid_fraction(&self) -> f64 {
-        (self.valid_percent / 100.0).clamp(0.0, 1.0)
-    }
-
-    /// Construct an empty (all-masked / zero-valid-pixel) band statistics struct.
-    pub fn empty(
-        masked_pixels: StatCount,
-        description: Option<String>,
-        opts: &StatsOptions,
-        dtype: HistDtype,
-    ) -> Self {
-        let histogram = if opts.categorical {
-            BandHistogram::Categorical(serde_json::json!([[], []]))
-        } else {
-            let edges = opts.histogram_bin_edges(None, dtype);
-            BandHistogram::from_edges(edges, |edges| {
-                BandHistogram::NumericInt(vec![0; edges.len() - 1], edges)
-            })
+impl std::fmt::Debug for BandStatsAcc {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (kind, len) = match &self.acc {
+            Acc::HistU8(_) => ("hist_u8", 256),
+            Acc::HistU16(_) => ("hist_u16", 65_536),
+            Acc::Floats(v) => ("f32", v.len()),
+            Acc::Floats64(v) => ("f64", v.len()),
         };
-        Self {
-            min: None,
-            max: None,
-            mean: None,
-            count: StatCount::Int(0),
-            sum: 0.0,
-            std: None,
-            median: None,
-            majority: None,
-            minority: None,
-            unique: StatCount::Int(0),
-            valid_percent: 0.0,
-            masked_pixels,
-            valid_pixels: StatCount::Int(0),
-            percentiles: opts.percentiles.iter().map(|&p| (p, None)).collect(),
-            histogram,
-            categories: opts.categorical.then(serde_json::Map::new),
-            category_areas: None,
-            area: None,
-            length: None,
-            description,
-        }
+        f.debug_struct("BandStatsAcc")
+            .field("storage", &kind)
+            .field("len", &len)
+            .field("transform", &self.transform)
+            .finish_non_exhaustive()
     }
-
-    /// Serialise into the TiTiler-compatible JSON object.
-    pub fn to_json(&self) -> serde_json::Value {
-        let opt_scalar = |v: Option<StatScalar>| match v {
-            Some(s) => s.to_json(),
-            None => serde_json::Value::Null,
-        };
-        let mut obj = serde_json::Map::new();
-        obj.insert("min".into(), opt_scalar(self.min));
-        obj.insert("max".into(), opt_scalar(self.max));
-        obj.insert("mean".into(), serde_json::json!(self.mean));
-        obj.insert("count".into(), self.count.to_json());
-        obj.insert("sum".into(), serde_json::json!(self.sum));
-        obj.insert("std".into(), serde_json::json!(self.std));
-        obj.insert("median".into(), opt_scalar(self.median));
-        obj.insert("majority".into(), opt_scalar(self.majority));
-        obj.insert("minority".into(), opt_scalar(self.minority));
-        obj.insert("unique".into(), self.unique.to_json());
-        obj.insert(
-            "valid_percent".into(),
-            serde_json::json!(self.valid_percent),
-        );
-        obj.insert("masked_pixels".into(), self.masked_pixels.to_json());
-        obj.insert("valid_pixels".into(), self.valid_pixels.to_json());
-        for &(p, val) in &self.percentiles {
-            obj.insert(percentile_key(p), opt_scalar(val));
-        }
-        obj.insert("histogram".into(), self.histogram.to_json());
-        if let Some(ref cats) = self.categories {
-            obj.insert("categories".into(), serde_json::Value::Object(cats.clone()));
-        }
-        if let Some(ref cat_areas) = self.category_areas {
-            obj.insert(
-                "category_areas".into(),
-                serde_json::Value::Object(cat_areas.clone()),
-            );
-        }
-        if let Some(area_opt) = self.area {
-            obj.insert("area".into(), serde_json::json!(area_opt));
-        }
-        if let Some(len) = self.length {
-            obj.insert("length".into(), serde_json::json!(len));
-        }
-        if let Some(ref desc) = self.description {
-            obj.insert("description".into(), serde_json::json!(desc));
-        }
-        serde_json::Value::Object(obj)
-    }
-}
-
-/// Parameters for [`BandStatsAcc::finalize`].
-#[derive(Debug)]
-pub struct BandStatsFinalize<'a> {
-    /// Total sampled pixels, including masked pixels, for the validity percentage.
-    pub denom_pixels: usize,
-    /// Apply scale and offset to stored histogram values.
-    pub unscale: bool,
-    /// Multiplicative scale factor for stored values.
-    pub scale: f64,
-    /// Additive offset after scaling.
-    pub offset: f64,
-    /// Stored histogram value to exclude.
-    pub nodata_override: Option<f64>,
-    /// Description included with the band results.
-    pub description: &'a str,
-    /// Percentile, histogram and category options.
-    pub opts: &'a StatsOptions,
-    /// Precision used to compute numeric bin edges.
-    pub dtype: Option<HistDtype>,
-}
-
-/// Zero-based rank of a quantile fraction (0 to 1 inclusive) among `n` sorted values.
-/// With unit pixel weights, rio-tiler selects the first value whose cumulative count
-/// reaches `quantile_fraction * n`. An even count's median is the lower middle value.
-///
-/// See [`quantile_linear_type7`] for the full table of quantile rules used across the workspace.
-pub fn quantile_rank(n: usize, quantile_fraction: f64) -> usize {
-    let target = quantile_fraction * n as f64;
-    (target.ceil() as usize)
-        .saturating_sub(1)
-        .min(n.saturating_sub(1))
-}
-
-/// Linear-interpolated quantile (NumPy default / Hyndman-Fan type 7) on a sorted slice of finite
-/// values, with probability `p` clamped to `[0.0, 1.0]`. Returns `NaN` for an empty slice.
-///
-/// # Quantile rules in this crate
-///
-/// | Rule | Function |
-/// | --- | --- |
-/// | Lower nearest rank (rio-tiler unweighted) | [`quantile_rank`] |
-/// | Weighted step (rio-tiler weighted) | [`compute_weighted_step_band_stats`] |
-/// | Weighted midpoint-CDF interpolation | [`crate::reducers`] (exact zonal statistics) |
-/// | NumPy linear (Hyndman-Fan type 7) | [`quantile_linear_type7`] / [`quantile_linear_type7_f32`] |
-///
-/// ```
-/// use exactcover::quantile_linear_type7;
-/// assert_eq!(quantile_linear_type7(&[1.0, 2.0, 3.0, 4.0], 0.5), 2.5);
-/// ```
-#[inline]
-pub fn quantile_linear_type7<T: Copy + Into<f64>>(sorted: &[T], p: f64) -> f64 {
-    let n = sorted.len();
-    if n == 0 {
-        return f64::NAN;
-    }
-    if n == 1 {
-        return sorted[0].into();
-    }
-    let pos = p.clamp(0.0, 1.0) * ((n - 1) as f64);
-    let lo = (pos.floor() as usize).min(n - 1);
-    let hi = (lo + 1).min(n - 1);
-    let frac = pos - (lo as f64);
-    let a: f64 = sorted[lo].into();
-    let b: f64 = sorted[hi].into();
-    if frac == 0.0 {
-        a
-    } else if frac == 1.0 {
-        b
-    } else if frac == 0.5 {
-        a.midpoint(b)
-    } else if (a < 0.0) != (b < 0.0) {
-        (1.0 - frac) * a + frac * b
-    } else {
-        a + frac * (b - a)
-    }
-}
-
-/// `f32` wrapper for [`quantile_linear_type7`], promoting endpoints to `f64` before interpolating.
-#[inline]
-pub fn quantile_linear_type7_f32(sorted: &[f32], p: f64) -> f64 {
-    quantile_linear_type7(sorted, p)
-}
-
-/// Coverage-weighted band statistics using rio-tiler's weighted-step quantile rule
-/// (`numpy.searchsorted(cumsum(weights), q * total)`).
-///
-/// Provides rio-tiler parity over a polygon's sub-pixel coverage grid.
-pub fn compute_weighted_step_band_stats(
-    values: &[f64],
-    coverage: &[f32],
-    description: &str,
-    opts: &StatsOptions,
-) -> BandStats {
-    let mut pairs: Vec<(f64, f32)> = values
-        .iter()
-        .zip(coverage)
-        .filter(|(v, _)| v.is_finite())
-        .map(|(&v, &w)| (if v == 0.0 { 0.0 } else { v }, w))
-        .collect();
-    pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let valid = pairs.len();
-    let covered = coverage.iter().filter(|&&c| c != 0.0).count();
-    let valid_percent = if covered == 0 {
-        0.0
-    } else {
-        ((valid as f64 / covered as f64).min(1.0) * 100.0 * 100.0).round() / 100.0
-    };
-
-    let mut keys: Vec<f64> = Vec::new();
-    let mut key_counts: Vec<u64> = Vec::new();
-    for &(v, _) in &pairs {
-        if keys.last() == Some(&v) {
-            *key_counts.last_mut().unwrap_or(&mut 0) += 1;
-        } else {
-            keys.push(v);
-            key_counts.push(1);
-        }
-    }
-
-    let histogram = if opts.categorical {
-        let integral = pairs.iter().all(|(v, _)| v.fract() == 0.0);
-        let wanted: &[f64] = match opts.categories.as_deref() {
-            Some(cats) if !cats.is_empty() => cats,
-            _ => &keys,
-        };
-        let counts: Vec<u64> = wanted
-            .iter()
-            .map(|c| {
-                let c = if *c == 0.0 { 0.0 } else { *c };
-                keys.binary_search_by(|k| k.total_cmp(&c))
-                    .map_or(0, |i| key_counts[i])
-            })
-            .collect();
-        let labels: Vec<serde_json::Value> = wanted
-            .iter()
-            .map(|&v| {
-                if integral && v.fract() == 0.0 && v.abs() < 9.0e15 {
-                    serde_json::json!(v as i64)
-                } else {
-                    serde_json::json!(v)
-                }
-            })
-            .collect();
-        BandHistogram::Categorical(serde_json::json!([counts, labels]))
-    } else {
-        let min_max = pairs.first().zip(pairs.last()).map(|(a, b)| (a.0, b.0));
-        let edges = match &opts.histogram_edges {
-            Some(edges) => Ok(edges.clone()),
-            None => crate::histogram::bin_edges(
-                opts.histogram_bins,
-                None,
-                opts.histogram_range,
-                min_max,
-                HistDtype::Float64,
-            ),
-        };
-        BandHistogram::from_edges(edges, |edges| {
-            let mut counts = vec![0; edges.len().saturating_sub(1)];
-            let mut binner = AscendingBins::new(&edges);
-            for &(v, _) in &pairs {
-                if let Some(bin) = binner.bin_of(v) {
-                    counts[bin] += 1;
-                }
-            }
-            BandHistogram::NumericInt(counts, edges)
-        })
-    };
-
-    let mut stats = BandStats {
-        min: None,
-        max: None,
-        mean: None,
-        count: StatCount::Float(0.0),
-        sum: 0.0,
-        std: None,
-        median: None,
-        majority: None,
-        minority: None,
-        unique: StatCount::Float(0.0),
-        valid_percent,
-        masked_pixels: StatCount::Float((values.len() - valid) as f64),
-        valid_pixels: StatCount::Float(valid as f64),
-        percentiles: opts.percentiles.iter().map(|&p| (p, None)).collect(),
-        histogram,
-        categories: None,
-        category_areas: None,
-        area: None,
-        length: None,
-        description: Some(description.to_string()),
-    };
-    if valid == 0 {
-        return stats;
-    }
-
-    let count: f64 = pairs.iter().map(|p| f64::from(p.1)).sum();
-    let sum: f64 = pairs.iter().map(|p| p.0 * f64::from(p.1)).sum();
-    let mean = sum / count;
-    let variance = pairs
-        .iter()
-        .map(|p| f64::from(p.1) * (p.0 - mean).powi(2))
-        .sum::<f64>()
-        / count;
-
-    let mut running = Vec::with_capacity(valid);
-    let mut acc = 0f64;
-    for p in &pairs {
-        acc += f64::from(p.1);
-        running.push(acc);
-    }
-    let total = acc;
-    let quantile = |q: f64| -> f64 {
-        if q >= 1.0 {
-            return pairs
-                .iter()
-                .rposition(|p| p.1 > 0.0)
-                .map_or(pairs[valid - 1].0, |i| pairs[i].0);
-        }
-        let target = q * total;
-        let at = running.partition_point(|c| *c < target).min(valid - 1);
-        pairs[at].0
-    };
-
-    let most = key_counts.iter().copied().max().unwrap_or(0);
-    let least = key_counts.iter().copied().min().unwrap_or(0);
-    let first_with = |n: u64| keys[key_counts.iter().position(|c| *c == n).unwrap_or(0)];
-
-    stats.min = Some(StatScalar::F64(pairs[0].0));
-    stats.max = Some(StatScalar::F64(pairs[valid - 1].0));
-    stats.mean = Some(mean);
-    stats.count = StatCount::Float(count);
-    stats.sum = sum;
-    stats.std = Some(variance.sqrt());
-    stats.median = Some(StatScalar::F64(quantile(0.5)));
-    stats.majority = Some(StatScalar::F64(first_with(most)));
-    stats.minority = Some(StatScalar::F64(first_with(least)));
-    stats.unique = StatCount::Float(keys.len() as f64);
-    stats.percentiles = opts
-        .percentiles
-        .iter()
-        .map(|&p| (p, Some(StatScalar::F64(quantile(p / 100.0)))))
-        .collect();
-    stats
-}
-
-/// Format a requested percentile as a statistics object key.
-pub fn percentile_key(p: f64) -> String {
-    if p.fract() == 0.0 {
-        format!("percentile_{}", p as i64)
-    } else {
-        format!("percentile_{p}")
-    }
-}
-
-/// Format a numeric category as a statistics object key.
-pub fn format_category_key(v: f64) -> String {
-    if v.fract() == 0.0 && v.abs() < 1e15 {
-        format!("{}", v as i64)
-    } else {
-        format!("{v}")
-    }
-}
-
-fn matches_category_filter(v: f64, filter: &Option<Vec<f64>>) -> bool {
-    match filter {
-        None => true,
-        Some(list) => list.iter().any(|&c| (c - v).abs() <= 1e-6),
-    }
-}
-
-/// Serialize an empty band with the requested percentile and histogram layout.
-pub fn empty_band_stats_json(
-    masked_px: usize,
-    description: &str,
-    opts: &StatsOptions,
-    dtype: HistDtype,
-) -> serde_json::Value {
-    BandStats::empty(
-        StatCount::Int(masked_px),
-        Some(description.to_string()),
-        opts,
-        dtype,
-    )
-    .to_json()
-}
-
-#[derive(Clone, Copy)]
-struct HistFinalizeParams<'a> {
-    denom_pixels: usize,
-    unscale: bool,
-    scale: f64,
-    offset: f64,
-    description: &'a str,
-    opts: &'a StatsOptions,
-    dtype: HistDtype,
 }
 
 impl BandStatsAcc {
-    fn finalize_hist_with_opts(hist: &[u64], params: HistFinalizeParams<'_>) -> BandStats {
-        let HistFinalizeParams {
-            denom_pixels,
-            unscale,
-            scale,
-            offset,
-            description,
-            opts,
+    /// Accumulator for a band of `sample` type, reserving `capacity_hint` values for bands that
+    /// collect values.
+    pub fn new(sample: SampleType, transform: ValueTransform, capacity_hint: usize) -> Self {
+        Self {
+            acc: Acc::for_sample_type(sample, capacity_hint),
+            transform,
+            dtype: DtypeRule::Sample(sample),
+        }
+    }
+
+    /// The bound value transform.
+    #[inline]
+    pub fn transform(&self) -> ValueTransform {
+        self.transform
+    }
+
+    /// Accumulate every sampled pixel of `region`.
+    pub fn push_tile(&mut self, data: &BandData<'_>, region: TileRegion) -> Result<()> {
+        if region.is_dense() {
+            self.acc.push_tile_unmasked(
+                data,
+                region.row_stride,
+                region.width,
+                region.height,
+                self.transform,
+            )
+        } else {
+            self.acc
+                .push_tile_strided(data, region.stride_window(), None, self.transform)
+        }
+    }
+
+    /// Accumulate the sampled pixels of `region` whose mask byte is non-zero. The mask is
+    /// row-major with one byte per sampled pixel (`width * height` bytes for a dense region).
+    pub fn push_tile_masked(
+        &mut self,
+        data: &BandData<'_>,
+        region: TileRegion,
+        mask: &[u8],
+    ) -> Result<()> {
+        if region.is_dense() {
+            self.acc.push_tile_masked(
+                data,
+                region.row_stride,
+                region.width,
+                region.height,
+                mask,
+                self.transform,
+            )
+        } else {
+            let (nx, ny) = region.sampled_dims();
+            check_mask_len(mask, nx, ny)?;
+            self.acc
+                .push_tile_strided(data, region.stride_window(), Some(mask), self.transform)
+        }
+    }
+
+    /// Accumulate the Cartesian product of local columns `xs` and rows `ys` in a buffer of
+    /// `row_stride` samples per row.
+    pub fn push_tile_coords(
+        &mut self,
+        data: &BandData<'_>,
+        row_stride: usize,
+        xs: &[usize],
+        ys: &[usize],
+    ) -> Result<()> {
+        self.acc
+            .push_tile_coords(data, row_stride, xs, ys, self.transform)
+    }
+
+    /// The band's statistics. `denom_pixels` is the number of pixels sampled, valid or not, for
+    /// `valid_percent` and `masked_pixels`. Histogram edges use the request's `dtype`, else the
+    /// sample type's rio-tiler precision. Fails when the histogram request is invalid.
+    // Runs once per band: keep it out of the caller that holds the per-tile accumulation loops.
+    #[inline(never)]
+    pub fn finish(self, denom_pixels: usize, opts: &StatsOptions) -> Result<BandStats> {
+        opts.histogram.validate()?;
+        let Self {
+            acc,
+            transform,
             dtype,
-        } = params;
+        } = self;
+        let unscale = transform.unscale();
+        let rule = |infer: &dyn Fn() -> HistDtype| {
+            opts.histogram.dtype().unwrap_or_else(|| match dtype {
+                DtypeRule::Sample(st) => HistDtype::for_sample_type(st, unscale),
+                DtypeRule::Infer => infer(),
+            })
+        };
+        let finish_hist = |hist: &mut [u64], st: SampleType| {
+            if let Some(nd) = transform.nodata
+                && nd.is_finite()
+                && (0.0..=(hist.len().saturating_sub(1) as f64)).contains(&nd)
+                && nd.fract() == 0.0
+            {
+                hist[nd as usize] = 0;
+            }
+            let dt = rule(&|| HistDtype::for_sample_type(st, unscale));
+            Self::finalize_hist(hist, denom_pixels, transform, opts, dt)
+        };
+        Ok(match acc {
+            Acc::HistU8(mut hist) => finish_hist(&mut hist[..], SampleType::Uint8),
+            Acc::HistU16(mut hist) => finish_hist(&mut hist[..], SampleType::Uint16),
+            Acc::Floats(vals) => {
+                let dt = rule(&|| {
+                    if vals.is_empty() {
+                        HistDtype::Float64
+                    } else {
+                        HistDtype::infer(vals.iter().copied())
+                    }
+                });
+                Self::finalize_sorted(vals, denom_pixels, opts, dt, sort_f32_radix)
+            }
+            Acc::Floats64(vals) => {
+                let dt = rule(&|| HistDtype::Float64);
+                Self::finalize_sorted(vals, denom_pixels, opts, dt, sort_f64_radix)
+            }
+        })
+    }
+}
+
+/// Unweighted statistics of a dense band, treating non-finite samples as masked. Quantiles use
+/// rio-tiler's lower nearest-rank rule; histogram edges are inferred from the values unless the
+/// request sets a `dtype`.
+///
+/// ```
+/// use exactcover::{StatsOptions, dense_stats};
+/// let stats = dense_stats(&[1.0_f32, f32::NAN, 3.0], &StatsOptions::default()).unwrap();
+/// assert_eq!(stats.mean, Some(2.0));
+/// assert_eq!(stats.valid_percent, 66.67);
+/// ```
+pub fn dense_stats<T: Sample>(pixels: &[T], opts: &StatsOptions) -> Result<BandStats> {
+    let finite = pixels.iter().map(|&v| v.to_f64()).filter(|v| v.is_finite());
+    let acc = if T::IS_F64 {
+        Acc::Floats64(finite.collect())
+    } else {
+        // `T` is `f32`, so the round trip through `f64` is exact.
+        Acc::Floats(finite.map(|v| v as f32).collect())
+    };
+    BandStatsAcc {
+        acc,
+        transform: ValueTransform::IDENTITY,
+        dtype: DtypeRule::Infer,
+    }
+    .finish(pixels.len(), opts)
+}
+
+/// Pixel sample types accepted by the zonal and dense reducers: `f32` and `f64`.
+///
+/// This trait is sealed.
+pub trait Sample: sealed::Sealed {}
+
+impl Sample for f32 {}
+impl Sample for f64 {}
+
+pub(crate) mod sealed {
+    use crate::histogram::HistDtype;
+
+    /// Precision-preserving sort keys and conversions for [`super::Sample`].
+    #[allow(unreachable_pub)]
+    pub trait Sealed: Copy {
+        type SortKey: Copy + Eq;
+        const HIST_DTYPE: Option<HistDtype>;
+        const IS_F64: bool;
+        fn to_f64(self) -> f64;
+        fn to_sort_key(self) -> Self::SortKey;
+        fn sort_key_to_f64(k: Self::SortKey) -> f64;
+        fn sort_keys(keys: &mut [Self::SortKey]);
+        fn sort_cov_vals(items: &mut [(Self::SortKey, f64)]);
+        fn sort_weighted_vals(items: &mut [(Self::SortKey, f64, f64)]);
+    }
+
+    impl Sealed for f32 {
+        type SortKey = u32;
+        const HIST_DTYPE: Option<HistDtype> = None;
+        const IS_F64: bool = false;
+        #[inline(always)]
+        fn to_f64(self) -> f64 {
+            f64::from(self)
+        }
+        #[inline(always)]
+        fn to_sort_key(self) -> u32 {
+            super::f32_to_sortable_u32(self)
+        }
+        #[inline(always)]
+        fn sort_key_to_f64(k: u32) -> f64 {
+            f64::from(super::sortable_u32_to_f32(k))
+        }
+        #[inline]
+        fn sort_keys(keys: &mut [u32]) {
+            super::radix_sort_by_u32(keys, |&k| k);
+        }
+        #[inline]
+        fn sort_cov_vals(items: &mut [(u32, f64)]) {
+            super::radix_sort_by_u32(items, |&(k, _)| k);
+        }
+        #[inline]
+        fn sort_weighted_vals(items: &mut [(u32, f64, f64)]) {
+            super::radix_sort_by_u32(items, |&(k, _, _)| k);
+        }
+    }
+
+    impl Sealed for f64 {
+        type SortKey = u64;
+        const HIST_DTYPE: Option<HistDtype> = Some(HistDtype::Float64);
+        const IS_F64: bool = true;
+        #[inline(always)]
+        fn to_f64(self) -> f64 {
+            self
+        }
+        #[inline(always)]
+        fn to_sort_key(self) -> u64 {
+            super::f64_to_sortable_u64(self)
+        }
+        #[inline(always)]
+        fn sort_key_to_f64(k: u64) -> f64 {
+            super::sortable_u64_to_f64(k)
+        }
+        #[inline]
+        fn sort_keys(keys: &mut [u64]) {
+            keys.sort_unstable();
+        }
+        #[inline]
+        fn sort_cov_vals(items: &mut [(u64, f64)]) {
+            items.sort_unstable_by_key(|&(k, _)| k);
+        }
+        #[inline]
+        fn sort_weighted_vals(items: &mut [(u64, f64, f64)]) {
+            items.sort_unstable_by_key(|&(k, _, _)| k);
+        }
+    }
+}
+
+#[inline(always)]
+fn sortable_u64_to_f64(k: u64) -> f64 {
+    let mask = (((k ^ 0x8000_0000_0000_0000) as i64) >> 63) as u64 | 0x8000_0000_0000_0000;
+    f64::from_bits(k ^ mask)
+}
+
+/// TiTiler-shaped JSON for [`BandStats`], used by the tests to keep their wire-level
+/// expectations readable. Not part of the API: shaping responses belongs to the caller.
+#[cfg(test)]
+pub(crate) mod test_json {
+    use super::{BandStats, GeomMeasure, Histogram, StatCount, StatScalar};
+    use serde_json::{Map, Value, json};
+
+    fn scalar(v: Option<StatScalar>) -> Value {
+        match v {
+            Some(StatScalar::F32(v)) => json!(v),
+            Some(StatScalar::F64(v)) => json!(v),
+            None => Value::Null,
+        }
+    }
+
+    fn count(c: StatCount) -> Value {
+        match c {
+            StatCount::Int(v) => json!(v),
+            StatCount::Float(v) => json!(v),
+        }
+    }
+
+    /// `percentile_2`, `percentile_2.5`, ...
+    pub(crate) fn percentile_key(p: f64) -> String {
+        if p.fract() == 0.0 {
+            format!("percentile_{}", p as i64)
+        } else {
+            format!("percentile_{p}")
+        }
+    }
+
+    /// Category key: integral values without a fraction.
+    pub(crate) fn category_key(v: f64) -> String {
+        if v.fract() == 0.0 && v.abs() < 1e15 {
+            format!("{}", v as i64)
+        } else {
+            format!("{v}")
+        }
+    }
+
+    /// The statistics object TiTiler would return (without `description`). Integer counts
+    /// (unweighted statistics) serialize as JSON integers, and so do integral category labels.
+    pub(crate) fn stats_json(s: &BandStats) -> Value {
+        let int = matches!(s.count, StatCount::Int(_));
+        let num = |v: f64| if int { json!(v as u64) } else { json!(v) };
+        let label = |v: f64| {
+            if int && v.fract() == 0.0 && v.abs() < 9.0e15 {
+                json!(v as i64)
+            } else {
+                json!(v)
+            }
+        };
+        let mut o = Map::new();
+        o.insert("min".into(), scalar(s.min));
+        o.insert("max".into(), scalar(s.max));
+        o.insert("mean".into(), json!(s.mean));
+        o.insert("count".into(), count(s.count));
+        o.insert("sum".into(), json!(s.sum));
+        o.insert("std".into(), json!(s.std));
+        o.insert("median".into(), scalar(s.median));
+        o.insert("majority".into(), scalar(s.majority));
+        o.insert("minority".into(), scalar(s.minority));
+        if let Some(u) = s.unique {
+            o.insert("unique".into(), count(u));
+        }
+        o.insert("valid_percent".into(), json!(s.valid_percent));
+        o.insert("masked_pixels".into(), count(s.masked_pixels));
+        o.insert("valid_pixels".into(), count(s.valid_pixels));
+        for &(p, v) in &s.percentiles {
+            o.insert(percentile_key(p), scalar(v));
+        }
+        let hist = match &s.histogram {
+            Some(Histogram::Numeric { counts, edges }) => {
+                json!([counts.iter().map(|&c| num(c)).collect::<Vec<_>>(), edges])
+            }
+            Some(Histogram::Categorical(pairs)) => json!([
+                pairs.iter().map(|&(_, c)| num(c)).collect::<Vec<_>>(),
+                pairs.iter().map(|&(v, _)| label(v)).collect::<Vec<_>>(),
+            ]),
+            None => json!({"error": "histogram bins cannot be represented"}),
+        };
+        o.insert("histogram".into(), hist);
+        if let Some(cats) = &s.categories {
+            let counts: Map<String, Value> = cats
+                .iter()
+                .map(|c| (category_key(c.value), num(c.count)))
+                .collect();
+            o.insert("categories".into(), Value::Object(counts));
+            if cats.iter().any(|c| c.area_m2.is_some())
+                || (cats.is_empty() && matches!(s.measure, GeomMeasure::Polygon { .. }))
+            {
+                let areas: Map<String, Value> = cats
+                    .iter()
+                    .map(|c| (category_key(c.value), json!(c.area_m2)))
+                    .collect();
+                o.insert("category_areas".into(), Value::Object(areas));
+            }
+        }
+        match s.measure {
+            GeomMeasure::None => {}
+            GeomMeasure::Polygon { area_m2 } => {
+                o.insert("area".into(), json!(area_m2));
+            }
+            GeomMeasure::Line { length_m } => {
+                o.insert("area".into(), Value::Null);
+                o.insert("length".into(), json!(length_m));
+            }
+            GeomMeasure::Point => {
+                o.insert("area".into(), Value::Null);
+            }
+        }
+        Value::Object(o)
+    }
+}
+
+impl BandStatsAcc {
+    fn finalize_hist(
+        hist: &[u64],
+        denom_pixels: usize,
+        transform: ValueTransform,
+        opts: &StatsOptions,
+        dtype: HistDtype,
+    ) -> BandStats {
+        let (unscale, scale, offset) = (transform.unscale(), transform.scale(), transform.offset());
         let valid_px: usize = hist.iter().map(|&c| c as usize).sum();
         let masked_px = denom_pixels.saturating_sub(valid_px);
         let valid_pct = if denom_pixels > 0 {
@@ -1314,12 +1506,7 @@ impl BandStatsAcc {
             0.0
         };
         if valid_px == 0 {
-            return BandStats::empty(
-                StatCount::Int(masked_px),
-                Some(description.to_owned()),
-                opts,
-                dtype,
-            );
+            return BandStats::empty(StatCount::Int(masked_px), opts, dtype);
         }
         let reverse = unscale && scale < 0.0;
         let to_val = |k: usize| -> f64 {
@@ -1347,19 +1534,16 @@ impl BandStatsAcc {
         let mut maj_cnt = 0usize;
         let mut min_val = f64::NAN;
         let mut min_cnt = usize::MAX;
-        let mut categories = if opts.categorical {
-            Some(serde_json::Map::new())
-        } else {
-            None
-        };
+        let filter = opts.histogram.categories();
+        let mut categories = opts.histogram.is_categorical().then(Vec::new);
         let mut cat_observed: Vec<(f64, u64)> = Vec::new();
 
         let mut flush_run = |v: f64, c: usize| {
             unique += 1;
             if let Some(ref mut cats) = categories {
                 cat_observed.push((v, c as u64));
-                if matches_category_filter(v, &opts.categories) {
-                    cats.insert(format_category_key(v), serde_json::json!(c));
+                if matches_category_filter(v, filter) {
+                    cats.push(category(v, c as f64));
                 }
             }
             if c > maj_cnt {
@@ -1420,7 +1604,7 @@ impl BandStatsAcc {
         let mean = sum / (valid_px as f64);
         let mut var_sum = 0.0f64;
         // Each distinct value goes to numpy's bin with its whole count.
-        let edges = opts.histogram_bin_edges(Some((min, max)), dtype);
+        let edges = opts.histogram.edges(Some((min, max)), dtype);
         let bins = edges.as_deref().unwrap_or_default();
         let mut counts = vec![0; bins.len().saturating_sub(1)];
         let mut ascending = AscendingBins::new(bins);
@@ -1442,9 +1626,15 @@ impl BandStatsAcc {
         }
         let std = (var_sum / (valid_px as f64)).sqrt();
         let histogram = if categories.is_some() {
-            BandHistogram::Categorical(build_categorical_histogram(&cat_observed, &opts.categories))
+            Some(Histogram::Categorical(categorical_pairs(
+                &cat_observed,
+                filter,
+            )))
         } else {
-            BandHistogram::from_edges(edges, |edges| BandHistogram::NumericInt(counts, edges))
+            edges.map(|edges| Histogram::Numeric {
+                counts: counts.iter().map(|&c| c as f64).collect(),
+                edges,
+            })
         };
         BandStats {
             min: Some(StatScalar::from(min)),
@@ -1456,7 +1646,7 @@ impl BandStatsAcc {
             median: Some(StatScalar::from(median)),
             majority: Some(StatScalar::from(maj_val)),
             minority: Some(StatScalar::from(min_val)),
-            unique: StatCount::Int(unique),
+            unique: Some(StatCount::Int(unique)),
             valid_percent: (valid_pct * 100.0).round() / 100.0,
             masked_pixels: StatCount::Int(masked_px),
             valid_pixels: StatCount::Int(valid_px),
@@ -1468,17 +1658,14 @@ impl BandStatsAcc {
                 .collect(),
             histogram,
             categories,
-            category_areas: None,
-            area: None,
-            length: None,
-            description: Some(description.to_string()),
+            measure: GeomMeasure::None,
+            residual_pixel_set: false,
         }
     }
 
     fn finalize_sorted<T>(
         mut vals: Vec<T>,
         denom_pixels: usize,
-        description: &str,
         opts: &StatsOptions,
         dtype: HistDtype,
         sort_vals: impl FnOnce(&mut [T]),
@@ -1495,12 +1682,7 @@ impl BandStatsAcc {
             0.0
         };
         if valid_px == 0 {
-            return BandStats::empty(
-                StatCount::Int(masked_px),
-                Some(description.to_owned()),
-                opts,
-                dtype,
-            );
+            return BandStats::empty(StatCount::Int(masked_px), opts, dtype);
         }
         sort_vals(&mut vals);
         let min = vals[0];
@@ -1535,11 +1717,8 @@ impl BandStatsAcc {
         let mut min_cnt = usize::MAX;
         let mut run_val = min;
         let mut run_cnt = 0usize;
-        let mut categories = if opts.categorical {
-            Some(serde_json::Map::new())
-        } else {
-            None
-        };
+        let filter = opts.histogram.categories();
+        let mut categories = opts.histogram.is_categorical().then(Vec::new);
         let mut cat_observed: Vec<(f64, u64)> = Vec::new();
         // Process in L1-resident 256-element blocks (identical sum/variance arithmetic
         // whether `categorical` is true or false):
@@ -1569,8 +1748,8 @@ impl BandStatsAcc {
             if let Some(ref mut cats) = categories {
                 let rf: f64 = val.into();
                 cat_observed.push((rf, cnt as u64));
-                if matches_category_filter(rf, &opts.categories) {
-                    cats.insert(format_category_key(rf), serde_json::json!(cnt));
+                if matches_category_filter(rf, filter) {
+                    cats.push(category(rf, cnt as f64));
                 }
             }
             if cnt > maj_cnt {
@@ -1648,7 +1827,7 @@ impl BandStatsAcc {
         };
         let mean_d = sum_d / n_f;
         let var_scaled = (sum_d2 / n_f - mean_d * mean_d).max(0.0);
-        let edges = opts.histogram_bin_edges(Some((min_f, max_f)), dtype);
+        let edges = opts.histogram.edges(Some((min_f, max_f)), dtype);
         let std = var_scaled.sqrt() * var_scale;
         let median = vals[quantile_rank(valid_px, 0.5)];
         let p_vals: Vec<T> = opts
@@ -1657,14 +1836,17 @@ impl BandStatsAcc {
             .map(|&p| vals[quantile_rank(valid_px, p.clamp(0.0, 100.0) / 100.0)])
             .collect();
         let histogram = if categories.is_some() {
-            BandHistogram::Categorical(build_categorical_histogram(&cat_observed, &opts.categories))
+            Some(Histogram::Categorical(categorical_pairs(
+                &cat_observed,
+                filter,
+            )))
         } else {
-            BandHistogram::from_edges(edges, |edges| {
+            edges.map(|edges| {
                 let counts = sorted_bin_ranges(&vals, &edges, |&v| v.into())
                     .iter()
-                    .map(|r| r.len() as u64)
+                    .map(|r| r.len() as f64)
                     .collect();
-                BandHistogram::NumericInt(counts, edges)
+                Histogram::Numeric { counts, edges }
             })
         };
         BandStats {
@@ -1677,7 +1859,7 @@ impl BandStatsAcc {
             median: Some(median.into()),
             majority: Some(maj_val.into()),
             minority: Some(min_val.into()),
-            unique: StatCount::Int(unique),
+            unique: Some(StatCount::Int(unique)),
             valid_percent: (valid_pct * 100.0).round() / 100.0,
             masked_pixels: StatCount::Int(masked_px),
             valid_pixels: StatCount::Int(valid_px),
@@ -1689,114 +1871,218 @@ impl BandStatsAcc {
                 .collect(),
             histogram,
             categories,
-            category_areas: None,
-            area: None,
-            length: None,
-            description: Some(description.to_string()),
+            measure: GeomMeasure::None,
+            residual_pixel_set: false,
+        }
+    }
+}
+
+/// Zero-based rank of a quantile fraction (0 to 1 inclusive) among `n` sorted values.
+/// With unit pixel weights, rio-tiler selects the first value whose cumulative count
+/// reaches `quantile_fraction * n`. An even count's median is the lower middle value.
+///
+/// See [`quantile_linear_type7`] for the full table of quantile rules used across the workspace.
+pub(crate) fn quantile_rank(n: usize, quantile_fraction: f64) -> usize {
+    let target = quantile_fraction * n as f64;
+    (target.ceil() as usize)
+        .saturating_sub(1)
+        .min(n.saturating_sub(1))
+}
+
+/// Linear-interpolated quantile (NumPy default / Hyndman-Fan type 7) on a sorted slice of finite
+/// values, with probability `p` clamped to `[0.0, 1.0]`. Returns `NaN` for an empty slice.
+///
+/// # Quantile rules in this crate
+///
+/// | Rule | Function |
+/// | --- | --- |
+/// | Lower nearest rank (rio-tiler unweighted) | [`quantile_rank`] |
+/// | Weighted step (rio-tiler weighted) | [`weighted_step_stats`] |
+/// | Weighted midpoint-CDF interpolation | [`crate::weighted_stats`] (exact zonal statistics) |
+/// | NumPy linear (Hyndman-Fan type 7) | [`quantile_linear_type7`] / [`quantile_linear_type7_f32`] |
+///
+/// `quantile_linear_type7(&[1.0, 2.0, 3.0, 4.0], 0.5) == 2.5`.
+#[inline]
+#[cfg(test)]
+pub(crate) fn quantile_linear_type7<T: Copy + Into<f64>>(sorted: &[T], p: f64) -> f64 {
+    let n = sorted.len();
+    if n == 0 {
+        return f64::NAN;
+    }
+    if n == 1 {
+        return sorted[0].into();
+    }
+    let pos = p.clamp(0.0, 1.0) * ((n - 1) as f64);
+    let lo = (pos.floor() as usize).min(n - 1);
+    let hi = (lo + 1).min(n - 1);
+    let frac = pos - (lo as f64);
+    let a: f64 = sorted[lo].into();
+    let b: f64 = sorted[hi].into();
+    if frac == 0.0 {
+        a
+    } else if frac == 1.0 {
+        b
+    } else if frac == 0.5 {
+        a.midpoint(b)
+    } else if (a < 0.0) != (b < 0.0) {
+        (1.0 - frac) * a + frac * b
+    } else {
+        a + frac * (b - a)
+    }
+}
+
+/// `f32` wrapper for [`quantile_linear_type7`], promoting endpoints to `f64` before interpolating.
+#[inline]
+#[cfg(test)]
+pub(crate) fn quantile_linear_type7_f32(sorted: &[f32], p: f64) -> f64 {
+    quantile_linear_type7(sorted, p)
+}
+
+/// Coverage-weighted band statistics using rio-tiler's weighted-step quantile rule
+/// (`numpy.searchsorted(cumsum(weights), q * total)`).
+///
+/// Provides rio-tiler parity over a polygon's sub-pixel coverage grid: `values[i]` has weight
+/// `coverage[i]`, non-finite values are masked. Fails when the slices differ in length or the
+/// histogram request is invalid.
+pub fn weighted_step_stats(
+    values: &[f64],
+    coverage: &[f32],
+    opts: &StatsOptions,
+) -> Result<BandStats> {
+    if values.len() != coverage.len() {
+        return Err(Error::LengthMismatch {
+            what: "coverage",
+            expected: values.len(),
+            actual: coverage.len(),
+        });
+    }
+    opts.histogram.validate()?;
+    let mut pairs: Vec<(f64, f32)> = values
+        .iter()
+        .zip(coverage)
+        .filter(|(v, _)| v.is_finite())
+        .map(|(&v, &w)| (if v == 0.0 { 0.0 } else { v }, w))
+        .collect();
+    pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let valid = pairs.len();
+    let covered = coverage.iter().filter(|&&c| c != 0.0).count();
+    let valid_percent = if covered == 0 {
+        0.0
+    } else {
+        ((valid as f64 / covered as f64).min(1.0) * 100.0 * 100.0).round() / 100.0
+    };
+
+    let mut keys: Vec<f64> = Vec::new();
+    let mut key_counts: Vec<u64> = Vec::new();
+    for &(v, _) in &pairs {
+        if keys.last() == Some(&v) {
+            *key_counts.last_mut().unwrap_or(&mut 0) += 1;
+        } else {
+            keys.push(v);
+            key_counts.push(1);
         }
     }
 
-    /// The band's statistics. `dtype` is the type numpy would build the histogram's edges in;
-    /// `None` takes it from the accumulator (integer bands, or float32 when unscaled) or, for
-    /// `f32` values of unknown source, infers it from the values.
-    // Runs once per band: keep it out of the caller that holds the per-tile accumulation loops.
-    #[inline(never)]
-    pub fn finalize(self, params: &BandStatsFinalize<'_>) -> serde_json::Value {
-        self.finalize_typed(params).to_json()
-    }
-
-    /// Finish accumulation and return the statistics for this band.
-    ///
-    /// A `HistU16` accumulator whose length is not exactly 65536 bins is malformed; it yields
-    /// empty statistics here. Use [`Self::try_finalize_typed`] to get an error instead.
-    pub fn finalize_typed(self, params: &BandStatsFinalize<'_>) -> BandStats {
-        let masked = params.denom_pixels;
-        let (opts, description, dtype) = (params.opts, params.description, params.dtype);
-        match self.try_finalize_typed(params) {
-            Ok(stats) => stats,
-            Err(_) => BandStats::empty(
-                StatCount::Int(masked),
-                Some(description.to_owned()),
-                opts,
-                dtype.unwrap_or(HistDtype::Float64),
-            ),
-        }
-    }
-
-    /// Like [`Self::finalize_typed`], but validates the accumulator at finalize time and returns
-    /// an error for a `HistU16` histogram that does not have exactly 65536 bins.
-    pub fn try_finalize_typed(self, params: &BandStatsFinalize<'_>) -> Result<BandStats, Error> {
-        if let Self::HistU16(hist) = &self
-            && hist.len() != 65_536
-        {
-            return Err(Error::BadRequest(format!(
-                "HistU16 accumulator requires 65536 bins, got {}",
-                hist.len()
-            )));
-        }
-        let hist_sample_type = match &self {
-            Self::HistU8(_) => SampleType::Uint8,
-            _ => SampleType::Uint16,
-        };
-        let BandStatsFinalize {
-            denom_pixels,
-            unscale,
-            scale,
-            offset,
-            nodata_override,
-            description,
-            opts,
-            dtype,
-        } = *params;
-        let finalize_hist = |hist: &mut [u64]| {
-            if let Some(nd) = nodata_override
-                && nd.is_finite()
-                && (0.0..=(hist.len().saturating_sub(1) as f64)).contains(&nd)
-                && nd.fract() == 0.0
-            {
-                hist[nd as usize] = 0;
+    let histogram = if opts.histogram.is_categorical() {
+        let wanted: &[f64] = opts.histogram.categories().unwrap_or(&keys);
+        let pairs: Vec<(f64, f64)> = wanted
+            .iter()
+            .map(|&c| {
+                let c = if c == 0.0 { 0.0 } else { c };
+                let n = keys
+                    .binary_search_by(|k| k.total_cmp(&c))
+                    .map_or(0, |i| key_counts[i]);
+                (c, n as f64)
+            })
+            .collect();
+        Some(Histogram::Categorical(pairs))
+    } else {
+        let min_max = pairs.first().zip(pairs.last()).map(|(a, b)| (a.0, b.0));
+        let dtype = opts.histogram.dtype().unwrap_or(HistDtype::Float64);
+        opts.histogram.edges(min_max, dtype).map(|edges| {
+            let mut counts = vec![0.0; edges.len().saturating_sub(1)];
+            let mut binner = AscendingBins::new(&edges);
+            for &(v, _) in &pairs {
+                if let Some(bin) = binner.bin_of(v) {
+                    counts[bin] += 1.0;
+                }
             }
-            Self::finalize_hist_with_opts(
-                hist,
-                HistFinalizeParams {
-                    denom_pixels,
-                    unscale,
-                    scale,
-                    offset,
-                    description,
-                    opts,
-                    dtype: dtype.unwrap_or(HistDtype::for_sample_type(hist_sample_type, unscale)),
-                },
-            )
-        };
-        Ok(match self {
-            Self::HistU8(mut hist) => finalize_hist(&mut hist),
-            Self::HistU16(mut hist) => finalize_hist(&mut hist),
-            Self::Floats(vals) => {
-                let eff_dtype = if vals.is_empty() {
-                    dtype.unwrap_or(HistDtype::Float64)
-                } else {
-                    dtype.unwrap_or_else(|| HistDtype::infer(vals.iter().copied()))
-                };
-                Self::finalize_sorted(
-                    vals,
-                    denom_pixels,
-                    description,
-                    opts,
-                    eff_dtype,
-                    sort_f32_radix,
-                )
-            }
-            Self::Floats64(vals) => Self::finalize_sorted(
-                vals,
-                denom_pixels,
-                description,
-                opts,
-                dtype.unwrap_or(HistDtype::Float64),
-                sort_f64_radix,
-            ),
+            Histogram::Numeric { counts, edges }
         })
+    };
+
+    let mut stats = BandStats {
+        min: None,
+        max: None,
+        mean: None,
+        count: StatCount::Float(0.0),
+        sum: 0.0,
+        std: None,
+        median: None,
+        majority: None,
+        minority: None,
+        unique: Some(StatCount::Float(0.0)),
+        valid_percent,
+        masked_pixels: StatCount::Float((values.len() - valid) as f64),
+        valid_pixels: StatCount::Float(valid as f64),
+        percentiles: opts.percentiles.iter().map(|&p| (p, None)).collect(),
+        histogram,
+        categories: None,
+        measure: GeomMeasure::None,
+        residual_pixel_set: false,
+    };
+    if valid == 0 {
+        return Ok(stats);
     }
+
+    let count: f64 = pairs.iter().map(|p| f64::from(p.1)).sum();
+    let sum: f64 = pairs.iter().map(|p| p.0 * f64::from(p.1)).sum();
+    let mean = sum / count;
+    let variance = pairs
+        .iter()
+        .map(|p| f64::from(p.1) * (p.0 - mean).powi(2))
+        .sum::<f64>()
+        / count;
+
+    let mut running = Vec::with_capacity(valid);
+    let mut acc = 0f64;
+    for p in &pairs {
+        acc += f64::from(p.1);
+        running.push(acc);
+    }
+    let total = acc;
+    let quantile = |q: f64| -> f64 {
+        if q >= 1.0 {
+            return pairs
+                .iter()
+                .rposition(|p| p.1 > 0.0)
+                .map_or(pairs[valid - 1].0, |i| pairs[i].0);
+        }
+        let target = q * total;
+        let at = running.partition_point(|c| *c < target).min(valid - 1);
+        pairs[at].0
+    };
+
+    let most = key_counts.iter().copied().max().unwrap_or(0);
+    let least = key_counts.iter().copied().min().unwrap_or(0);
+    let first_with = |n: u64| keys[key_counts.iter().position(|c| *c == n).unwrap_or(0)];
+
+    stats.min = Some(StatScalar::F64(pairs[0].0));
+    stats.max = Some(StatScalar::F64(pairs[valid - 1].0));
+    stats.mean = Some(mean);
+    stats.count = StatCount::Float(count);
+    stats.sum = sum;
+    stats.std = Some(variance.sqrt());
+    stats.median = Some(StatScalar::F64(quantile(0.5)));
+    stats.majority = Some(StatScalar::F64(first_with(most)));
+    stats.minority = Some(StatScalar::F64(first_with(least)));
+    stats.unique = Some(StatCount::Float(keys.len() as f64));
+    stats.percentiles = opts
+        .percentiles
+        .iter()
+        .map(|&p| (p, Some(StatScalar::F64(quantile(p / 100.0)))))
+        .collect();
+    Ok(stats)
 }
 
 #[inline(always)]
@@ -1904,14 +2190,14 @@ pub(crate) fn radix_sort_by_u32<T: Copy + Default>(data: &mut [T], key: impl Fn(
 
 /// Sort finite `f32` slices in ascending numerical order using fused-histogram 3-pass
 /// `11 + 11 + 10`-bit LSD radix sort (`O(N)`).
-pub fn sort_f32_radix(data: &mut [f32]) {
+pub(crate) fn sort_f32_radix(data: &mut [f32]) {
     radix_sort_by_u32(data, |&v| f32_to_sortable_u32(v));
 }
 
 /// Sort finite `f64` slices in ascending numerical order using fused-histogram 6-pass
 /// `11 + 11 + 11 + 11 + 10 + 10`-bit LSD radix sort (`O(N)`), skipping uniform passes
 /// (e.g. `f32`-promoted or integer-valued `f64` rasters skip the bottom 2–3 passes).
-pub fn sort_f64_radix(data: &mut [f64]) {
+pub(crate) fn sort_f64_radix(data: &mut [f64]) {
     let n = data.len();
     if n < 512 {
         data.sort_unstable_by(f64::total_cmp);

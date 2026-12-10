@@ -1,13 +1,14 @@
-//! Exact analytical (`exactextract`-style) sub-pixel coverage rasterizer,
-//! ellipsoidal area models, and geodesic ring densification.
+//! Exact analytical (`exactextract`-style) sub-pixel coverage rasterizer, mask projection onto a
+//! [`Grid`], and ellipsoidal per-cell area models.
 
 use std::cell::RefCell;
 use std::ops::Range;
 
 use crate::affine::Affine2D;
-use crate::error::Error;
+use crate::error::{Error, Result};
 use crate::geodesic::{WGS84_A, WGS84_E2, geodesic_inverse};
-use crate::polygon::PolygonMask;
+use crate::grid::{Grid, Window};
+use crate::polygon::{GeomKind, Polygon, PolygonMask, Ring};
 
 /// WGS84 semi-minor axis squared (m²).
 const WGS84_B2: f64 = WGS84_A * WGS84_A * (1.0 - WGS84_E2);
@@ -36,7 +37,7 @@ thread_local! {
 /// The ellipsoidal surface area between longitudes `[lam0, lam1]` and latitudes `[phi0, phi1]` is:
 /// `A = (b^2 / 2) * |lam1 - lam0| * |q(phi1) - q(phi0)|`.
 #[inline]
-pub fn wgs84_authalic_q(phi_rad: f64) -> f64 {
+pub(crate) fn wgs84_authalic_q(phi_rad: f64) -> f64 {
     let e = WGS84_E2.sqrt();
     let s = phi_rad.sin();
     let es = e * s;
@@ -45,7 +46,7 @@ pub fn wgs84_authalic_q(phi_rad: f64) -> f64 {
 
 /// Exact WGS84 ellipsoidal area (m²) of a geographic cell `[lon0, lon1] × [lat0, lat1]` in degrees.
 #[inline]
-pub fn wgs84_geographic_cell_area_m2(
+pub(crate) fn wgs84_geographic_cell_area_m2(
     lon0_deg: f64,
     lon1_deg: f64,
     lat0_deg: f64,
@@ -58,27 +59,16 @@ pub fn wgs84_geographic_cell_area_m2(
 }
 
 /// Minimum per-pixel weight to accumulate into weighted sums (`count`, `sum`, `area`, `mean`).
-pub const COV_EPS: f64 = 1e-12;
+pub(crate) const COV_EPS: f64 = 1e-12;
 
 /// Minimum per-pixel weight for pixel-set statistics (`valid_pixels`, `masked_pixels`,
 /// `valid_percent`, `min`, `max`, `unique`, `majority`, `minority`, categorical keys) so
 /// `1e-9..1e-8 px²` CRS round-trip residue on aligned boundaries never admits neighbor pixels.
-pub const PIXEL_SET_EPS: f64 = 1e-6;
-
-/// Dominant geometry dimension of a zone, which selects the zonal weighting scheme.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ZonalGeomKind {
-    /// Areal zone: pixels weighted by fractional coverage.
-    Polygon,
-    /// Linear zone: pixels weighted by clipped line length.
-    Line,
-    /// Point zone: each containing pixel weighted by point count.
-    Point,
-}
+pub(crate) const PIXEL_SET_EPS: f64 = 1e-6;
 
 /// Local WGS84 meridional radius `R_M`, prime-vertical radius `R_N`, and `|cos(phi)|` at `lat_deg`.
 #[inline]
-pub fn wgs84_radii_and_cos(lat_deg: f64) -> (f64, f64, f64) {
+pub(crate) fn wgs84_radii_and_cos(lat_deg: f64) -> (f64, f64, f64) {
     let phi = lat_deg.clamp(-89.9999, 89.9999).to_radians();
     let s = phi.sin();
     let denom = 1.0 - WGS84_E2 * s * s;
@@ -90,32 +80,28 @@ pub fn wgs84_radii_and_cos(lat_deg: f64) -> (f64, f64, f64) {
 
 /// WGS84 inverse-geodesic distance in metres between two `(lon, lat)` degree coordinates.
 ///
-/// WGS84 inverse-geodesic distance in metres between two `(lon, lat)` degree coordinates.
-///
 /// Returns [`Error::InvalidGeometry`] when any endpoint coordinate or resulting length is
 /// non-finite, or a latitude lies outside `[-90, 90]`.
 #[inline]
-pub fn wgs84_lonlat_segment_length_m(lo0: f64, la0: f64, lo1: f64, la1: f64) -> Result<f64, Error> {
+pub(crate) fn wgs84_lonlat_segment_length_m(lo0: f64, la0: f64, lo1: f64, la1: f64) -> Result<f64> {
     if !(lo0.is_finite() && la0.is_finite() && lo1.is_finite() && la1.is_finite()) {
-        return Err(Error::InvalidGeometry(
-            "non-finite cell-edge coordinate while measuring physical line length".into(),
+        return Err(Error::geometry(
+            "non-finite cell-edge coordinate while measuring physical line length",
         ));
     }
     if la0.abs() > 90.0 || la1.abs() > 90.0 {
-        return Err(Error::InvalidGeometry("latitude outside [-90, 90]".into()));
+        return Err(Error::geometry("latitude outside [-90, 90]"));
     }
     let len = geodesic_inverse(lo0, la0, lo1, la1).distance_m;
     if !len.is_finite() {
-        return Err(Error::InvalidGeometry(
-            "non-finite physical line segment length".into(),
-        ));
+        return Err(Error::geometry("non-finite physical line segment length"));
     }
     Ok(len)
 }
 
 /// Snap values within `1e-6` of an integer onto it.
 #[inline]
-pub fn snap_near_int(v: f64) -> f64 {
+pub(crate) fn snap_near_int(v: f64) -> f64 {
     let r = v.round();
     if (v - r).abs() < 1e-6 { r } else { v }
 }
@@ -174,54 +160,33 @@ fn wgs84_projected_pixel_area_m2(
 }
 
 /// Ellipsoidal pixel ground-area model over a native pixel window `[c0..c0+win_w) × [r0..r0+win_h)`.
-#[derive(Debug, Clone)]
-pub enum PixelAreaModel {
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum AreaModel {
     /// Constant area per pixel (variation `< 1e-6` across the window, e.g. small UTM polygon).
-    /// Allows skipping per-pixel area weighting in mean/std/quantiles (zero overhead).
     Constant(f64),
     /// Per-row exact area (m²) for Geographic and Web Mercator rasters (`O(win_h)`).
     PerRow(Vec<f64>),
-    /// Separable `col_widths[dx] * row_factors[dy]` exact area (m²) for non-uniform 1D geographic grids (`O(win_w + win_h)`).
-    Separable {
-        /// Per-column width factor, `win_w` long.
-        col_widths: Vec<f64>,
-        /// Per-row factor, `win_h` long.
-        row_factors: Vec<f64>,
-    },
-    /// Per-cell exact WGS84 ellipsoidal quad area (m²) for curvilinear / general non-affine grids.
-    PerCell {
-        /// Row-major per-cell area (m²), `win_w * win_h` long.
-        vals: Vec<f64>,
-        /// Window width in cells (row stride of `vals`).
-        win_w: usize,
-    },
-    /// Ground area of the clipped polygon in each cell, already integrated over its coverage.
-    Covered {
-        /// Row-major covered ground area (m²) per cell, `win_w * win_h` long.
-        vals: Vec<f64>,
-        /// Window width in cells (row stride of `vals`).
-        win_w: usize,
-    },
-    /// Coarse `N × N` bilinearly interpolated lattice for large projected polygons.
+    /// Coarse `N × N` bilinearly interpolated lattice for large projected windows.
     Lattice {
-        /// Lattice nodes along x.
         nx: usize,
-        /// Lattice nodes along y.
         ny: usize,
-        /// Row-major lattice node areas (m²), `nx * ny` long.
         vals: Vec<f64>,
-        /// Window width in cells the lattice spans.
         win_w: usize,
-        /// Window height in cells the lattice spans.
         win_h: usize,
     },
 }
 
-impl PixelAreaModel {
+impl AreaModel {
     /// Exact closed-form model for an axis-aligned WGS84 **geographic** (degrees) grid:
     /// per-row authalic band areas. Rotated grids fall back to [`Self::from_mapping`] with an
     /// identity mapping.
-    pub fn geographic(p2c: &Affine2D, c0: usize, r0: usize, win_w: usize, win_h: usize) -> Self {
+    pub(crate) fn geographic(
+        p2c: &Affine2D,
+        c0: usize,
+        r0: usize,
+        win_w: usize,
+        win_h: usize,
+    ) -> Self {
         if win_w == 0 || win_h == 0 {
             return Self::Constant(0.0);
         }
@@ -232,11 +197,8 @@ impl PixelAreaModel {
     }
 
     /// Exact per-row model for an axis-aligned grid whose x coordinate maps to longitude and y
-    /// coordinate to latitude independently (e.g. geographic degrees or spherical Web Mercator).
-    ///
-    /// `x_to_lon` and `y_to_lat` convert grid coordinates to degrees; each pixel row is the exact
-    /// authalic band between its two latitudes, and the column width is measured at column `c0`.
-    pub fn axis_aligned(
+    /// coordinate to latitude independently.
+    pub(crate) fn axis_aligned(
         p2c: &Affine2D,
         c0: usize,
         r0: usize,
@@ -259,17 +221,9 @@ impl PixelAreaModel {
         })
     }
 
-    /// Constant per-pixel area for grids in an ellipsoidal **equal-area** projection (Albers,
-    /// LAEA, cylindrical equal-area, ...): `|det(p2c)| * linear_unit_m²`.
-    pub fn equal_area(p2c: &Affine2D, linear_unit_m: f64) -> Self {
-        let det = (p2c.a * p2c.e - p2c.b * p2c.d).abs();
-        Self::Constant(det * linear_unit_m * linear_unit_m)
-    }
-
     /// General model for any projected / rotated grid: evaluates the exact WGS84 Jacobian on a
-    /// 5×5 lattice of in-window pixel centres. `crs_to_lonlat` maps grid coordinates to
-    /// `(lon, lat)` degrees.
-    pub fn from_mapping(
+    /// 5×5 lattice of in-window pixel centres.
+    pub(crate) fn from_mapping(
         p2c: &Affine2D,
         c0: usize,
         r0: usize,
@@ -348,34 +302,18 @@ impl PixelAreaModel {
         Self::PerRow(rows)
     }
 
-    /// Whether every pixel in the window has the same area ([`PixelAreaModel::Constant`]).
+    /// Whether every pixel in the window has the same area.
     #[inline(always)]
-    pub fn is_constant(&self) -> bool {
+    pub(crate) fn is_constant(&self) -> bool {
         matches!(self, Self::Constant(_))
     }
 
-    /// Physical polygon area, using the prepared boundary integral when available.
-    #[inline]
-    pub fn covered_area_at(&self, dx: usize, dy: usize, coverage: f64) -> f64 {
-        let area = self.area_at(dx, dy);
-        if matches!(self, Self::Covered { .. }) {
-            area
-        } else {
-            coverage * area
-        }
-    }
-
-    /// Area represented at this cell (m²). For a prepared polygon this is its covered area.
+    /// Ground area (m²) of the full cell at window offset `(dx, dy)`.
     #[inline(always)]
-    pub fn area_at(&self, dx: usize, dy: usize) -> f64 {
+    pub(crate) fn area_at(&self, dx: usize, dy: usize) -> f64 {
         match self {
             Self::Constant(a) => *a,
             Self::PerRow(rows) => rows[dy],
-            Self::Separable {
-                col_widths,
-                row_factors,
-            } => col_widths[dx] * row_factors[dy],
-            Self::PerCell { vals, win_w } | Self::Covered { vals, win_w } => vals[dy * win_w + dx],
             Self::Lattice {
                 nx,
                 ny,
@@ -408,6 +346,226 @@ impl PixelAreaModel {
                 top + (bot - top) * ty
             }
         }
+    }
+}
+
+/// How a [`CellAreas`] maps pixels to the ground, which decides how
+/// [`ProjectedMask::integrate_area`] measures partly covered cells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AreaSource {
+    /// Grid coordinates are WGS84 degrees.
+    Geographic,
+    /// Equal-area projection: ground area is proportional to planar area.
+    EqualArea,
+    /// A caller mapping to `(lon, lat)` that is not retained.
+    Mapped,
+}
+
+/// Ground area (m²) of each full cell over a window of a [`Grid`].
+///
+/// Build it with [`Self::geographic`] (WGS84 degree grids, exact authalic bands),
+/// [`Self::equal_area`] (equal-area projections, constant), [`Self::axis_aligned`] (independent
+/// longitude / latitude axes such as Web Mercator) or [`Self::from_mapping`] (any projection,
+/// via a grid-to-`(lon, lat)` closure). Feed it to [`crate::ZonalWeights`] through
+/// [`crate::AreaWeights::Cells`], or integrate a polygon's covered area with
+/// [`ProjectedMask::integrate_area`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct CellAreas {
+    model: AreaModel,
+    /// `None` for window-independent (constant) areas.
+    window: Option<Window>,
+    source: AreaSource,
+}
+
+/// Read-only view of a [`CellAreas`] layout, e.g. for uploading to a GPU.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub enum CellAreasView<'a> {
+    /// Every cell has this area (m²).
+    Constant(f64),
+    /// Area (m²) per window row, `height` long.
+    PerRow(&'a [f64]),
+    /// `nx × ny` row-major lattice of areas (m²) spanning the window corners to the window's
+    /// last pixel centres, interpolated bilinearly.
+    Lattice {
+        /// Lattice nodes along x.
+        nx: usize,
+        /// Lattice nodes along y.
+        ny: usize,
+        /// Row-major node areas (m²), `nx * ny` long.
+        values: &'a [f64],
+        /// Window width in cells.
+        width: usize,
+        /// Window height in cells.
+        height: usize,
+    },
+}
+
+impl CellAreas {
+    /// Exact per-row WGS84 authalic areas for a geographic (degree) grid over `window`. Rotated
+    /// grids use the Jacobian lattice of [`Self::from_mapping`] with an identity mapping.
+    pub fn geographic(grid: &Grid, window: Window) -> Self {
+        let t = grid.affine();
+        Self {
+            model: AreaModel::geographic(&t, window.col0, window.row0, window.width, window.height),
+            window: Some(window),
+            source: AreaSource::Geographic,
+        }
+    }
+
+    /// Constant per-cell area for a grid in an ellipsoidal **equal-area** projection (Albers,
+    /// LAEA, cylindrical equal-area, ...): `|det(affine)| * unit_m²`, where `unit_m` is the
+    /// length of one grid unit in metres. Fails unless `unit_m` is finite and positive.
+    pub fn equal_area(grid: &Grid, unit_m: f64) -> Result<Self> {
+        if !(unit_m.is_finite() && unit_m > 0.0) {
+            return Err(Error::InvalidMeasure {
+                what: "equal-area unit length",
+                value: unit_m,
+            });
+        }
+        let t = grid.affine();
+        let det = (t.a * t.e - t.b * t.d).abs();
+        Ok(Self {
+            model: AreaModel::Constant(det * unit_m * unit_m),
+            window: None,
+            source: AreaSource::EqualArea,
+        })
+    }
+
+    /// Exact per-row areas for an axis-aligned grid whose `x` maps to longitude and `y` to
+    /// latitude independently (e.g. spherical Web Mercator). `x_to_lon` and `y_to_lat` convert
+    /// grid coordinates to degrees.
+    pub fn axis_aligned(
+        grid: &Grid,
+        window: Window,
+        x_to_lon: impl Fn(f64) -> f64,
+        y_to_lat: impl Fn(f64) -> f64,
+    ) -> Self {
+        let t = grid.affine();
+        Self {
+            model: AreaModel::axis_aligned(
+                &t,
+                window.col0,
+                window.row0,
+                window.width,
+                window.height,
+                x_to_lon,
+                y_to_lat,
+            ),
+            window: Some(window),
+            source: AreaSource::Mapped,
+        }
+    }
+
+    /// Areas for any projected or rotated grid: the exact WGS84 Jacobian of `to_lonlat` (grid
+    /// coordinates to `(lon, lat)` degrees) on a 5×5 lattice of in-window pixel centres,
+    /// interpolated bilinearly (constant when the variation is below `1e-6`).
+    pub fn from_mapping(
+        grid: &Grid,
+        window: Window,
+        to_lonlat: impl Fn(f64, f64) -> (f64, f64),
+    ) -> Self {
+        let t = grid.affine();
+        Self {
+            model: AreaModel::from_mapping(
+                &t,
+                window.col0,
+                window.row0,
+                window.width,
+                window.height,
+                to_lonlat,
+            ),
+            window: Some(window),
+            source: AreaSource::Mapped,
+        }
+    }
+
+    /// The window these areas describe; `None` when they are the same everywhere on the grid.
+    #[inline]
+    pub fn window(&self) -> Option<Window> {
+        self.window
+    }
+
+    /// Area (m²) of the full cell at window offset `(dx, dy)`.
+    #[inline]
+    pub fn at(&self, dx: usize, dy: usize) -> f64 {
+        self.model.area_at(dx, dy)
+    }
+
+    /// Whether every cell has the same area.
+    #[inline]
+    pub fn is_constant(&self) -> bool {
+        self.model.is_constant()
+    }
+
+    /// Read-only view of the layout.
+    pub fn view(&self) -> CellAreasView<'_> {
+        match &self.model {
+            AreaModel::Constant(a) => CellAreasView::Constant(*a),
+            AreaModel::PerRow(rows) => CellAreasView::PerRow(rows),
+            AreaModel::Lattice {
+                nx,
+                ny,
+                vals,
+                win_w,
+                win_h,
+            } => CellAreasView::Lattice {
+                nx: *nx,
+                ny: *ny,
+                values: vals,
+                width: *win_w,
+                height: *win_h,
+            },
+        }
+    }
+
+    pub(crate) fn model(&self) -> &AreaModel {
+        &self.model
+    }
+
+    /// Check these areas describe `window` (window-independent areas always do).
+    pub(crate) fn check_window(&self, window: Window) -> Result<()> {
+        match self.window {
+            Some(w) if w != window => Err(Error::WindowMismatch {
+                what: "cell areas",
+                expected: window,
+                actual: w,
+            }),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Ground area (m²) of a polygon's interior inside each cell of a window, already integrated
+/// over the cell's coverage. Produced only by [`ProjectedMask::integrate_area`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct CoveredAreas {
+    window: Window,
+    values: Vec<f64>,
+}
+
+impl CoveredAreas {
+    /// The window the areas cover.
+    #[inline]
+    pub fn window(&self) -> Window {
+        self.window
+    }
+
+    /// Row-major covered areas (m²), `width * height` long.
+    #[inline]
+    pub fn as_slice(&self) -> &[f64] {
+        &self.values
+    }
+
+    /// Covered area (m²) of the cell at window offset `(dx, dy)`.
+    #[inline]
+    pub fn at(&self, dx: usize, dy: usize) -> f64 {
+        self.values[dy * self.window.width + dx]
+    }
+
+    /// Total covered area (m²).
+    pub fn total(&self) -> f64 {
+        self.values.iter().sum()
     }
 }
 
@@ -447,28 +605,6 @@ pub(crate) fn ring_lon_shifts_tol(ring: &[(f64, f64)], x_span: (f64, f64), eps: 
     shifts
 }
 
-/// Compute uniform `360°` longitude shifts (`0.0`, `+360.0`, `-360.0`) for a whole ring so that
-/// every overlapping shift intersects a geographic raster's native `[x_lo, x_hi]` longitude span
-/// without tearing or inverting rings that cross `0°` or `±180°`.
-pub fn ring_lon_shifts(ring: &[(f64, f64)], x_span: (f64, f64)) -> Vec<f64> {
-    ring_lon_shifts_tol(ring, x_span, 0.0)
-}
-/// Compute uniform `360°` longitude shifts for a whole ring against a geographic grid's native
-/// longitude span (`[0.0]` when the grid is not geographic).
-pub fn geo_ring_lon_shifts(ring: &[(f64, f64)], grid: &GridDesc, is_geo_dataset: bool) -> Vec<f64> {
-    if !is_geo_dataset {
-        return vec![0.0];
-    }
-    ring_lon_shifts(
-        ring,
-        affine_lon_span(
-            &grid.pixel_to_crs,
-            grid.width as usize,
-            grid.height as usize,
-        ),
-    )
-}
-
 /// Shift a single point's longitude by `±360°` if needed to land inside `[x_lo, x_hi]`.
 pub(crate) fn point_lon_shift(lon: f64, x_span: (f64, f64)) -> f64 {
     if !lon.is_finite() {
@@ -488,96 +624,8 @@ pub(crate) fn point_lon_shift(lon: f64, x_span: (f64, f64)) -> f64 {
     }
 }
 
-/// Shift a single point's longitude by `±360°` if needed to land inside a geographic raster's
-/// native `[x_lo, x_hi]` span.
-pub fn geo_point_lon_shift(lon: f64, grid: &GridDesc, is_geo_dataset: bool) -> f64 {
-    if !is_geo_dataset {
-        return lon;
-    }
-    point_lon_shift(
-        lon,
-        affine_lon_span(
-            &grid.pixel_to_crs,
-            grid.width as usize,
-            grid.height as usize,
-        ),
-    )
-}
-
-/// Visit vertices and optional intermediate samples of a WGS84 path with at least two points.
-/// Set `close_ring` for an open ring to sample its closing edge without repeating the first vertex.
-pub fn visit_densified_lonlat(
-    ring: &[(f64, f64)],
-    densify_lonlat: bool,
-    total_vertices_hint: usize,
-    close_ring: bool,
-    mut visit: impl FnMut(f64, f64),
-) {
-    if ring.len() < 2 {
-        return;
-    }
-    if !densify_lonlat {
-        for &(lo, la) in ring {
-            visit(lo, la);
-        }
-        return;
-    }
-    let max_step_deg = if total_vertices_hint > 2048 {
-        0.1
-    } else {
-        0.01
-    };
-    for i in 0..ring.len() {
-        let (x0, y0) = ring[i];
-        visit(x0, y0);
-        if i + 1 < ring.len() || close_ring {
-            let (x1, y1) = ring[(i + 1) % ring.len()];
-            let dist = (x1 - x0).hypot(y1 - y0);
-            if dist > max_step_deg {
-                let segs = ((dist / max_step_deg).ceil() as usize).clamp(1, 64);
-                for k in 1..segs {
-                    let t = k as f64 / segs as f64;
-                    visit(x0 + t * (x1 - x0), y0 + t * (y1 - y0));
-                }
-            }
-        }
-    }
-}
-
-/// Densify a ring in WGS84 `(lon, lat)` degrees (when `densify_lonlat` is `true`) and project
-/// each vertex to pixel coordinates with `project_lonlat`, snapping near-integer grid coordinates
-/// via [`snap_near_int`].
-///
-/// Tolerance: `0.01°` (~1.1 km) for normal polygons (`<= 2048` vertices), relaxed to `0.1°` for
-/// high-vertex polygons (`> 2048` vertices), capped at 64 subdivisions per edge.
-/// Vertices where `project_lonlat` returns `None` are emitted as `(f64::NAN, f64::NAN)`.
-pub fn densify_ring_lonlat_with(
-    ring: &[(f64, f64)],
-    densify_lonlat: bool,
-    total_vertices_hint: usize,
-    project_lonlat: impl Fn(f64, f64) -> Option<(f64, f64)>,
-) -> Vec<(f64, f64)> {
-    if ring.len() < 2 {
-        return Vec::new();
-    }
-    let mut out = Vec::with_capacity(ring.len());
-    visit_densified_lonlat(
-        ring,
-        densify_lonlat,
-        total_vertices_hint,
-        false,
-        |lon, lat| {
-            let (col, row) = project_lonlat(lon, lat).unwrap_or((f64::NAN, f64::NAN));
-            // Snap vertices within 1e-6 px of an integer grid line onto it before clipping so
-            // CRS round-trip noise (e.g. UTM -> WGS84 -> UTM ~1e-9 px) never bleeds into neighbors.
-            out.push((snap_near_int(col), snap_near_int(row)));
-        },
-    );
-    out
-}
-
 /// Bounding box of the finite points, in `[min_x, min_y, max_x, max_y]` order.
-pub fn finite_points_bounds<'a>(
+pub(crate) fn finite_points_bounds<'a>(
     points: impl IntoIterator<Item = &'a (f64, f64)>,
 ) -> Option<[f64; 4]> {
     let mut b = [
@@ -601,7 +649,7 @@ pub fn finite_points_bounds<'a>(
 
 /// Signed planar shoelace area, implicitly closing the ring. Counterclockwise rings are positive.
 #[inline]
-pub fn ring_signed_area(ring: &[(f64, f64)]) -> f64 {
+pub(crate) fn ring_signed_area(ring: &[(f64, f64)]) -> f64 {
     if ring.len() < 3 {
         return 0.0;
     }
@@ -763,7 +811,7 @@ fn containing_cell(a: f64, b: f64) -> i64 {
 /// Polygon coverage needs three `f64` planes per window (the output plus two scratch planes), so
 /// this bounds the transient allocation at roughly 1.5 GiB. Larger areas should be processed as
 /// stitched subwindows, which produce bit-identical results.
-pub const MAX_COVERAGE_WINDOW_CELLS: usize = 1 << 26;
+pub(crate) const MAX_COVERAGE_WINDOW_CELLS: usize = 1 << 26;
 
 /// Largest window origin + extent accepted on either axis (`2^53`), so every cell index is an
 /// exactly representable `f64` and `i64` arithmetic on window bounds cannot overflow.
@@ -776,7 +824,7 @@ fn checked_window_cells(
     win_w: usize,
     win_h: usize,
     max_cells: usize,
-) -> Result<usize, Error> {
+) -> Result<usize> {
     let too_large = || Error::WindowTooLarge {
         width: win_w,
         height: win_h,
@@ -792,36 +840,18 @@ fn checked_window_cells(
             .is_some_and(|end| end as u64 <= MAX_WINDOW_COORD)
     };
     if !fits(c0, win_w) || !fits(r0, win_h) {
-        return Err(Error::BadRequest(format!(
+        return Err(Error::InvalidInput(format!(
             "coverage window origin ({c0}, {r0}) + extent ({win_w}, {win_h}) exceeds 2^53"
         )));
     }
     Ok(n_px)
 }
 
-/// Rasterize exact analytical coverage fractions `∈ [0.0, 1.0]` for a collection of polygons
-/// (each polygon = `[outer_ring, hole1, ...]`, coordinates in native pixel space), optional
-/// polylines (weighted by clipped segment length per cell, clamped to `1.0`), and optional
-/// points (weight `1.0` at the containing pixel) over window `[c0..c0+win_w) × [r0..r0+win_h)`.
-///
-/// This is the infallible legacy entry point. It applies the same window validation as
-/// [`try_rasterize_exact_coverage`] (default cap [`MAX_COVERAGE_WINDOW_CELLS`]) and returns an
-/// **empty** vector, without allocating, when the window is rejected. Prefer
-/// [`try_rasterize_exact_coverage`] to observe the error.
-///
-/// # Coverage semantics
-///
-/// * Cell coverage is exact: no small-value cutoff is applied, so a polygon of area
-///   `2⁻⁴⁰ px²` yields `≈ 9.09e-13` in its cell. Consumers that want to ignore floating-point
-///   residue should threshold themselves (see [`COV_EPS`] / [`PIXEL_SET_EPS`]).
-/// * Holes subtract from their own polygon's outer ring.
-/// * Separate polygons in `polygons_px` are combined by **capped addition**: each polygon's
-///   per-cell coverage is clamped to `[0, 1]`, then added to the running cell value, which is
-///   clamped to `1.0`. For non-overlapping parts (any OGC-valid `MultiPolygon`) this equals the
-///   exact union. For overlapping parts it over-counts the overlap up to the `1.0` cap: two
-///   identical quarter-cell polygons give `0.5`, not `0.25`. Dissolve overlapping inputs first
-///   if true union coverage is needed.
-pub fn rasterize_exact_coverage(
+/// Rasterize exact analytical coverage fractions for pixel-space polygons, polylines and points
+/// over window `[c0..c0+win_w) × [r0..r0+win_h)`, rejecting windows above
+/// [`MAX_COVERAGE_WINDOW_CELLS`] before allocating. See [`Coverage::rasterize`] for the
+/// semantics.
+pub(crate) fn try_rasterize_exact_coverage(
     polygons_px: &[Vec<Vec<(f64, f64)>>],
     lines_px: &[Vec<(f64, f64)>],
     points_px: &[(f64, f64)],
@@ -829,25 +859,7 @@ pub fn rasterize_exact_coverage(
     r0: usize,
     win_w: usize,
     win_h: usize,
-) -> Vec<f64> {
-    try_rasterize_exact_coverage(polygons_px, lines_px, points_px, c0, r0, win_w, win_h)
-        .unwrap_or_default()
-}
-
-/// Fallible [`rasterize_exact_coverage`] with the default [`MAX_COVERAGE_WINDOW_CELLS`] cap.
-///
-/// Returns [`Error::WindowTooLarge`] when `win_w × win_h` overflows or exceeds the cap, and
-/// [`Error::BadRequest`] when the window origin plus extent exceeds `2^53` on either axis. Both
-/// checks happen before any allocation.
-pub fn try_rasterize_exact_coverage(
-    polygons_px: &[Vec<Vec<(f64, f64)>>],
-    lines_px: &[Vec<(f64, f64)>],
-    points_px: &[(f64, f64)],
-    c0: usize,
-    r0: usize,
-    win_w: usize,
-    win_h: usize,
-) -> Result<Vec<f64>, Error> {
+) -> Result<Vec<f64>> {
     try_rasterize_exact_coverage_with_limit(
         polygons_px,
         lines_px,
@@ -862,7 +874,7 @@ pub fn try_rasterize_exact_coverage(
 
 /// [`try_rasterize_exact_coverage`] with a caller-chosen cap on `win_w × win_h` cells.
 #[allow(clippy::too_many_arguments)]
-pub fn try_rasterize_exact_coverage_with_limit(
+pub(crate) fn try_rasterize_exact_coverage_with_limit(
     polygons_px: &[Vec<Vec<(f64, f64)>>],
     lines_px: &[Vec<(f64, f64)>],
     points_px: &[(f64, f64)],
@@ -871,7 +883,7 @@ pub fn try_rasterize_exact_coverage_with_limit(
     win_w: usize,
     win_h: usize,
     max_cells: usize,
-) -> Result<Vec<f64>, Error> {
+) -> Result<Vec<f64>> {
     let n_px = checked_window_cells(c0, r0, win_w, win_h, max_cells)?;
     let mut cov = vec![0.0_f64; n_px];
     if n_px == 0 {
@@ -1048,7 +1060,7 @@ pub(crate) fn for_each_polygon_coverage_tile(
     (c0, r0, win_w, win_h): (usize, usize, usize, usize),
     max_tile_cells: usize,
     mut visit: impl FnMut(usize, usize, usize, usize, &[f64]),
-) -> Result<(), Error> {
+) -> Result<()> {
     if win_w == 0 || win_h == 0 || !polygons_px.iter().any(|p| polygon_has_area(p)) {
         return Ok(());
     }
@@ -1081,7 +1093,7 @@ pub(crate) fn for_each_polygon_coverage_tile(
 /// unconstrained pixel-unit length and pure points accumulate counts, whereas when polygons are
 /// present line coverage is capped at `1.0` and points set their pixel to `1.0`.
 #[allow(clippy::too_many_arguments)]
-pub fn rasterize_lines_and_points_into(
+pub(crate) fn rasterize_lines_and_points_into(
     lines_px: &[Vec<(f64, f64)>],
     points_px: &[(f64, f64)],
     has_polygons: bool,
@@ -1166,16 +1178,16 @@ fn for_each_clipped_line_cell_segment(
 ///
 /// Returns [`Error::InvalidGeometry`] if any clipped cell-edge endpoint maps to a non-finite
 /// `(lon, lat)` coordinate or produces a non-finite segment length, and
-/// [`Error::WindowTooLarge`] / [`Error::BadRequest`] (before allocating) for a window that
+/// [`Error::WindowTooLarge`] / [`Error::InvalidInput`] (before allocating) for a window that
 /// [`try_rasterize_exact_coverage`] would reject.
-pub fn rasterize_line_geodesic_lengths_m_with<F>(
+pub(crate) fn rasterize_line_geodesic_lengths_m_with<F>(
     lines_px: &[Vec<(f64, f64)>],
     c0: usize,
     r0: usize,
     win_w: usize,
     win_h: usize,
     mut pixel_to_lonlat: F,
-) -> Result<Vec<f64>, Error>
+) -> Result<Vec<f64>>
 where
     F: FnMut(f64, f64) -> (f64, f64),
 {
@@ -1209,29 +1221,28 @@ where
     Ok(len_m)
 }
 
-/// Compute per-cell WGS84 geodesic segment lengths (metres) for `LineString` / `MultiLineString`
-/// features over `[c0..c0+win_w) × [r0..r0+win_h)` on an affine grid. `crs_to_lonlat` maps grid
-/// coordinates to `(lon, lat)` degrees (identity for a WGS84 geographic grid).
-///
-/// Returns [`Error::InvalidGeometry`] if any clipped cell-edge endpoint maps to a non-finite
-/// `(lon, lat)` coordinate or produces a non-finite segment length.
-pub fn rasterize_line_geodesic_lengths_m(
+/// Per-cell planar segment lengths (grid units) over `[c0..c0+win_w) × [r0..r0+win_h)`, each
+/// clipped pixel-space span mapped through `p2c`.
+pub(crate) fn rasterize_line_planar_lengths(
     lines_px: &[Vec<(f64, f64)>],
     p2c: &Affine2D,
-    c0: usize,
-    r0: usize,
-    win_w: usize,
-    win_h: usize,
-    crs_to_lonlat: impl Fn(f64, f64) -> (f64, f64),
-) -> Result<Vec<f64>, Error> {
-    rasterize_line_geodesic_lengths_m_with(lines_px, c0, r0, win_w, win_h, |px, py| {
-        let (sx, sy) = p2c.forward(px, py);
-        crs_to_lonlat(sx, sy)
-    })
+    (c0, r0, win_w, win_h): (usize, usize, usize, usize),
+) -> Result<Vec<f64>> {
+    let n_px = checked_window_cells(c0, r0, win_w, win_h, MAX_COVERAGE_WINDOW_CELLS)?;
+    let mut len = vec![0.0_f64; n_px];
+    if n_px == 0 {
+        return Ok(len);
+    }
+    for_each_clipped_line_cell_segment(lines_px, c0, r0, win_w, win_h, |idx, a, b| {
+        let (ax, ay) = p2c.forward(a.0, a.1);
+        let (bx, by) = p2c.forward(b.0, b.1);
+        len[idx] += (bx - ax).hypot(by - ay);
+    });
+    Ok(len)
 }
 
 /// Exact shoelace area (in squared native IFD pixels) of a single polygon ring.
-pub fn ring_area_px(ring: &[(f64, f64)]) -> f64 {
+pub(crate) fn ring_area_px(ring: &[(f64, f64)]) -> f64 {
     if ring.len() < 3 {
         return 0.0;
     }
@@ -1266,7 +1277,8 @@ fn sum_union_coverage(polys: &[Vec<Vec<(f64, f64)>>], width: usize, height: usiz
     let mut sum = 0.0;
     for y in (0..height).step_by(rows) {
         for x in (0..width).step_by(cols) {
-            let coverage = rasterize_exact_coverage(
+            // Tiles are at most 32K cells at small origins, so the window check cannot fail.
+            let coverage = try_rasterize_exact_coverage(
                 polys,
                 &[],
                 &[],
@@ -1274,7 +1286,8 @@ fn sum_union_coverage(polys: &[Vec<Vec<(f64, f64)>>], width: usize, height: usiz
                 y,
                 cols.min(width - x),
                 rows.min(height - y),
-            );
+            )
+            .unwrap_or_default();
             for fraction in coverage {
                 sum += fraction;
             }
@@ -1302,7 +1315,7 @@ fn sum_union_coverage(polys: &[Vec<Vec<(f64, f64)>>], width: usize, height: usiz
 /// cells. Parts spanning more than eight longitude turns are approximated using their first
 /// eight turns. Overlaps that only partly cover a pixel are measured at that clamped-coverage precision.
 #[allow(clippy::too_many_arguments)]
-pub fn polygon_union_area_px(
+pub(crate) fn polygon_union_area_px(
     planar_polys_px: &[Vec<Vec<(f64, f64)>>],
     parts_area_px: f64,
     lon_period_px: Option<f64>,
@@ -1445,16 +1458,9 @@ pub fn polygon_union_area_px(
     union.min(parts_area_px)
 }
 
-/// Width of one 360° longitude turn in pixel columns for a geographic grid whose columns map
-/// linearly to longitude (no rotation), else `None`.
-pub fn lon_period_px(pixel_to_crs: &Affine2D, is_geographic: bool) -> Option<f64> {
-    (is_geographic && pixel_to_crs.b == 0.0 && pixel_to_crs.d == 0.0 && pixel_to_crs.a != 0.0)
-        .then(|| 360.0 / pixel_to_crs.a.abs())
-}
-
 /// Total unclipped area (in squared native IFD pixels) of a polygon / MultiPolygon in IFD pixel
 /// coordinates, including any portion extending outside the raster extent.
-pub fn polygon_total_area_px(polys_px: &[Vec<Vec<(f64, f64)>>]) -> f64 {
+pub(crate) fn polygon_total_area_px(polys_px: &[Vec<Vec<(f64, f64)>>]) -> f64 {
     let mut total = 0.0_f64;
     for poly in polys_px {
         if let Some(outer) = poly.first() {
@@ -1468,23 +1474,26 @@ pub fn polygon_total_area_px(polys_px: &[Vec<Vec<(f64, f64)>>]) -> f64 {
     total
 }
 
+/// A polygon's rings in pixel coordinates.
+pub(crate) type PolygonPx = Vec<Vec<(f64, f64)>>;
+
 /// One unshifted copy of each polygon part, collected while a projection loop pushes every
 /// antimeridian-shifted copy of each part into its own list. Only multi-part geometries need it
 /// ([`polygon_union_area_px`] returns the parts' area for one part), so it stays empty otherwise.
-#[derive(Debug, Default)]
-pub struct PlanarParts {
+#[derive(Debug, Clone)]
+pub(crate) struct PlanarParts {
     multi: bool,
     shifted: bool,
     /// One unshifted pixel-space copy per polygon part (empty for single-part geometries).
-    pub polys_px: Vec<Vec<Vec<(f64, f64)>>>,
+    pub(crate) polys_px: Vec<Vec<Vec<(f64, f64)>>>,
     /// The grid's [`lon_period_px`], passed on to [`polygon_union_area_px`].
-    pub lon_period_px: Option<f64>,
+    pub(crate) lon_period_px: Option<f64>,
 }
 
 impl PlanarParts {
     /// Start collecting for a geometry with `parts` polygon parts on a grid whose longitude
     /// period is `lon_period_px` columns (see [`lon_period_px`]).
-    pub fn new(parts: usize, lon_period_px: Option<f64>) -> Self {
+    pub(crate) fn new(parts: usize, lon_period_px: Option<f64>) -> Self {
         Self {
             multi: parts > 1,
             shifted: false,
@@ -1493,129 +1502,431 @@ impl PlanarParts {
         }
     }
 
-    /// Record one part, given its shifts and its projected copies in the same order; `project`
-    /// projects the part with a given shift, and runs only when no copy is unshifted.
-    pub fn add(
+    /// Record one part from its `(shift, projected copy)` pairs; `project` projects the part with
+    /// a given shift, and runs only when several copies exist and none is unshifted.
+    pub(crate) fn add(
         &mut self,
-        shifts: &[f64],
-        copies: &[Vec<Vec<(f64, f64)>>],
-        project: impl FnOnce(f64) -> Vec<Vec<(f64, f64)>>,
+        copies: &[(f64, PolygonPx)],
+        project: impl FnOnce(f64) -> PolygonPx,
     ) {
         self.shifted |= copies.len() > 1;
         if !self.multi {
             return;
         }
-        if copies.len() == 1 {
+        let copy = match copies {
             // A single copy is already normalized into the raster's periodic longitude frame
             // (e.g. `[-20, -10]` shifted by `+360` aligns with `[340, 350]` on a `0..360` raster).
-            self.polys_px.push(copies[0].clone());
-        } else {
-            // `shifts` and `copies` should be in lockstep; if they are not, a missing copy falls
-            // back to projecting the part unshifted instead of indexing out of bounds.
-            match shifts
-                .iter()
-                .position(|&s| s == 0.0)
-                .and_then(|i| copies.get(i))
-            {
-                Some(copy) => self.polys_px.push(copy.clone()),
-                None => self.polys_px.push(project(0.0)),
-            }
-        }
+            [(_, only)] => only.clone(),
+            _ => match copies.iter().find(|(shift, _)| *shift == 0.0) {
+                Some((_, copy)) => copy.clone(),
+                None => project(0.0),
+            },
+        };
+        self.polys_px.push(copy);
     }
 
     /// Whether coverage rasterized from all copies can stand in for the union: no part had more
     /// than one copy. (A part whose only copy is shifted puts its unshifted copy outside the
     /// window, which [`polygon_union_area_px`] already checks.)
-    pub fn coverage_matches(&self) -> bool {
+    pub(crate) fn coverage_matches(&self) -> bool {
         !self.shifted
     }
 }
 
-/// A [`PolygonMask`] projected into pixel space, with its clamped raster window
-/// `[c0, c1) × [r0, r1)`. Returned by [`project_mask_to_grid`] / [`project_mask_to_grid_with`].
-#[derive(Debug)]
-pub struct ProjectedMaskWindow {
+/// A [`PolygonMask`] projected into a [`Grid`]'s pixel space, with the window of grid pixels it
+/// touches. Produced by [`PolygonMask::project`] / [`PolygonMask::project_with`].
+#[derive(Debug, Clone)]
+pub struct ProjectedMask {
     /// Pixel-space polygons, including antimeridian-shifted copies.
-    pub polys_px: Vec<Vec<Vec<(f64, f64)>>>,
-    /// One unshifted copy per polygon part, for [`polygon_union_area_px`].
-    pub planar: PlanarParts,
+    polys_px: Vec<Vec<Vec<(f64, f64)>>>,
+    planar: PlanarParts,
     /// Exact total area of the polygon parts in squared pixels (one copy per part).
-    pub poly_area_px: f64,
-    /// Pixel-space polylines, including antimeridian-shifted copies.
-    pub lines_px: Vec<Vec<(f64, f64)>>,
-    /// Pixel-space points (`NaN` for points that failed to project).
-    pub pts_px: Vec<(f64, f64)>,
-    /// First column of the clamped window.
-    pub c0: usize,
-    /// One past the last column of the clamped window.
-    pub c1: usize,
-    /// First row of the clamped window.
-    pub r0: usize,
-    /// One past the last row of the clamped window.
-    pub r1: usize,
-    /// Whether the geometry extends beyond the raster and was clamped.
-    pub clipped_outside: bool,
+    poly_area_px: f64,
+    lines_px: Vec<Vec<(f64, f64)>>,
+    pts_px: Vec<(f64, f64)>,
+    window: Option<Window>,
+    clipped_outside: bool,
+    kind: Option<GeomKind>,
+    grid: Grid,
 }
 
-impl ProjectedMaskWindow {
-    /// Whether the clamped window contains no pixels.
+impl ProjectedMask {
+    /// The grid pixels the geometry touches, clamped to the grid; `None` when it misses the grid.
     #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.c1 <= self.c0 || self.r1 <= self.r0
+    pub fn window(&self) -> Option<Window> {
+        self.window
     }
 
-    /// Larger of the window's width and height in pixels.
+    /// Whether part of the geometry lies outside the grid.
     #[inline]
-    pub fn max_dim(&self) -> usize {
-        self.c1
-            .saturating_sub(self.c0)
-            .max(self.r1.saturating_sub(self.r0))
+    pub fn clipped_outside(&self) -> bool {
+        self.clipped_outside
+    }
+
+    /// The mask's geometry kind (`None` for an empty mask).
+    #[inline]
+    pub fn kind(&self) -> Option<GeomKind> {
+        self.kind
+    }
+
+    /// The grid the mask was projected onto.
+    #[inline]
+    pub fn grid(&self) -> &Grid {
+        &self.grid
+    }
+
+    /// Area in squared pixels of the union of the polygon parts, including any part outside the
+    /// grid, with overlapping parts (and parts a whole longitude turn apart on a geographic grid)
+    /// counted once. Zero for masks without polygons.
+    pub fn area_px(&self) -> f64 {
+        self.union_area_px(None)
+    }
+
+    /// Union area; `poly_cov` is polygon-only coverage over any window, used when it holds the
+    /// whole geometry.
+    pub(crate) fn union_area_px(&self, poly_cov: Option<&Coverage>) -> f64 {
+        let w = poly_cov.map_or(self.window.unwrap_or_default(), |c| c.window);
+        let cov = poly_cov
+            .filter(|_| self.planar.coverage_matches())
+            .map(Coverage::as_slice);
+        polygon_union_area_px(
+            &self.planar.polys_px,
+            self.poly_area_px,
+            self.planar.lon_period_px,
+            cov,
+            w.col0,
+            w.row0,
+            w.width,
+            w.height,
+        )
+    }
+
+    /// Coverage of polygons, lines and points over [`Self::window`] (an empty coverage when the
+    /// mask misses the grid), with the [`Coverage::DEFAULT_MAX_CELLS`] cap. See
+    /// [`Coverage::rasterize`] for how parts combine.
+    pub fn coverage(&self) -> Result<Coverage> {
+        self.coverage_with_limit(Coverage::DEFAULT_MAX_CELLS)
+    }
+
+    /// [`Self::coverage`] with a caller-chosen cap on the window's cell count.
+    pub fn coverage_with_limit(&self, max_cells: usize) -> Result<Coverage> {
+        let mut cov = self.polygon_coverage(max_cells)?;
+        self.add_lines_and_points(&mut cov);
+        Ok(cov)
+    }
+
+    /// Coverage of the polygon parts only, over [`Self::window`].
+    pub(crate) fn polygon_coverage(&self, max_cells: usize) -> Result<Coverage> {
+        self.polygon_coverage_in(self.window.unwrap_or_default(), max_cells)
+    }
+
+    /// Coverage of the polygon parts only, over `w`.
+    pub(crate) fn polygon_coverage_in(&self, w: Window, max_cells: usize) -> Result<Coverage> {
+        let values = try_rasterize_exact_coverage_with_limit(
+            &self.polys_px,
+            &[],
+            &[],
+            w.col0,
+            w.row0,
+            w.width,
+            w.height,
+            max_cells,
+        )?;
+        Ok(Coverage { window: w, values })
+    }
+
+    pub(crate) fn add_lines_and_points(&self, cov: &mut Coverage) {
+        let w = cov.window;
+        rasterize_lines_and_points_into(
+            &self.lines_px,
+            &self.pts_px,
+            !self.polys_px.is_empty(),
+            w.col0,
+            w.row0,
+            w.width,
+            w.height,
+            &mut cov.values,
+        );
+    }
+
+    /// Ground area (m²) of the polygon interior inside each cell of [`Self::window`].
+    ///
+    /// Fully covered cells take their area from `cells`; partly covered cells are clipped and
+    /// integrated exactly through the grid's mapping to the ellipsoid. That mapping is known for
+    /// [`CellAreas::geographic`] (grid coordinates are degrees) and [`CellAreas::equal_area`]
+    /// (area is proportional to coverage); for other cell areas use
+    /// [`Self::integrate_area_with`].
+    pub fn integrate_area(&self, cells: &CellAreas) -> Result<CoveredAreas> {
+        let poly_cov = self.polygon_coverage(Coverage::DEFAULT_MAX_CELLS)?;
+        let t = self.grid.affine();
+        let values = match cells.source {
+            AreaSource::Geographic => {
+                self.covered_values(cells, &poly_cov, true, true, &|x, y| t.forward(x, y))?
+            }
+            AreaSource::EqualArea => {
+                self.covered_values(cells, &poly_cov, true, false, &|_, _| (f64::NAN, f64::NAN))?
+            }
+            AreaSource::Mapped => {
+                return Err(Error::invalid(
+                    "cell areas built from a caller mapping need `integrate_area_with`",
+                ));
+            }
+        };
+        Ok(CoveredAreas {
+            window: poly_cov.window,
+            values: values.unwrap_or_default(),
+        })
+    }
+
+    /// [`Self::integrate_area`] measuring partly covered cells through `to_lonlat`, which maps
+    /// grid coordinates to `(lon, lat)` degrees.
+    pub fn integrate_area_with(
+        &self,
+        cells: &CellAreas,
+        to_lonlat: impl Fn(f64, f64) -> (f64, f64),
+    ) -> Result<CoveredAreas> {
+        let poly_cov = self.polygon_coverage(Coverage::DEFAULT_MAX_CELLS)?;
+        let t = self.grid.affine();
+        let values = self.covered_values(cells, &poly_cov, true, true, &|x, y| {
+            let (gx, gy) = t.forward(x, y);
+            to_lonlat(gx, gy)
+        })?;
+        Ok(CoveredAreas {
+            window: poly_cov.window,
+            values: values.unwrap_or_default(),
+        })
+    }
+
+    /// Covered ground areas from polygon-only coverage. Returns `None` (full-cell areas suffice)
+    /// unless `force`, mixed geometry, or partly covered cells require them. `exact` clips
+    /// partly covered cells through `px_to_lonlat`; otherwise they take `coverage * area`.
+    pub(crate) fn covered_values(
+        &self,
+        cells: &CellAreas,
+        poly_cov: &Coverage,
+        force: bool,
+        exact: bool,
+        px_to_lonlat: &dyn Fn(f64, f64) -> (f64, f64),
+    ) -> Result<Option<Vec<f64>>> {
+        cells.check_window(poly_cov.window)?;
+        let w = poly_cov.window;
+        let mixed = force || !self.lines_px.is_empty() || !self.pts_px.is_empty();
+        if !exact {
+            // Equal-area cells: covered area is exactly coverage times cell area. It only needs
+            // materializing when lines or points will be added to the coverage.
+            return Ok(mixed.then(|| {
+                poly_cov
+                    .values
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &c)| c * cells.model().area_at(i % w.width, i / w.width))
+                    .collect()
+            }));
+        }
+        crate::polygon_area::covered_areas(
+            cells.model(),
+            &self.polys_px,
+            &poly_cov.values,
+            [w.col0, w.row0],
+            w.width,
+            mixed,
+            px_to_lonlat,
+        )
+    }
+
+    /// Geodesic WGS84 length (m) of the lines inside each cell of [`Self::window`]. On a
+    /// geographic grid the grid coordinates are taken as `(lon, lat)` degrees; on a planar grid
+    /// the planar length in grid units is returned. Use [`Self::line_lengths_m_with`] for
+    /// projected grids.
+    pub fn line_lengths_m(&self) -> Result<Vec<f64>> {
+        self.line_lengths_in(self.window.unwrap_or_default(), None)
+    }
+
+    /// Geodesic WGS84 length (m) of the lines inside each cell, mapping grid coordinates to
+    /// `(lon, lat)` degrees with `to_lonlat`. Fails with [`Error::InvalidGeometry`] when a clipped
+    /// span maps to a non-finite coordinate.
+    pub fn line_lengths_m_with(
+        &self,
+        to_lonlat: impl Fn(f64, f64) -> (f64, f64),
+    ) -> Result<Vec<f64>> {
+        self.line_lengths_in(self.window.unwrap_or_default(), Some(&to_lonlat))
+    }
+
+    pub(crate) fn line_lengths_in(
+        &self,
+        w: Window,
+        to_lonlat: Option<&dyn Fn(f64, f64) -> (f64, f64)>,
+    ) -> Result<Vec<f64>> {
+        let t = self.grid.affine();
+        let lengths = |f: &dyn Fn(f64, f64) -> (f64, f64)| {
+            rasterize_line_geodesic_lengths_m_with(
+                &self.lines_px,
+                w.col0,
+                w.row0,
+                w.width,
+                w.height,
+                |px, py| {
+                    let (x, y) = t.forward(px, py);
+                    f(x, y)
+                },
+            )
+        };
+        match to_lonlat {
+            Some(f) => lengths(f),
+            None if self.grid.is_geographic() => lengths(&|x, y| (x, y)),
+            None => rasterize_line_planar_lengths(
+                &self.lines_px,
+                &t,
+                (w.col0, w.row0, w.width, w.height),
+            ),
+        }
     }
 }
 
-/// Highest-dimension geometry kind present in `pm`: polygons, else lines, else points.
-#[inline]
-pub fn geom_kind_for_mask(pm: &PolygonMask) -> ZonalGeomKind {
-    if !pm.polygons.is_empty() {
-        ZonalGeomKind::Polygon
-    } else if !pm.lines.is_empty() {
-        ZonalGeomKind::Line
-    } else {
-        ZonalGeomKind::Point
-    }
+/// Exact per-cell coverage over a [`Window`].
+///
+/// For polygons a value is the covered fraction of the cell, in `[0, 1]`. Lines add their
+/// clipped pixel-space length and points their count; combined with polygons both are capped at
+/// `1`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Coverage {
+    window: Window,
+    values: Vec<f64>,
 }
 
-#[cfg(feature = "json")]
-/// Insert the geometry-measure fields (`area` / `length` / `count`) a zonal result carries for an
-/// empty intersection of a zone of kind `geom_kind`.
-#[inline]
-pub fn insert_empty_geom_fields(
-    geom_kind: ZonalGeomKind,
-    o: &mut serde_json::Map<String, serde_json::Value>,
-) {
-    match geom_kind {
-        ZonalGeomKind::Polygon => {
-            o.insert("area".into(), serde_json::json!(0.0));
+impl Coverage {
+    /// Default cap on the number of cells in one coverage window (`8192 × 8192`).
+    ///
+    /// Polygon coverage needs three `f64` planes per window (the output plus two scratch planes),
+    /// so this bounds the transient allocation at roughly 1.5 GiB. Larger areas should be
+    /// processed as stitched subwindows, which produce bit-identical results.
+    pub const DEFAULT_MAX_CELLS: usize = MAX_COVERAGE_WINDOW_CELLS;
+
+    /// Wrap externally computed coverage (e.g. from a GPU). Fails unless `values` has one finite,
+    /// non-negative value per cell of `window`.
+    pub fn new(window: Window, values: Vec<f64>) -> Result<Self> {
+        let cells = window.cells().ok_or(Error::WindowTooLarge {
+            width: window.width,
+            height: window.height,
+            max_cells: usize::MAX,
+        })?;
+        if values.len() != cells {
+            return Err(Error::LengthMismatch {
+                what: "coverage",
+                expected: cells,
+                actual: values.len(),
+            });
         }
-        ZonalGeomKind::Line => {
-            o.insert("area".into(), serde_json::Value::Null);
-            o.insert("length".into(), serde_json::json!(0.0));
+        if let Some(&v) = values.iter().find(|v| !(v.is_finite() && **v >= 0.0)) {
+            return Err(Error::InvalidMeasure {
+                what: "coverage",
+                value: v,
+            });
         }
-        ZonalGeomKind::Point => {
-            o.insert("area".into(), serde_json::Value::Null);
-        }
+        Ok(Self { window, values })
     }
-}
-/// Minimal georeferencing view of a raster grid: size and affine transform
-/// (`pixel (col, row)` → grid coordinates).
-#[derive(Debug, Clone, Copy)]
-pub struct GridDesc {
-    /// Width in pixels.
-    pub width: u32,
-    /// Height in pixels.
-    pub height: u32,
-    /// Pixel-to-coordinate transform.
-    pub pixel_to_crs: Affine2D,
+
+    /// Rasterize exact analytical coverage for pixel-space geometry (`[col, row]` coordinates in
+    /// the GDAL corner convention) over `window`, with the [`Self::DEFAULT_MAX_CELLS`] cap.
+    ///
+    /// * Polygons (`[outer_ring, hole1, ...]`) give their exact covered fraction per cell, with
+    ///   no small-value cutoff: a polygon of area `2⁻⁴⁰ px²` yields `≈ 9.09e-13` in its cell.
+    ///   Holes subtract from their own polygon. Separate polygons combine by **capped
+    ///   addition** (`min(1, a + b)`), which equals the union for non-overlapping parts but
+    ///   over-counts overlaps up to the cap; dissolve overlapping inputs first if true union
+    ///   coverage is needed.
+    /// * Lines add their clipped length per cell, points `1` at their containing cell. Without
+    ///   polygons they accumulate without a cap; with polygons both are capped at `1`.
+    ///
+    /// Fails with [`Error::WindowTooLarge`] when the window's cell count overflows or exceeds the
+    /// cap, and [`Error::InvalidInput`] when its origin plus extent exceeds `2^53`. Both checks
+    /// happen before any allocation.
+    ///
+    /// ```
+    /// use exactcover::{Coverage, Window};
+    /// let square = vec![vec![[0.5, 1.0], [2.5, 1.0], [2.5, 3.0], [0.5, 3.0]]];
+    /// let cov = Coverage::rasterize(&[square], &[], &[], Window::new(0, 0, 4, 4)).unwrap();
+    /// assert_eq!(cov.at(0, 1), 0.5);
+    /// assert_eq!(cov.at(1, 1), 1.0);
+    /// assert_eq!(cov.sum(), 4.0);
+    /// ```
+    pub fn rasterize(
+        polygons: &[Polygon],
+        lines: &[Ring],
+        points: &[[f64; 2]],
+        window: Window,
+    ) -> Result<Self> {
+        Self::rasterize_with_limit(polygons, lines, points, window, Self::DEFAULT_MAX_CELLS)
+    }
+
+    /// [`Self::rasterize`] with a caller-chosen cap on the window's cell count.
+    pub fn rasterize_with_limit(
+        polygons: &[Polygon],
+        lines: &[Ring],
+        points: &[[f64; 2]],
+        window: Window,
+        max_cells: usize,
+    ) -> Result<Self> {
+        // Validate the window before converting any geometry.
+        checked_window_cells(
+            window.col0,
+            window.row0,
+            window.width,
+            window.height,
+            max_cells,
+        )?;
+        let path = |r: &Ring| -> Vec<(f64, f64)> { r.iter().map(|&[x, y]| (x, y)).collect() };
+        let polys: Vec<Vec<Vec<(f64, f64)>>> = polygons
+            .iter()
+            .map(|p| p.iter().map(path).collect())
+            .collect();
+        let lines: Vec<Vec<(f64, f64)>> = lines.iter().map(path).collect();
+        let points: Vec<(f64, f64)> = points.iter().map(|&[x, y]| (x, y)).collect();
+        let values = try_rasterize_exact_coverage_with_limit(
+            &polys,
+            &lines,
+            &points,
+            window.col0,
+            window.row0,
+            window.width,
+            window.height,
+            max_cells,
+        )?;
+        Ok(Self { window, values })
+    }
+
+    /// The window the values cover.
+    #[inline]
+    pub fn window(&self) -> Window {
+        self.window
+    }
+
+    /// Row-major values, `width * height` long.
+    #[inline]
+    pub fn as_slice(&self) -> &[f64] {
+        &self.values
+    }
+
+    /// Take the row-major values.
+    #[inline]
+    pub fn into_vec(self) -> Vec<f64> {
+        self.values
+    }
+
+    /// Value at window offset `(dx, dy)`. Panics when out of the window.
+    #[inline]
+    pub fn at(&self, dx: usize, dy: usize) -> f64 {
+        assert!(
+            dx < self.window.width,
+            "column {dx} outside coverage window"
+        );
+        self.values[dy * self.window.width + dx]
+    }
+
+    /// Sum of all values.
+    pub fn sum(&self) -> f64 {
+        self.values.iter().sum()
+    }
 }
 
 /// Optional source-to-grid coordinate transform; `None` return marks an unprojectable vertex.
@@ -1627,108 +1938,29 @@ pub(crate) type ToGrid<'a> = Option<GridFn<'a>>;
 type Pt = (f64, f64);
 
 /// Shared source-to-pixel projector unifying mask projection, all-touched masks, burning, and
-/// exact-grid statistics. Source coordinates optionally pass through a caller-supplied transform
+/// zonal statistics. Source coordinates optionally pass through a caller-supplied transform
 /// into the grid's coordinate system, then through the inverse affine into pixel space.
 #[derive(Clone, Copy)]
 pub(crate) struct GridProjector<'a> {
     crs_to_pixel: Affine2D,
     to_grid: ToGrid<'a>,
-    /// Read by the zonal reducers (`json` feature).
-    #[cfg_attr(not(feature = "json"), allow(dead_code))]
-    pub(crate) is_geo: bool,
     lon_span: Option<(f64, f64)>,
     lon_span_eps: f64,
     pub(crate) width: usize,
     pub(crate) height: usize,
 }
 
-fn affine_lon_span(affine: &Affine2D, width: usize, height: usize) -> (f64, f64) {
-    let (w, h) = (width as f64, height as f64);
-    [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)]
-        .into_iter()
-        .map(|(c, r)| affine.forward(c, r).0)
-        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), x| {
-            (lo.min(x), hi.max(x))
-        })
-}
-
 impl<'a> GridProjector<'a> {
-    pub(crate) fn from_grid(
-        grid: &GridDesc,
-        is_geo: bool,
-        to_grid: ToGrid<'a>,
-    ) -> Result<Self, Error> {
-        let crs_to_pixel = grid.pixel_to_crs.invert().ok_or(Error::SingularTransform)?;
-        let lon_span = is_geo.then(|| {
-            affine_lon_span(
-                &grid.pixel_to_crs,
-                grid.width as usize,
-                grid.height as usize,
-            )
-        });
-        Ok(Self {
-            crs_to_pixel,
+    pub(crate) fn new(grid: &Grid, to_grid: ToGrid<'a>) -> Self {
+        let (width, height) = grid.dims();
+        Self {
+            crs_to_pixel: grid.inverse(),
             to_grid,
-            is_geo,
-            lon_span,
-            lon_span_eps: 0.0,
-            width: grid.width as usize,
-            height: grid.height as usize,
-        })
-    }
-
-    pub(crate) fn from_bbox(
-        bbox: [f64; 4],
-        width: usize,
-        height: usize,
-        is_geo: bool,
-        to_grid: ToGrid<'a>,
-    ) -> Option<Self> {
-        if width == 0 || height == 0 {
-            return None;
-        }
-        let dlx = (bbox[2] - bbox[0]) / (width as f64);
-        let dly = (bbox[3] - bbox[1]) / (height as f64);
-        if !dlx.is_finite() || !dly.is_finite() || dlx <= 0.0 || dly <= 0.0 {
-            return None;
-        }
-        let crs_to_pixel = Affine2D {
-            a: 1.0 / dlx,
-            b: 0.0,
-            c: -bbox[0] / dlx,
-            d: 0.0,
-            e: -1.0 / dly,
-            f: bbox[3] / dly,
-        };
-        Some(Self {
-            crs_to_pixel,
-            to_grid,
-            is_geo,
-            lon_span: is_geo.then_some((bbox[0], bbox[2])),
-            lon_span_eps: 0.0,
+            lon_span: grid.lon_span(),
+            lon_span_eps: grid.lon_span_eps(),
             width,
             height,
-        })
-    }
-
-    pub(crate) fn from_affine(
-        target_affine: Affine2D,
-        width: usize,
-        height: usize,
-        is_geo: bool,
-        to_grid: ToGrid<'a>,
-    ) -> Result<Self, Error> {
-        let crs_to_pixel = target_affine.invert().ok_or(Error::SingularTransform)?;
-        let lon_span = is_geo.then(|| affine_lon_span(&target_affine, width, height));
-        Ok(Self {
-            crs_to_pixel,
-            to_grid,
-            is_geo,
-            lon_span,
-            lon_span_eps: 1e-9,
-            width,
-            height,
-        })
+        }
     }
 
     /// Whether a source-to-grid transform is installed.
@@ -1772,10 +2004,10 @@ impl<'a> GridProjector<'a> {
     /// edges are adaptively subdivided until their projected midpoint lies within a tight pixel
     /// tolerance of the chord (probing both halves to catch inflections). Vertices that fail to
     /// transform are dropped. A closed path repeats its first vertex at the end.
-    pub(crate) fn densify_target(&self, path: &[Pt], closed: bool) -> Vec<Pt> {
+    pub(crate) fn densify_target(&self, path: &[[f64; 2]], closed: bool) -> Vec<Pt> {
         let verts: Vec<(Pt, Pt)> = path
             .iter()
-            .filter_map(|&(x, y)| self.map_to_target(x, y).map(|t| ((x, y), t)))
+            .filter_map(|&[x, y]| self.map_to_target(x, y).map(|t| ((x, y), t)))
             .collect();
         let Some(f) = self.to_grid else {
             return verts.into_iter().map(|(_, t)| t).collect();
@@ -1844,7 +2076,7 @@ impl<'a> GridProjector<'a> {
     }
 
     /// Project a ring or line into pixel space for every antimeridian shift, snapped.
-    pub(crate) fn project_shifted(&self, path: &[Pt], closed: bool) -> Vec<Vec<Pt>> {
+    pub(crate) fn project_shifted(&self, path: &[[f64; 2]], closed: bool) -> Vec<Vec<Pt>> {
         let t = self.densify_target(path, closed);
         self.lon_shifts(&t)
             .into_iter()
@@ -2106,153 +2338,138 @@ pub(crate) fn collect_shifted_polygon_rings(
         }
     }
 }
-/// Project a [`PolygonMask`] onto `grid`'s pixel grid and return the clamped `[c0, c1) × [r0, r1)`
-/// pixel window. Mask coordinates pass through `to_grid` (when given) into the grid's coordinate
-/// system; set `is_geo` for a geographic grid so rings crossing the antimeridian are replicated
-/// at `±360°` shifts.
-pub fn project_mask_to_grid_with(
-    pm: &PolygonMask,
-    grid: &GridDesc,
-    is_geo: bool,
-    to_grid: impl Fn(f64, f64) -> Option<(f64, f64)>,
-) -> Result<ProjectedMaskWindow, Error> {
-    project_mask_impl(pm, grid, is_geo, Some(&to_grid))
-}
-
-/// [`project_mask_to_grid_with`] for a mask already in the grid's coordinate system.
-pub fn project_mask_to_grid(
-    pm: &PolygonMask,
-    grid: &GridDesc,
-    is_geo: bool,
-) -> Result<ProjectedMaskWindow, Error> {
-    project_mask_impl(pm, grid, is_geo, None)
-}
-
-fn project_mask_impl(
-    pm: &PolygonMask,
-    grid: &GridDesc,
-    is_geo: bool,
-    to_grid: ToGrid<'_>,
-) -> Result<ProjectedMaskWindow, Error> {
-    let proj = GridProjector::from_grid(grid, is_geo, to_grid)?;
-    let mut bounds = PixelBoundsAcc::default();
-
-    let mut polys_px = Vec::with_capacity(pm.polygons.len());
-    let mut poly_area_px = 0.0_f64;
-    let mut planar = PlanarParts::new(pm.polygons.len(), lon_period_px(&grid.pixel_to_crs, is_geo));
-    for poly in &pm.polygons {
-        let targets: Vec<Vec<Pt>> = poly
-            .iter()
-            .map(|ring| proj.densify_target(ring, true))
-            .collect();
-        let shifts = targets
-            .first()
-            .map(|outer| proj.lon_shifts(outer))
-            .unwrap_or_else(|| vec![0.0]);
-        let project_poly = |shift: f64| -> Vec<Vec<Pt>> {
-            targets
-                .iter()
-                .map(|t| proj.project_to_pixels(t, shift, true))
-                .collect()
-        };
-        let copies: Vec<_> = shifts.iter().map(|&shift| project_poly(shift)).collect();
-        for &(c, r) in copies.iter().flatten().flatten() {
-            bounds.include_pt(c, r);
-        }
-        if let Some(first) = copies.first() {
-            poly_area_px += polygon_total_area_px(std::slice::from_ref(first));
-        }
-        planar.add(&shifts, &copies, project_poly);
-        polys_px.extend(copies);
-    }
-
-    let mut lines_px = Vec::with_capacity(pm.lines.len());
-    for line in &pm.lines {
-        for lp in proj.project_shifted(line, false) {
-            for &(c, r) in &lp {
-                bounds.include_cell_pt(c, r);
-            }
-            lines_px.push(lp);
-        }
-    }
-
-    let mut pts_px = Vec::with_capacity(pm.points.len());
-    for &(x, y) in &pm.points {
-        if let Some((c, r)) = proj.point_to_pixel(x, y)
-            && bounds.include_padded(c, r, 1.0)
-        {
-            pts_px.push((c, r));
-        }
-    }
-
-    let (c0, c1, r0, r1, clipped_outside) = bounds
-        .clamped_bounds(proj.width, proj.height)
-        .unwrap_or((0, 0, 0, 0, false));
-    Ok(ProjectedMaskWindow {
-        polys_px,
-        planar,
-        poly_area_px,
-        lines_px,
-        pts_px,
-        c0,
-        c1,
-        r0,
-        r1,
-        clipped_outside,
-    })
-}
-
 impl PolygonMask {
-    /// Rasterize onto a `(w, h)` grid covering `bbox` with GDAL's `ALL_TOUCHED=TRUE` semantics: a
-    /// pixel is `true` if its centre is inside the polygon OR any ring edge intersects its cell.
-    /// Mask coordinates are taken to already be in the grid's coordinate system; set `is_geo`
-    /// for a geographic (degrees) grid so geometry wraps across the antimeridian.
-    pub fn rasterize_all_touched(
-        &self,
-        w: usize,
-        h: usize,
-        bbox: [f64; 4],
-        is_geo: bool,
-    ) -> Vec<bool> {
-        self.touched_impl(w, h, bbox, is_geo, None)
+    /// Project onto `grid`, whose coordinate system the mask's coordinates are already in. On a
+    /// geographic grid, rings and lines crossing the antimeridian are replicated at `±360°`
+    /// shifts (see [`Grid`]).
+    pub fn project(&self, grid: &Grid) -> Result<ProjectedMask> {
+        Ok(self.project_impl(grid, None))
     }
 
-    /// [`Self::rasterize_all_touched`] with a source-to-grid coordinate transform; edges are
+    /// [`Self::project`] with a mask-to-grid coordinate transform. Straight mask edges are
+    /// adaptively densified so their curved images are honoured; vertices for which `to_grid`
+    /// returns `None` are dropped.
+    pub fn project_with(
+        &self,
+        grid: &Grid,
+        to_grid: impl Fn(f64, f64) -> Option<(f64, f64)>,
+    ) -> Result<ProjectedMask> {
+        Ok(self.project_impl(grid, Some(&to_grid)))
+    }
+
+    fn project_impl(&self, grid: &Grid, to_grid: ToGrid<'_>) -> ProjectedMask {
+        let proj = GridProjector::new(grid, to_grid);
+        let mut bounds = PixelBoundsAcc::default();
+
+        let polygons = self.polygons();
+        let mut polys_px = Vec::with_capacity(polygons.len());
+        let mut poly_area_px = 0.0_f64;
+        let mut planar = PlanarParts::new(polygons.len(), grid.lon_period_px());
+        for poly in polygons {
+            let targets: Vec<Vec<Pt>> = poly
+                .iter()
+                .map(|ring| proj.densify_target(ring, true))
+                .collect();
+            let shifts = targets
+                .first()
+                .map(|outer| proj.lon_shifts(outer))
+                .unwrap_or_else(|| vec![0.0]);
+            let project_poly = |shift: f64| -> Vec<Vec<Pt>> {
+                targets
+                    .iter()
+                    .map(|t| proj.project_to_pixels(t, shift, true))
+                    .collect()
+            };
+            let copies: Vec<(f64, Vec<Vec<Pt>>)> = shifts
+                .iter()
+                .map(|&shift| (shift, project_poly(shift)))
+                .collect();
+            for (_, copy) in &copies {
+                for &(c, r) in copy.iter().flatten() {
+                    bounds.include_pt(c, r);
+                }
+            }
+            if let Some((_, first)) = copies.first() {
+                poly_area_px += polygon_total_area_px(std::slice::from_ref(first));
+            }
+            planar.add(&copies, project_poly);
+            polys_px.extend(copies.into_iter().map(|(_, copy)| copy));
+        }
+
+        let mut lines_px = Vec::with_capacity(self.lines().len());
+        for line in self.lines() {
+            for lp in proj.project_shifted(line, false) {
+                for &(c, r) in &lp {
+                    bounds.include_cell_pt(c, r);
+                }
+                lines_px.push(lp);
+            }
+        }
+
+        let mut pts_px = Vec::with_capacity(self.points().len());
+        for &[x, y] in self.points() {
+            if let Some((c, r)) = proj.point_to_pixel(x, y)
+                && bounds.include_padded(c, r, 1.0)
+            {
+                pts_px.push((c, r));
+            }
+        }
+
+        let (window, clipped_outside) = match bounds.clamped_bounds(proj.width, proj.height) {
+            Some((c0, c1, r0, r1, clipped)) => (
+                (c1 > c0 && r1 > r0).then(|| Window::new(c0, r0, c1 - c0, r1 - r0)),
+                clipped,
+            ),
+            None => (None, false),
+        };
+        ProjectedMask {
+            polys_px,
+            planar,
+            poly_area_px,
+            lines_px,
+            pts_px,
+            window,
+            clipped_outside,
+            kind: self.kind(),
+            grid: *grid,
+        }
+    }
+
+    /// Rasterize onto `grid` with GDAL's `ALL_TOUCHED=TRUE` semantics: a pixel is `true` if the
+    /// geometry covers any positive part of it, a line passes through it, or a point lies in it.
+    /// Mask coordinates are taken to already be in the grid's coordinate system. Fails with
+    /// [`Error::WindowTooLarge`] when the grid's pixel count overflows `usize`.
+    pub fn rasterize_all_touched(&self, grid: &Grid) -> Result<Vec<bool>> {
+        self.touched_impl(grid, None)
+    }
+
+    /// [`Self::rasterize_all_touched`] with a mask-to-grid coordinate transform; edges are
     /// adaptively densified so curved images of straight edges are honoured.
     pub fn rasterize_all_touched_with(
         &self,
-        w: usize,
-        h: usize,
-        bbox: [f64; 4],
-        is_geo: bool,
+        grid: &Grid,
         to_grid: impl Fn(f64, f64) -> Option<(f64, f64)>,
-    ) -> Vec<bool> {
-        self.touched_impl(w, h, bbox, is_geo, Some(&to_grid))
+    ) -> Result<Vec<bool>> {
+        self.touched_impl(grid, Some(&to_grid))
     }
 
-    fn touched_impl(
-        &self,
-        w: usize,
-        h: usize,
-        bbox: [f64; 4],
-        is_geo: bool,
-        to_grid: ToGrid<'_>,
-    ) -> Vec<bool> {
-        let Some(n) = w.checked_mul(h) else {
-            return Vec::new();
-        };
+    fn touched_impl(&self, grid: &Grid, to_grid: ToGrid<'_>) -> Result<Vec<bool>> {
+        let (w, h) = grid.dims();
+        let n = w.checked_mul(h).ok_or(Error::WindowTooLarge {
+            width: w,
+            height: h,
+            max_cells: usize::MAX,
+        })?;
         let mut mask = vec![false; n];
-        let Some(proj) = GridProjector::from_bbox(bbox, w, h, is_geo, to_grid) else {
-            return mask;
-        };
+        let proj = GridProjector::new(grid, to_grid);
         let mut rast =
             TouchedRasterizer::new(RasterWindow::full(w, h), TouchedPolicy::Mask, |col, row| {
                 mask[row * w + col] = true
             });
 
-        if !self.polygons.is_empty() {
-            let mut polys_px: Vec<Vec<Vec<Pt>>> = Vec::with_capacity(self.polygons.len());
-            for poly in &self.polygons {
+        if !self.polygons().is_empty() {
+            let mut polys_px: Vec<Vec<Vec<Pt>>> = Vec::with_capacity(self.polygons().len());
+            for poly in self.polygons() {
                 let targets: Vec<Vec<Pt>> =
                     poly.iter().map(|r| proj.densify_target(r, true)).collect();
                 let shifts = targets
@@ -2276,7 +2493,7 @@ impl PolygonMask {
             rast.polygons(&polys_px);
         }
 
-        for line in &self.lines {
+        for line in self.lines() {
             let t = proj.densify_target(line, false);
             for shift in proj.lon_shifts(&t) {
                 let px = proj.project_to_pixels(&t, shift, false);
@@ -2284,25 +2501,19 @@ impl PolygonMask {
             }
         }
 
-        for &(x, y) in &self.points {
+        for &[x, y] in self.points() {
             if let Some(p) = proj.point_to_pixel(x, y) {
                 rast.point(p);
             }
         }
 
-        mask
+        Ok(mask)
     }
 
-    /// Rasterize the polygon into a compact 1-bit-per-pixel `Vec<u32>` mask (64× smaller than
-    /// `Exact2D` `f32` coords) and return `(mask_bits, covered_pixel_count)`.
-    pub fn rasterize_all_touched_bits(
-        &self,
-        w: usize,
-        h: usize,
-        bbox: [f64; 4],
-        is_geo: bool,
-    ) -> (Vec<u32>, usize) {
-        let bools = self.rasterize_all_touched(w, h, bbox, is_geo);
+    /// [`Self::rasterize_all_touched`] packed into a 1-bit-per-pixel `Vec<u32>` (bit `i % 32` of
+    /// word `i / 32` is row-major pixel `i`), with the number of touched pixels.
+    pub fn rasterize_all_touched_bits(&self, grid: &Grid) -> Result<(Vec<u32>, usize)> {
+        let bools = self.rasterize_all_touched(grid)?;
         let n = bools.len();
         let n_words = n.div_ceil(32);
         let mut words = vec![0u32; n_words];
@@ -2344,12 +2555,12 @@ impl PolygonMask {
         };
         #[cfg(target_arch = "wasm32")]
         let covered = pack_chunk(0, &mut words);
-        (words, covered)
+        Ok((words, covered))
     }
 }
 /// Which cells own contacts at grid boundaries during a segment traversal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SegmentBoundary {
+pub(crate) enum SegmentBoundary {
     /// Emit only positive-length spans. Grid-aligned spans belong to their floor cell.
     PositiveLength,
     /// Also emit the floor cells of both clipped endpoints. The zonal burner assigns
@@ -2386,7 +2597,7 @@ fn clip_axis(
 /// The callback receives absolute pixel indices and entry and exit points in the
 /// input pixel coordinate system. A point-only contact has equal entry and exit.
 /// Empty windows, non-finite coordinates and segments outside the window emit nothing.
-pub fn visit_segment_cells(
+pub(crate) fn visit_segment_cells(
     (cols, rows): (Range<usize>, Range<usize>),
     mut from: (f64, f64),
     mut to: (f64, f64),

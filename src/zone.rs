@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 
 /// Typed scalar feature property value.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum ZoneValue {
     /// Missing value.
     Null,
@@ -23,8 +24,9 @@ pub enum ZoneValue {
     Json(String),
 }
 
-/// Typed 2-D geometry (XY coordinates).
+/// Typed 2-D geometry (XY coordinates), mirroring the GeoJSON geometry types.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum ZoneGeometry {
     /// Missing geometry.
     Null,
@@ -100,8 +102,9 @@ impl ZoneGeometry {
     }
 }
 
-/// A geometry with its properties.
-#[derive(Debug, Clone)]
+/// A geometry with its id and properties.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct ZoneFeature {
     /// Optional feature id.
     pub id: Option<ZoneValue>,
@@ -109,9 +112,6 @@ pub struct ZoneFeature {
     pub properties: BTreeMap<String, ZoneValue>,
     /// Feature geometry.
     pub geometry: ZoneGeometry,
-    /// Optional source spatial reference id (e.g. from a GeoParquet / FlatGeobuf header) of
-    /// `geometry`'s coordinates. Informational; burning/stat routines take explicit CRS mappings.
-    pub srid: Option<u32>,
 }
 
 impl ZoneFeature {
@@ -121,14 +121,13 @@ impl ZoneFeature {
             id: None,
             properties: BTreeMap::new(),
             geometry,
-            srid: None,
         }
     }
 
-    /// Builder: attach a source spatial reference id.
+    /// Builder: attach an id.
     #[must_use]
-    pub fn with_srid(mut self, srid: u32) -> Self {
-        self.srid = Some(srid);
+    pub fn with_id(mut self, id: ZoneValue) -> Self {
+        self.id = Some(id);
         self
     }
 
@@ -137,5 +136,152 @@ impl ZoneFeature {
     pub fn with_property(mut self, key: impl Into<String>, value: ZoneValue) -> Self {
         self.properties.insert(key.into(), value);
         self
+    }
+}
+
+#[cfg(feature = "geojson")]
+impl ZoneValue {
+    /// Convert into a `serde_json::Value` (GeoJSON property encoding). Non-finite floats become
+    /// `null`; [`ZoneValue::Json`] text is parsed, falling back to a JSON string when malformed.
+    pub fn to_json(&self) -> serde_json::Value {
+        match self {
+            Self::Null => serde_json::Value::Null,
+            Self::Bool(b) => serde_json::Value::Bool(*b),
+            Self::Int(i) => serde_json::json!(i),
+            Self::UInt(u) => serde_json::json!(u),
+            Self::Float(f) => serde_json::Number::from_f64(*f)
+                .map(serde_json::Value::Number)
+                .unwrap_or(serde_json::Value::Null),
+            Self::String(s) => serde_json::Value::String(s.clone()),
+            Self::Json(raw) => {
+                serde_json::from_str(raw).unwrap_or_else(|_| serde_json::Value::String(raw.clone()))
+            }
+        }
+    }
+}
+
+#[cfg(feature = "geojson")]
+impl ZoneGeometry {
+    /// Serialize to RFC 7946 GeoJSON, leaving coordinates unchanged. [`ZoneGeometry::Null`]
+    /// becomes `null`.
+    pub fn to_geojson(&self) -> serde_json::Value {
+        geojson_impl(self, &|x, y| (x, y))
+    }
+
+    /// Serialize to GeoJSON, mapping every `(x, y)` through `to_lonlat` (e.g. to reproject to
+    /// WGS84).
+    pub fn to_geojson_with(&self, to_lonlat: impl Fn(f64, f64) -> (f64, f64)) -> serde_json::Value {
+        geojson_impl(self, &to_lonlat)
+    }
+}
+
+#[cfg(feature = "geojson")]
+fn geojson_impl(
+    geom: &ZoneGeometry,
+    to_lonlat: &dyn Fn(f64, f64) -> (f64, f64),
+) -> serde_json::Value {
+    use serde_json::{Value, json};
+    let map_xy = |[x, y]: &[f64; 2]| -> Value {
+        let (lon, lat) = to_lonlat(*x, *y);
+        json!([lon, lat])
+    };
+    let map_seq = |pts: &[[f64; 2]]| -> Value { Value::Array(pts.iter().map(map_xy).collect()) };
+    let map_rings = |rings: &[Vec<[f64; 2]>]| -> Value {
+        Value::Array(rings.iter().map(|r| map_seq(r)).collect())
+    };
+    match geom {
+        ZoneGeometry::Null => Value::Null,
+        ZoneGeometry::Point(pt) => json!({"type": "Point", "coordinates": map_xy(pt)}),
+        ZoneGeometry::MultiPoint(pts) => json!({"type": "MultiPoint", "coordinates": map_seq(pts)}),
+        ZoneGeometry::LineString(pts) => json!({"type": "LineString", "coordinates": map_seq(pts)}),
+        ZoneGeometry::MultiLineString(ls) => {
+            json!({"type": "MultiLineString", "coordinates": map_rings(ls)})
+        }
+        ZoneGeometry::Polygon(rings) => json!({"type": "Polygon", "coordinates": map_rings(rings)}),
+        ZoneGeometry::MultiPolygon(polys) => json!({
+            "type": "MultiPolygon",
+            "coordinates": polys.iter().map(|p| map_rings(p)).collect::<Vec<_>>(),
+        }),
+        ZoneGeometry::GeometryCollection(geoms) => json!({
+            "type": "GeometryCollection",
+            "geometries": geoms.iter().map(|g| geojson_impl(g, to_lonlat)).collect::<Vec<_>>(),
+        }),
+    }
+}
+
+#[cfg(feature = "geo-types")]
+mod geo_types_impls {
+    use super::ZoneGeometry;
+    use geo_types::{Coord, Geometry, LineString, Polygon};
+
+    fn xy(c: &Coord<f64>) -> [f64; 2] {
+        [c.x, c.y]
+    }
+
+    fn line(l: &LineString<f64>) -> Vec<[f64; 2]> {
+        l.0.iter().map(xy).collect()
+    }
+
+    fn rings(p: &Polygon<f64>) -> Vec<Vec<[f64; 2]>> {
+        std::iter::once(p.exterior())
+            .chain(p.interiors())
+            .map(line)
+            .collect()
+    }
+
+    impl From<&Geometry<f64>> for ZoneGeometry {
+        fn from(g: &Geometry<f64>) -> Self {
+            match g {
+                Geometry::Point(p) => Self::Point(xy(&p.0)),
+                Geometry::Line(l) => Self::LineString(vec![xy(&l.start), xy(&l.end)]),
+                Geometry::LineString(l) => Self::LineString(line(l)),
+                Geometry::Polygon(p) => Self::Polygon(rings(p)),
+                Geometry::MultiPoint(mp) => {
+                    Self::MultiPoint(mp.0.iter().map(|p| xy(&p.0)).collect())
+                }
+                Geometry::MultiLineString(ml) => {
+                    Self::MultiLineString(ml.0.iter().map(line).collect())
+                }
+                Geometry::MultiPolygon(mp) => Self::MultiPolygon(mp.0.iter().map(rings).collect()),
+                Geometry::GeometryCollection(gc) => {
+                    Self::GeometryCollection(gc.0.iter().map(Self::from).collect())
+                }
+                Geometry::Rect(r) => Self::Polygon(rings(&r.to_polygon())),
+                Geometry::Triangle(t) => Self::Polygon(rings(&t.to_polygon())),
+            }
+        }
+    }
+
+    impl From<Geometry<f64>> for ZoneGeometry {
+        fn from(g: Geometry<f64>) -> Self {
+            Self::from(&g)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn converts_polygon_with_hole_and_collection() {
+            let poly = geo_types::polygon!(
+                exterior: [(x: 0.0, y: 0.0), (x: 4.0, y: 0.0), (x: 4.0, y: 4.0)],
+                interiors: [[(x: 1.0, y: 1.0), (x: 2.0, y: 1.0), (x: 1.0, y: 2.0)]],
+            );
+            let z = ZoneGeometry::from(Geometry::Polygon(poly));
+            let ZoneGeometry::Polygon(r) = &z else {
+                panic!("{z:?}")
+            };
+            assert_eq!(r.len(), 2);
+            assert_eq!(r[0].first(), r[0].last());
+            let gc =
+                Geometry::GeometryCollection(geo_types::GeometryCollection(vec![Geometry::Point(
+                    geo_types::point!(x: 1.0, y: 2.0),
+                )]));
+            assert_eq!(
+                ZoneGeometry::from(&gc),
+                ZoneGeometry::GeometryCollection(vec![ZoneGeometry::Point([1.0, 2.0])])
+            );
+        }
     }
 }

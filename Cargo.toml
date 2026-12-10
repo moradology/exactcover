@@ -16,13 +16,20 @@ all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
+geo-types = { version = "0.7", optional = true }
 serde_json = { version = "1", optional = true }
 thiserror = "2"
 
+[dev-dependencies]
+serde_json = "1"
+
 [features]
-default = ["json"]
-# JSON output (zonal statistics objects, GeoJSON parsing/emission) via `serde_json`.
-json = ["dep:serde_json"]
+default = ["geojson"]
+# GeoJSON parsing (`PolygonMask::from_geojson`) and emission (`ZoneGeometry::to_geojson`,
+# `ZoneValue::to_json`) via `serde_json`. Statistics, coverage and burning never need it.
+geojson = ["dep:serde_json"]
+# `From<geo_types::Geometry>` conversions into `ZoneGeometry`.
+geo-types = ["dep:geo-types"]
 
 [lints.rust]
 unsafe_code = "forbid"

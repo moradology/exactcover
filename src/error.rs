@@ -1,18 +1,46 @@
 //! Error type shared across the crate.
 
-/// Errors returned by coverage, burn, reducer, and parsing routines.
+/// Errors returned by coverage, burn, statistics, and parsing routines.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
     /// A caller-supplied argument or input document was invalid.
     #[error("invalid input: {0}")]
-    BadRequest(String),
+    InvalidInput(String),
     /// An affine transform could not be inverted.
     #[error("singular affine transform")]
     SingularTransform,
     /// A geometry was malformed or contained non-finite coordinates.
     #[error("invalid geometry: {0}")]
     InvalidGeometry(String),
+    /// A buffer did not have the length its window or grid requires.
+    #[error("{what} has length {actual}, expected {expected}")]
+    LengthMismatch {
+        /// The buffer that was checked.
+        what: &'static str,
+        /// Required length.
+        expected: usize,
+        /// Supplied length.
+        actual: usize,
+    },
+    /// A per-cell measure (coverage, weight, area, length) was negative or non-finite.
+    #[error("{what} must be finite and non-negative, got {value}")]
+    InvalidMeasure {
+        /// The measure that was rejected.
+        what: &'static str,
+        /// Offending value.
+        value: f64,
+    },
+    /// Two windows that must describe the same cells differ.
+    #[error("{what} window {actual:?} does not match coverage window {expected:?}")]
+    WindowMismatch {
+        /// The input whose window was checked.
+        what: &'static str,
+        /// Required window.
+        expected: crate::Window,
+        /// Supplied window.
+        actual: crate::Window,
+    },
     /// A feature class id was not representable or out of range.
     #[error("invalid class id {value} (expected 0..{num_classes})")]
     InvalidClassId {
@@ -29,8 +57,16 @@ pub enum Error {
         /// Burn mode name.
         mode: &'static str,
     },
+    /// A geometry exceeded one of the parse-time complexity caps.
+    #[error("{what} exceeds the limit of {limit}")]
+    GeometryTooComplex {
+        /// The capped quantity (vertices, rings, components, nesting depth).
+        what: &'static str,
+        /// Configured cap.
+        limit: usize,
+    },
     /// An output allocation would exceed the configured cap.
-    #[error("burned label tensor size {requested_bytes} bytes exceeds cap {max_bytes} bytes")]
+    #[error("label buffer of {requested_bytes} bytes exceeds cap of {max_bytes} bytes")]
     AllocationLimitExceeded {
         /// Bytes required.
         requested_bytes: usize,
@@ -55,7 +91,7 @@ pub enum Error {
 pub enum ErrorKind {
     /// Malformed or invalid caller input.
     InvalidInput,
-    /// A configured size / allocation cap was exceeded.
+    /// A configured size, complexity, or allocation cap was exceeded.
     LimitExceeded,
 }
 
@@ -63,11 +99,19 @@ impl Error {
     /// Classify this error into a high-level [`ErrorKind`] cause.
     pub fn kind(&self) -> ErrorKind {
         match self {
-            Self::AllocationLimitExceeded { .. } | Self::WindowTooLarge { .. } => {
-                ErrorKind::LimitExceeded
-            }
+            Self::AllocationLimitExceeded { .. }
+            | Self::WindowTooLarge { .. }
+            | Self::GeometryTooComplex { .. } => ErrorKind::LimitExceeded,
             _ => ErrorKind::InvalidInput,
         }
+    }
+
+    pub(crate) fn invalid(msg: impl Into<String>) -> Self {
+        Self::InvalidInput(msg.into())
+    }
+
+    pub(crate) fn geometry(msg: impl Into<String>) -> Self {
+        Self::InvalidGeometry(msg.into())
     }
 }
 
@@ -81,7 +125,7 @@ mod tests {
     #[test]
     fn display_messages_are_informative() {
         assert!(
-            Error::BadRequest("x".into())
+            Error::InvalidInput("x".into())
                 .to_string()
                 .contains("invalid input")
         );
@@ -108,10 +152,22 @@ mod tests {
         assert!(
             Error::UnsupportedGeometry {
                 kind: "Point",
-                mode: "ExactFractional"
+                mode: "fractional_foreground"
             }
             .to_string()
             .contains("Point")
         );
+        let e = Error::LengthMismatch {
+            what: "band",
+            expected: 4,
+            actual: 3,
+        };
+        assert_eq!(e.to_string(), "band has length 3, expected 4");
+        assert_eq!(e.kind(), ErrorKind::InvalidInput);
+        let e = Error::GeometryTooComplex {
+            what: "vertices",
+            limit: 8,
+        };
+        assert_eq!(e.kind(), ErrorKind::LimitExceeded);
     }
 }

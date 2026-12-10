@@ -78,11 +78,24 @@ impl std::fmt::Display for HistDtype {
 
 /// Error returned when parsing a [`HistDtype`] from a string fails.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ParseHistDtypeError(pub String);
+pub struct ParseHistDtypeError {
+    input: String,
+}
+
+impl ParseHistDtypeError {
+    /// The rejected input.
+    pub fn input(&self) -> &str {
+        &self.input
+    }
+}
 
 impl std::fmt::Display for ParseHistDtypeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        write!(
+            f,
+            "unknown histogram dtype '{}' (expected one of: float32, float64)",
+            self.input
+        )
     }
 }
 
@@ -95,9 +108,7 @@ impl std::str::FromStr for HistDtype {
         match s.trim().to_ascii_lowercase().as_str() {
             "float32" | "f32" => Ok(Self::Float32),
             "float64" | "f64" => Ok(Self::Float64),
-            _ => Err(ParseHistDtypeError(format!(
-                "unknown histogram dtype '{s}' (expected one of: float32, float64)"
-            ))),
+            _ => Err(ParseHistDtypeError { input: s.into() }),
         }
     }
 }
@@ -216,7 +227,7 @@ pub fn bin_edges(
     if increasing(&edges) {
         Ok(edges)
     } else {
-        Err(crate::Error::BadRequest(format!(
+        Err(crate::Error::InvalidInput(format!(
             "{n} distinct histogram bins cannot be represented between {first} and {last} in {dtype}"
         )))
     }

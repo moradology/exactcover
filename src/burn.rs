@@ -1,27 +1,22 @@
-//! On-the-fly scanline & exact-coverage vector-to-raster label burner (`burn_zones_to_grid`).
+//! Exact-coverage and scanline vector-to-raster label burning ([`Burner`]).
 //!
-//! Burns [`ZoneFeature`] geometries onto any `(Affine2D, width, height)` target raster grid
-//! ([`BurnGrid`]). Features are assumed to already be in the grid's coordinate system; use the
-//! `*_with` variants to supply a source-to-grid transform closure.
+//! Burns [`ZoneFeature`] geometries onto a [`Grid`]. Features are assumed to already be in the
+//! grid's coordinate system; use [`Burner::reproject`] to supply a source-to-grid transform.
 
 use std::collections::HashMap;
+use std::num::NonZeroUsize;
 
-use crate::affine::Affine2D;
 use crate::coverage::{
-    GridProjector, MAX_COVERAGE_WINDOW_CELLS, PixelBoundsAcc, RasterWindow, ToGrid, TouchedPolicy,
+    GridProjector, MAX_COVERAGE_WINDOW_CELLS, PixelBoundsAcc, RasterWindow, TouchedPolicy,
     TouchedRasterizer, collect_shifted_polygon_rings, for_each_polygon_coverage_tile,
 };
-use crate::error::Error;
+use crate::error::{Error, Result};
+use crate::grid::Grid;
+use crate::polygon::flatten_geometry;
 use crate::zone::{ZoneFeature, ZoneGeometry, ZoneValue};
 
-/// Default memory cap (512 MiB) for burned label tensors.
-pub const DEFAULT_MAX_BURN_BYTES: usize = 512 * 1024 * 1024;
-
-const MAX_GEOM_COLLECTION_DEPTH: usize = 8;
-const MAX_GEOM_COLLECTION_LEAVES: usize = 64;
-
 /// Overlap resolution rule when multiple features cover the same pixel in discrete burn modes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum BurnMerge {
     /// The last feature in input order wins.
     #[default]
@@ -55,11 +50,24 @@ impl std::fmt::Display for BurnMerge {
 
 /// Error returned when parsing a [`BurnMerge`] from a string fails.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ParseBurnMergeError(pub String);
+pub struct ParseBurnMergeError {
+    input: String,
+}
+
+impl ParseBurnMergeError {
+    /// The rejected input.
+    pub fn input(&self) -> &str {
+        &self.input
+    }
+}
 
 impl std::fmt::Display for ParseBurnMergeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        write!(
+            f,
+            "unknown burn merge mode '{}' (expected one of: last, first, max_class_id, min_class_id)",
+            self.input
+        )
     }
 }
 
@@ -74,17 +82,16 @@ impl std::str::FromStr for BurnMerge {
             "first" => Ok(Self::First),
             "max_class_id" | "max" => Ok(Self::MaxClassId),
             "min_class_id" | "min" => Ok(Self::MinClassId),
-            _ => Err(ParseBurnMergeError(format!(
-                "unknown burn merge mode '{s}' (expected one of: last, first, max_class_id, min_class_id)"
-            ))),
+            _ => Err(ParseBurnMergeError { input: s.into() }),
         }
     }
 }
 
 /// Vector-to-raster label burning mode.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum BurnMode<'a> {
-    /// Burn constant value `fill_value` into pixels covered by any feature (binary mask).
+    /// Burn `fill_value` into pixels covered by any feature (binary mask), as `i32` labels.
     Constant {
         /// Value burned into covered pixels.
         fill_value: i32,
@@ -94,11 +101,12 @@ pub enum BurnMode<'a> {
         /// centre it contains.
         all_touched: bool,
     },
-    /// Burn integer class ID read from feature property `attribute` (with optional string->ID map).
+    /// Burn the integer class read from feature property `attribute`, as `i32` labels. Features
+    /// whose attribute is missing or null are skipped.
     ClassId {
         /// Feature property holding the class.
         attribute: &'a str,
-        /// Optional map from string property values to class IDs; numeric values are used as-is.
+        /// Optional map from string property values to class ids; numeric values are used as-is.
         class_map: Option<&'a HashMap<String, i32>>,
         /// Value of pixels no feature covers.
         background: i32,
@@ -107,35 +115,38 @@ pub enum BurnMode<'a> {
         /// Rule for pixels covered by several features.
         merge: BurnMerge,
     },
-    /// Burn 1-based sequential instance IDs (`1..=N`, `0` = background) for instance/panoptic masks.
+    /// Burn 1-based sequential instance ids (`1..=N`, `0` = background) as `u32` labels.
     InstanceId {
         /// GDAL `ALL_TOUCHED=TRUE` pixel selection (see [`BurnMode::Constant`]).
         all_touched: bool,
         /// Rule for pixels covered by several features.
         merge: BurnMerge,
     },
-    /// Burn exact sub-pixel fractional area weights `[0.0 ..= 1.0]` per class into a `(K, H, W)` f32 tensor.
-    ExactFractional {
-        /// `None` => `K = 1` single foreground coverage plane.
-        attribute: Option<&'a str>,
-        /// Must be `>= 1` when `attribute` is `Some`; ignored (forced to `1`) when `None`.
-        num_classes: usize,
-        /// Optional map from string property values to class indices `0..num_classes`.
+    /// Burn exact sub-pixel polygon coverage `[0, 1]` of all features into one `f32` plane
+    /// (overlaps add, capped at `1`).
+    FractionalForeground,
+    /// Burn exact sub-pixel polygon coverage per class into a `(K, H, W)` `f32` tensor; the class
+    /// index `0..num_classes` comes from feature property `attribute`.
+    FractionalClasses {
+        /// Feature property holding the class index.
+        attribute: &'a str,
+        /// Number of class planes `K`.
+        num_classes: NonZeroUsize,
+        /// Optional map from string property values to class indices.
         class_map: Option<&'a HashMap<String, usize>>,
-        /// Defaults to [`DEFAULT_MAX_BURN_BYTES`].
-        max_bytes: Option<usize>,
     },
 }
 
 impl BurnMode<'_> {
     /// Canonical lowercase mode name (`"constant"`, `"class_id"`, `"instance_id"`,
-    /// `"exact_fractional"`).
+    /// `"fractional_foreground"`, `"fractional_classes"`).
     pub const fn as_str(&self) -> &'static str {
         match self {
             Self::Constant { .. } => "constant",
             Self::ClassId { .. } => "class_id",
             Self::InstanceId { .. } => "instance_id",
-            Self::ExactFractional { .. } => "exact_fractional",
+            Self::FractionalForeground => "fractional_foreground",
+            Self::FractionalClasses { .. } => "fractional_classes",
         }
     }
 }
@@ -146,135 +157,32 @@ impl std::fmt::Display for BurnMode<'_> {
     }
 }
 
-/// Output tensor produced by [`burn_zones_to_grid`] and [`burn_zone_iter_to_grid`].
+/// Burned label raster produced by [`Burner::finish`].
 #[derive(Debug, Clone, PartialEq)]
-pub enum BurnedLabels {
-    /// Row-major `(H, W)` `i32` labels from [`BurnMode::Constant`] / [`BurnMode::ClassId`].
-    I32 {
-        /// Row-major labels, `width * height` long.
-        data: Vec<i32>,
-        /// Grid width in pixels.
-        width: u32,
-        /// Grid height in pixels.
-        height: u32,
-    },
-    /// Row-major `(H, W)` `u32` instance IDs from [`BurnMode::InstanceId`].
-    U32 {
-        /// Row-major instance IDs, `width * height` long.
-        data: Vec<u32>,
-        /// Grid width in pixels.
-        width: u32,
-        /// Grid height in pixels.
-        height: u32,
-    },
-    /// `(K, H, W)` plane-major `f32` fractional coverage tensor with values in `[0.0, 1.0]`.
-    FractionalF32 {
-        /// Plane-major coverage, `classes * height * width` long.
+pub struct Labels {
+    /// Label values.
+    pub data: LabelData,
+    /// Grid width in pixels.
+    pub width: u32,
+    /// Grid height in pixels.
+    pub height: u32,
+}
+
+/// Label values of a [`Labels`] raster.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum LabelData {
+    /// Row-major `(H, W)` labels from [`BurnMode::Constant`] / [`BurnMode::ClassId`].
+    I32(Vec<i32>),
+    /// Row-major `(H, W)` instance ids from [`BurnMode::InstanceId`].
+    U32(Vec<u32>),
+    /// Plane-major `(K, H, W)` coverage in `[0, 1]` from the fractional modes.
+    Fractions {
+        /// `classes * height * width` values.
         data: Vec<f32>,
         /// Number of class planes `K`.
         classes: usize,
-        /// Grid width in pixels.
-        width: u32,
-        /// Grid height in pixels.
-        height: u32,
     },
-}
-
-/// Target raster grid for burning: pixel-to-coordinate transform and dimensions.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct BurnGrid {
-    /// Pixel `(col, row)` to grid-coordinate transform.
-    pub affine: Affine2D,
-    /// Width in pixels.
-    pub width: u32,
-    /// Height in pixels.
-    pub height: u32,
-    /// `true` when grid `x` is longitude in degrees, so geometry crossing the antimeridian is
-    /// replicated at `±360°` shifts.
-    pub geographic: bool,
-}
-
-/// Burn a slice of [`ZoneFeature`] geometries (already in the grid's coordinate system) onto
-/// `grid`.
-///
-/// ```
-/// use exactcover::{Affine2D, BurnGrid, BurnMode, BurnedLabels, ZoneFeature, ZoneGeometry, burn_zones_to_grid};
-/// let grid = BurnGrid {
-///     affine: Affine2D::from_gdal([0.0, 1.0, 0.0, 2.0, 0.0, -1.0]),
-///     width: 2,
-///     height: 2,
-///     geographic: false,
-/// };
-/// let square = ZoneGeometry::Polygon(vec![vec![[0.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0], [0.0, 0.0]]]);
-/// let mode = BurnMode::Constant { fill_value: 1, background: 0, all_touched: false };
-/// let burned = burn_zones_to_grid(&grid, &[ZoneFeature::new(square)], mode).unwrap();
-/// assert_eq!(burned, BurnedLabels::I32 { data: vec![1, 1, 1, 1], width: 2, height: 2 });
-/// ```
-pub fn burn_zones_to_grid(
-    grid: &BurnGrid,
-    features: &[ZoneFeature],
-    mode: BurnMode<'_>,
-) -> Result<BurnedLabels, Error> {
-    burn_feature_refs(grid, None, features.iter().map(Ok), mode)
-}
-
-/// [`burn_zones_to_grid`] with a source-to-grid coordinate transform. Straight source edges are
-/// adaptively densified so their curved images are honoured; vertices for which `to_grid`
-/// returns `None` are dropped.
-pub fn burn_zones_to_grid_with(
-    grid: &BurnGrid,
-    features: &[ZoneFeature],
-    mode: BurnMode<'_>,
-    to_grid: impl Fn(f64, f64) -> Option<(f64, f64)>,
-) -> Result<BurnedLabels, Error> {
-    burn_feature_refs(grid, Some(&to_grid), features.iter().map(Ok), mode)
-}
-
-/// Streaming variant accepting a feature iterator without materializing `&[ZoneFeature]`.
-pub fn burn_zone_iter_to_grid(
-    grid: &BurnGrid,
-    features: impl IntoIterator<Item = Result<ZoneFeature, Error>>,
-    mode: BurnMode<'_>,
-) -> Result<BurnedLabels, Error> {
-    burn_iter(grid, None, features, mode)
-}
-
-/// [`burn_zone_iter_to_grid`] with a source-to-grid coordinate transform.
-pub fn burn_zone_iter_to_grid_with(
-    grid: &BurnGrid,
-    features: impl IntoIterator<Item = Result<ZoneFeature, Error>>,
-    mode: BurnMode<'_>,
-    to_grid: impl Fn(f64, f64) -> Option<(f64, f64)>,
-) -> Result<BurnedLabels, Error> {
-    burn_iter(grid, Some(&to_grid), features, mode)
-}
-
-fn burn_iter(
-    grid: &BurnGrid,
-    to_grid: ToGrid<'_>,
-    features: impl IntoIterator<Item = Result<ZoneFeature, Error>>,
-    mode: BurnMode<'_>,
-) -> Result<BurnedLabels, Error> {
-    let mut ctx = BurnContext::new(grid, to_grid, mode)?;
-    for feat_res in features {
-        let feat = feat_res?;
-        ctx.burn_feature(&feat)?;
-    }
-    Ok(ctx.finish())
-}
-
-fn burn_feature_refs<'f>(
-    grid: &BurnGrid,
-    to_grid: ToGrid<'_>,
-    features: impl IntoIterator<Item = Result<&'f ZoneFeature, Error>>,
-    mode: BurnMode<'_>,
-) -> Result<BurnedLabels, Error> {
-    let mut ctx = BurnContext::new(grid, to_grid, mode)?;
-    for feat_res in features {
-        let feat = feat_res?;
-        ctx.burn_feature(feat)?;
-    }
-    Ok(ctx.finish())
 }
 
 /// Compact 1-bit-per-pixel occupied bitset so `BurnMerge::First` (and `MaxClassId`/`MinClassId`)
@@ -330,280 +238,325 @@ impl MergeState {
     }
 }
 
-enum BurnTarget {
-    I32 {
+/// Where a fractional burn reads each feature's class plane.
+enum FractionClass<'a> {
+    Foreground,
+    Classes {
+        attribute: &'a str,
+        num_classes: usize,
+        class_map: Option<&'a HashMap<String, usize>>,
+    },
+}
+
+/// Mode configuration fused with its label buffer. Buffers are allocated on the first
+/// [`Burner::push`] / [`Burner::finish`] so [`Burner::max_bytes`] can still raise the cap; a
+/// grid always has at least one pixel, so an allocated buffer is never empty.
+enum BurnState<'a> {
+    Discrete {
+        label: DiscreteLabel<'a>,
+        background: i32,
+        all_touched: bool,
+        merge: BurnMerge,
         data: Vec<i32>,
-        merge: MergeState,
-        all_touched: bool,
+        bits: Option<MergeState>,
     },
-    U32 {
+    Instance {
+        all_touched: bool,
+        merge: BurnMerge,
+        next_id: u32,
         data: Vec<u32>,
-        merge: MergeState,
-        all_touched: bool,
-        next_instance_id: u32,
+        bits: Option<MergeState>,
     },
-    FractionalF32 {
+    Fractional {
+        class: FractionClass<'a>,
         data: Vec<f32>,
-        classes: usize,
     },
 }
 
-struct BurnContext<'a> {
-    projector: GridProjector<'a>,
-    mode: BurnMode<'a>,
-    target: BurnTarget,
+/// The `i32` label of a discrete burn.
+enum DiscreteLabel<'a> {
+    Constant(i32),
+    Attribute {
+        attribute: &'a str,
+        class_map: Option<&'a HashMap<String, i32>>,
+    },
 }
 
-impl<'a> BurnContext<'a> {
-    fn new(grid: &BurnGrid, to_grid: ToGrid<'a>, mode: BurnMode<'a>) -> Result<Self, Error> {
-        let BurnGrid {
-            affine,
-            width,
-            height,
-            geographic,
-        } = *grid;
-        if width == 0 || height == 0 {
-            return Err(Error::BadRequest(format!(
-                "burn grid dimensions must be non-zero (got {width}x{height})"
-            )));
-        }
-        let w = width as usize;
-        let h = height as usize;
-        let projector = GridProjector::from_affine(affine, w, h, geographic, to_grid)?;
-        let pixels = w.checked_mul(h).ok_or(Error::AllocationLimitExceeded {
-            requested_bytes: usize::MAX,
-            max_bytes: DEFAULT_MAX_BURN_BYTES,
-        })?;
+/// Streaming label burner: configure with [`Self::max_bytes`] / [`Self::reproject`], then
+/// [`Self::push`] features and [`Self::finish`].
+///
+/// ```
+/// use exactcover::{Affine2D, BurnMode, Burner, Grid, GridKind, LabelData, ZoneFeature, ZoneGeometry};
+/// let grid = Grid::new(Affine2D::from_gdal([0.0, 1.0, 0.0, 2.0, 0.0, -1.0]), 2, 2, GridKind::Planar)
+///     .unwrap();
+/// let square = ZoneGeometry::Polygon(vec![vec![[0.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0]]]);
+/// let mode = BurnMode::Constant { fill_value: 1, background: 0, all_touched: false };
+/// let mut burner = Burner::new(&grid, mode).unwrap();
+/// burner.push(&ZoneFeature::new(square)).unwrap();
+/// let labels = burner.finish().unwrap();
+/// assert_eq!(labels.data, LabelData::I32(vec![1, 1, 1, 1]));
+/// ```
+pub struct Burner<'a> {
+    grid: &'a Grid,
+    projector: GridProjector<'a>,
+    mode_name: &'static str,
+    state: BurnState<'a>,
+    max_bytes: usize,
+}
 
-        let check_u32_alloc = || -> Result<(), Error> {
-            let req = pixels.saturating_mul(std::mem::size_of::<u32>());
-            if req > DEFAULT_MAX_BURN_BYTES {
-                return Err(Error::AllocationLimitExceeded {
-                    requested_bytes: req,
-                    max_bytes: DEFAULT_MAX_BURN_BYTES,
-                });
-            }
-            Ok(())
-        };
-        let target = match &mode {
+impl std::fmt::Debug for Burner<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Burner")
+            .field("grid", self.grid)
+            .field("mode", &self.mode_name)
+            .field("max_bytes", &self.max_bytes)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'a> Burner<'a> {
+    /// Default cap (512 MiB) on the label buffer.
+    pub const DEFAULT_MAX_BYTES: usize = 512 * 1024 * 1024;
+
+    /// Burner for `mode` onto `grid`. Fails when the label buffer size overflows `usize`.
+    pub fn new(grid: &'a Grid, mode: BurnMode<'a>) -> Result<Self> {
+        let mode_name = mode.as_str();
+        let state = match mode {
             BurnMode::Constant {
+                fill_value,
                 background,
                 all_touched,
-                ..
-            } => {
-                check_u32_alloc()?;
-                BurnTarget::I32 {
-                    data: vec![*background; pixels],
-                    merge: MergeState::Last,
-                    all_touched: *all_touched,
-                }
-            }
+            } => BurnState::Discrete {
+                label: DiscreteLabel::Constant(fill_value),
+                background,
+                all_touched,
+                merge: BurnMerge::Last,
+                data: Vec::new(),
+                bits: None,
+            },
             BurnMode::ClassId {
+                attribute,
+                class_map,
                 background,
                 all_touched,
                 merge,
-                ..
-            } => {
-                check_u32_alloc()?;
-                BurnTarget::I32 {
-                    data: vec![*background; pixels],
-                    merge: MergeState::new(*merge, pixels),
-                    all_touched: *all_touched,
-                }
-            }
-            BurnMode::InstanceId { all_touched, merge } => {
-                check_u32_alloc()?;
-                BurnTarget::U32 {
-                    data: vec![0u32; pixels],
-                    merge: MergeState::new(*merge, pixels),
-                    all_touched: *all_touched,
-                    next_instance_id: 0,
-                }
-            }
-            BurnMode::ExactFractional {
+            } => BurnState::Discrete {
+                label: DiscreteLabel::Attribute {
+                    attribute,
+                    class_map,
+                },
+                background,
+                all_touched,
+                merge,
+                data: Vec::new(),
+                bits: None,
+            },
+            BurnMode::InstanceId { all_touched, merge } => BurnState::Instance {
+                all_touched,
+                merge,
+                next_id: 0,
+                data: Vec::new(),
+                bits: None,
+            },
+            BurnMode::FractionalForeground => BurnState::Fractional {
+                class: FractionClass::Foreground,
+                data: Vec::new(),
+            },
+            BurnMode::FractionalClasses {
                 attribute,
                 num_classes,
-                max_bytes,
-                ..
-            } => {
-                let classes = if attribute.is_some() {
-                    if *num_classes == 0 {
-                        return Err(Error::BadRequest(
-                            "ExactFractional with attribute requires num_classes >= 1".into(),
-                        ));
-                    }
-                    *num_classes
-                } else {
-                    1
-                };
-                let cap = max_bytes
-                    .unwrap_or(DEFAULT_MAX_BURN_BYTES)
-                    .min(isize::MAX as usize);
-                let overflow = || Error::AllocationLimitExceeded {
-                    requested_bytes: usize::MAX,
-                    max_bytes: cap,
-                };
-                let total_elems = classes.checked_mul(pixels).ok_or_else(overflow)?;
-                let req = total_elems
-                    .checked_mul(size_of::<f32>())
-                    .ok_or_else(overflow)?;
-                if req > cap {
-                    return Err(Error::AllocationLimitExceeded {
-                        requested_bytes: req,
-                        max_bytes: cap,
-                    });
-                }
-                BurnTarget::FractionalF32 {
-                    data: vec![0.0f32; total_elems],
-                    classes,
-                }
-            }
+                class_map,
+            } => BurnState::Fractional {
+                class: FractionClass::Classes {
+                    attribute,
+                    num_classes: num_classes.get(),
+                    class_map,
+                },
+                data: Vec::new(),
+            },
         };
+        let burner = Self {
+            grid,
+            projector: GridProjector::new(grid, None),
+            mode_name,
+            state,
+            max_bytes: Self::DEFAULT_MAX_BYTES,
+        };
+        burner.required_bytes()?;
+        Ok(burner)
+    }
 
-        Ok(Self {
-            projector,
-            mode,
-            target,
+    /// Builder: cap the label buffer at `n` bytes (default [`Self::DEFAULT_MAX_BYTES`]). The cap
+    /// is checked when the buffer is allocated, on the first [`Self::push`] or [`Self::finish`].
+    #[must_use]
+    pub fn max_bytes(mut self, n: usize) -> Self {
+        self.max_bytes = n;
+        self
+    }
+
+    /// Builder: features are in a source system and `to_grid` maps each `(x, y)` to grid
+    /// coordinates. Straight source edges are adaptively densified so their curved images are
+    /// honoured; vertices for which `to_grid` returns `None` are dropped.
+    #[must_use]
+    pub fn reproject(mut self, to_grid: &'a dyn Fn(f64, f64) -> Option<(f64, f64)>) -> Self {
+        self.projector = GridProjector::new(self.grid, Some(to_grid));
+        self
+    }
+
+    fn pixels(&self) -> Result<usize> {
+        let (w, h) = self.grid.dims();
+        w.checked_mul(h).ok_or(Error::AllocationLimitExceeded {
+            requested_bytes: usize::MAX,
+            max_bytes: self.max_bytes,
         })
     }
 
-    fn finish(self) -> BurnedLabels {
-        let width = self.projector.width as u32;
-        let height = self.projector.height as u32;
-        match self.target {
-            BurnTarget::I32 { data, .. } => BurnedLabels::I32 {
-                data,
-                width,
-                height,
-            },
-            BurnTarget::U32 { data, .. } => BurnedLabels::U32 {
-                data,
-                width,
-                height,
-            },
-            BurnTarget::FractionalF32 { data, classes } => BurnedLabels::FractionalF32 {
-                data,
-                classes,
-                width,
-                height,
-            },
-        }
+    /// Label buffer size in bytes (all label types are 4 bytes wide).
+    fn required_bytes(&self) -> Result<usize> {
+        let planes = match &self.state {
+            BurnState::Fractional {
+                class: FractionClass::Classes { num_classes, .. },
+                ..
+            } => *num_classes,
+            _ => 1,
+        };
+        self.pixels()?
+            .checked_mul(planes)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or(Error::AllocationLimitExceeded {
+                requested_bytes: usize::MAX,
+                max_bytes: self.max_bytes,
+            })
     }
 
-    fn burn_feature(&mut self, feat: &ZoneFeature) -> Result<(), Error> {
-        if matches!(feat.geometry, ZoneGeometry::Null) {
+    fn ensure_allocated(&mut self) -> Result<()> {
+        let empty = match &self.state {
+            BurnState::Discrete { data, .. } => data.is_empty(),
+            BurnState::Instance { data, .. } => data.is_empty(),
+            BurnState::Fractional { data, .. } => data.is_empty(),
+        };
+        if !empty {
             return Ok(());
         }
-
-        // Resolve feature label / class before geometry work so missing/null attributes skip cleanly
-        // (and do not increment the instance counter).
-        enum FeatureLabel {
-            I32(i32),
-            Instance,
-            ClassIdx(usize),
+        let bytes = self.required_bytes()?;
+        let cap = self.max_bytes.min(isize::MAX as usize);
+        if bytes > cap {
+            return Err(Error::AllocationLimitExceeded {
+                requested_bytes: bytes,
+                max_bytes: cap,
+            });
         }
-
-        let label = match &self.mode {
-            BurnMode::Constant { fill_value, .. } => FeatureLabel::I32(*fill_value),
-            BurnMode::ClassId {
-                attribute,
-                class_map,
-                ..
-            } => match parse_class_id_i32(feat.properties.get(*attribute), *class_map)? {
-                Some(v) => FeatureLabel::I32(v),
-                None => return Ok(()),
-            },
-            BurnMode::InstanceId { .. } => FeatureLabel::Instance,
-            BurnMode::ExactFractional {
-                attribute,
-                num_classes,
-                class_map,
+        let pixels = self.pixels()?;
+        match &mut self.state {
+            BurnState::Discrete {
+                background,
+                merge,
+                data,
+                bits,
                 ..
             } => {
-                if let Some(attr) = attribute {
-                    match parse_class_id_usize(
-                        feat.properties.get(*attr),
-                        *num_classes,
-                        *class_map,
-                    )? {
-                        Some(idx) => FeatureLabel::ClassIdx(idx),
+                *data = vec![*background; pixels];
+                *bits = Some(MergeState::new(*merge, pixels));
+            }
+            BurnState::Instance {
+                merge, data, bits, ..
+            } => {
+                *data = vec![0; pixels];
+                *bits = Some(MergeState::new(*merge, pixels));
+            }
+            BurnState::Fractional { data, .. } => *data = vec![0.0; bytes / 4],
+        }
+        Ok(())
+    }
+
+    /// Burn one feature. Null geometries and features whose label attribute is missing or null
+    /// are skipped.
+    pub fn push(&mut self, feature: &ZoneFeature) -> Result<()> {
+        self.ensure_allocated()?;
+        if matches!(feature.geometry, ZoneGeometry::Null) {
+            return Ok(());
+        }
+        let (width, height) = (self.projector.width, self.projector.height);
+        let proj = &self.projector;
+        let props = &feature.properties;
+        match &mut self.state {
+            BurnState::Discrete {
+                label,
+                all_touched,
+                data,
+                bits: Some(merge),
+                ..
+            } => {
+                // Resolve the label before geometry work so missing attributes skip cleanly.
+                let val = match label {
+                    DiscreteLabel::Constant(v) => *v,
+                    DiscreteLabel::Attribute {
+                        attribute,
+                        class_map,
+                    } => match parse_class_id_i32(props.get(*attribute), *class_map)? {
+                        Some(v) => v,
                         None => return Ok(()),
-                    }
-                } else {
-                    FeatureLabel::ClassIdx(0)
+                    },
+                };
+                let Some(projected) = prepare(proj, &feature.geometry, None)? else {
+                    return Ok(());
+                };
+                if let Some(window) = projected.window(width, height) {
+                    rasterize_discrete(&projected, window, *all_touched, &mut |col, row| {
+                        merge.write(data, row * width + col, val)
+                    });
                 }
             }
-        };
-
-        // Flatten GeometryCollection iteratively with bounded depth and leaf count.
-        let leaves = flatten_zone_geometry(&feat.geometry)?;
-        if leaves.is_empty() {
-            return Ok(());
-        }
-
-        // Validate all input coordinates are finite before projection/rasterization.
-        validate_finite_leaves(&leaves)?;
-
-        // Check ExactFractional unsupported geometry (pure non-polygon features).
-        if matches!(self.target, BurnTarget::FractionalF32 { .. }) {
-            let has_poly = leaves
-                .iter()
-                .any(|g| matches!(g, ZoneGeometry::Polygon(_) | ZoneGeometry::MultiPolygon(_)));
-            if !has_poly {
-                let kind = geometry_kind_name(leaves[0]);
-                return Err(Error::UnsupportedGeometry {
-                    kind,
-                    mode: "ExactFractional",
-                });
-            }
-        }
-
-        // Project all parts of this feature to pixel coordinates.
-        let projected = self.project_leaves(&leaves);
-
-        // Assign instance ID once per non-empty feature (shared across all MultiPolygon / GC parts).
-        let instance_id = if matches!(label, FeatureLabel::Instance) {
-            if let BurnTarget::U32 {
-                ref mut next_instance_id,
+            BurnState::Instance {
+                all_touched,
+                next_id,
+                data,
+                bits: Some(merge),
                 ..
-            } = self.target
-            {
-                *next_instance_id = next_instance_id.checked_add(1).ok_or_else(|| {
-                    Error::BadRequest("instance id overflow (exceeds u32::MAX)".into())
-                })?;
-                *next_instance_id
-            } else {
-                0
+            } => {
+                let Some(projected) = prepare(proj, &feature.geometry, None)? else {
+                    return Ok(());
+                };
+                // One id per non-empty feature, shared across its parts.
+                *next_id = next_id
+                    .checked_add(1)
+                    .ok_or_else(|| Error::invalid("instance id overflow (exceeds u32::MAX)"))?;
+                let id = *next_id;
+                if let Some(window) = projected.window(width, height) {
+                    rasterize_discrete(&projected, window, *all_touched, &mut |col, row| {
+                        merge.write(data, row * width + col, id)
+                    });
+                }
             }
-        } else {
-            0
-        };
-
-        // Fast bbox reject against [0..width, 0..height).
-        let (width, height) = (self.projector.width, self.projector.height);
-        let Some((c0, c1, r0, r1)) = projected.clamped_window(width, height) else {
-            return Ok(());
-        };
-        let win_w = c1 - c0;
-        let win_h = r1 - r0;
-
-        let window = RasterWindow {
-            c0,
-            r0,
-            win_w,
-            win_h,
-            width,
-            height,
-        };
-        match (&mut self.target, label) {
-            (BurnTarget::FractionalF32 { data, .. }, FeatureLabel::ClassIdx(class_idx)) => {
+            BurnState::Fractional { class, data } => {
+                let class_idx = match class {
+                    FractionClass::Foreground => 0,
+                    FractionClass::Classes {
+                        attribute,
+                        num_classes,
+                        class_map,
+                    } => {
+                        match parse_class_id_usize(props.get(*attribute), *num_classes, *class_map)?
+                        {
+                            Some(idx) => idx,
+                            None => return Ok(()),
+                        }
+                    }
+                };
+                let Some(projected) = prepare(proj, &feature.geometry, Some(self.mode_name))?
+                else {
+                    return Ok(());
+                };
+                let Some(window) = projected.window(width, height) else {
+                    return Ok(());
+                };
                 if projected.polys_px.is_empty() {
                     return Ok(());
                 }
                 let plane_offset = class_idx * (width * height);
                 for_each_polygon_coverage_tile(
                     &projected.polys_px,
-                    (c0, r0, win_w, win_h),
+                    (window.c0, window.r0, window.win_w, window.win_h),
                     MAX_COVERAGE_WINDOW_CELLS,
                     |tc0, tr0, tw, _th, cov| {
                         for (lr, cov_row) in cov.chunks_exact(tw).enumerate() {
@@ -618,137 +571,155 @@ impl<'a> BurnContext<'a> {
                     },
                 )?;
             }
-            (
-                BurnTarget::I32 {
-                    data,
-                    merge,
-                    all_touched,
-                },
-                FeatureLabel::I32(val),
-            ) => {
-                rasterize_discrete(&projected, window, *all_touched, &mut |col, row| {
-                    merge.write(data, row * width + col, val)
-                });
+            BurnState::Discrete { bits: None, .. } | BurnState::Instance { bits: None, .. } => {
+                unreachable!("label buffers are allocated before burning")
             }
-            (
-                BurnTarget::U32 {
-                    data,
-                    merge,
-                    all_touched,
-                    ..
-                },
-                FeatureLabel::Instance,
-            ) => {
-                rasterize_discrete(&projected, window, *all_touched, &mut |col, row| {
-                    merge.write(data, row * width + col, instance_id)
-                });
-            }
-            _ => unreachable!(),
         }
-
         Ok(())
     }
 
-    fn project_leaves(&self, leaves: &[&ZoneGeometry]) -> ProjectedFeature {
-        let mut out = ProjectedFeature::default();
-        for g in leaves {
-            match g {
-                ZoneGeometry::Polygon(rings) => self.project_polygon(rings, &mut out),
-                ZoneGeometry::MultiPolygon(polys) => {
-                    for rings in polys {
-                        self.project_polygon(rings, &mut out);
-                    }
-                }
-                ZoneGeometry::LineString(pts) => self.project_line(pts, &mut out),
-                ZoneGeometry::MultiLineString(lines) => {
-                    for pts in lines {
-                        self.project_line(pts, &mut out);
-                    }
-                }
-                ZoneGeometry::Point(pt) => self.project_point(*pt, &mut out),
-                ZoneGeometry::MultiPoint(pts) => {
-                    for &pt in pts {
-                        self.project_point(pt, &mut out);
-                    }
-                }
-                ZoneGeometry::Null | ZoneGeometry::GeometryCollection(_) => {}
-            }
-        }
-        out
-    }
-
-    fn project_polygon(&self, rings: &[Vec<[f64; 2]>], out: &mut ProjectedFeature) {
-        let mut targets: Vec<Vec<(f64, f64)>> = Vec::with_capacity(rings.len());
-        for (ring_idx, ring) in rings.iter().enumerate() {
-            let coords: Vec<(f64, f64)> = ring.iter().map(|&[x, y]| (x, y)).collect();
-            let t = self.projector.densify_target(&coords, true);
-            if t.len() < 3 {
-                if ring_idx == 0 {
-                    return;
-                }
-                continue;
-            }
-            targets.push(t);
-        }
-        if targets.is_empty() {
-            return;
-        }
-        let snap = self.projector.has_transform();
-        let shifts = self.projector.lon_shifts(&targets[0]);
-        collect_shifted_polygon_rings(
-            &shifts,
-            targets.len(),
-            true,
-            &mut out.polys_px,
-            |rpx| {
-                for &(px, py) in rpx {
-                    out.bounds.include_pt(px, py);
-                }
+    /// Finish burning and return the labels.
+    pub fn finish(mut self) -> Result<Labels> {
+        self.ensure_allocated()?;
+        let data = match self.state {
+            BurnState::Discrete { data, .. } => LabelData::I32(data),
+            BurnState::Instance { data, .. } => LabelData::U32(data),
+            BurnState::Fractional { class, data } => LabelData::Fractions {
+                data,
+                classes: match class {
+                    FractionClass::Foreground => 1,
+                    FractionClass::Classes { num_classes, .. } => num_classes,
+                },
             },
-            |ring_idx, shift| {
-                self.projector
-                    .project_to_pixels(&targets[ring_idx], shift, snap)
-                    .into_iter()
-                    .filter(|&(px, py)| px.is_finite() && py.is_finite())
-                    .collect()
-            },
-        );
+        };
+        Ok(Labels {
+            data,
+            width: self.grid.width(),
+            height: self.grid.height(),
+        })
     }
+}
 
-    fn project_line(&self, pts: &[[f64; 2]], out: &mut ProjectedFeature) {
-        if pts.len() < 2 {
-            return;
+/// Flatten, validate and project one feature geometry; `None` when it has no parts.
+/// `polygons_only` names a mode that rejects features without polygons.
+fn prepare(
+    proj: &GridProjector<'_>,
+    geometry: &ZoneGeometry,
+    polygons_only: Option<&'static str>,
+) -> Result<Option<ProjectedFeature>> {
+    let leaves = flatten_geometry(geometry)?;
+    if leaves.is_empty() {
+        return Ok(None);
+    }
+    validate_finite_leaves(&leaves)?;
+    if let Some(mode) = polygons_only
+        && !leaves
+            .iter()
+            .any(|g| matches!(g, ZoneGeometry::Polygon(_) | ZoneGeometry::MultiPolygon(_)))
+    {
+        return Err(Error::UnsupportedGeometry {
+            kind: geometry_kind_name(leaves[0]),
+            mode,
+        });
+    }
+    Ok(Some(project_leaves(proj, &leaves)))
+}
+
+fn project_leaves(proj: &GridProjector<'_>, leaves: &[&ZoneGeometry]) -> ProjectedFeature {
+    let mut out = ProjectedFeature::default();
+    for g in leaves {
+        match g {
+            ZoneGeometry::Polygon(rings) => project_polygon(proj, rings, &mut out),
+            ZoneGeometry::MultiPolygon(polys) => {
+                for rings in polys {
+                    project_polygon(proj, rings, &mut out);
+                }
+            }
+            ZoneGeometry::LineString(pts) => project_line(proj, pts, &mut out),
+            ZoneGeometry::MultiLineString(lines) => {
+                for pts in lines {
+                    project_line(proj, pts, &mut out);
+                }
+            }
+            ZoneGeometry::Point(pt) => project_point(proj, *pt, &mut out),
+            ZoneGeometry::MultiPoint(pts) => {
+                for &pt in pts {
+                    project_point(proj, pt, &mut out);
+                }
+            }
+            ZoneGeometry::Null | ZoneGeometry::GeometryCollection(_) => {}
         }
-        let coords: Vec<(f64, f64)> = pts.iter().map(|&[x, y]| (x, y)).collect();
-        let t = self.projector.densify_target(&coords, false);
-        if t.len() < 2 {
-            return;
+    }
+    out
+}
+
+fn project_polygon(proj: &GridProjector<'_>, rings: &[Vec<[f64; 2]>], out: &mut ProjectedFeature) {
+    let mut targets: Vec<Vec<(f64, f64)>> = Vec::with_capacity(rings.len());
+    for (ring_idx, ring) in rings.iter().enumerate() {
+        let t = proj.densify_target(ring, true);
+        if t.len() < 3 {
+            if ring_idx == 0 {
+                return;
+            }
+            continue;
         }
-        let snap = self.projector.has_transform();
-        for shift in self.projector.lon_shifts(&t) {
-            let line: Vec<(f64, f64)> = self
-                .projector
-                .project_to_pixels(&t, shift, snap)
+        targets.push(t);
+    }
+    if targets.is_empty() {
+        return;
+    }
+    let snap = proj.has_transform();
+    let shifts = proj.lon_shifts(&targets[0]);
+    collect_shifted_polygon_rings(
+        &shifts,
+        targets.len(),
+        true,
+        &mut out.polys_px,
+        |rpx| {
+            for &(px, py) in rpx {
+                out.bounds.include_pt(px, py);
+            }
+        },
+        |ring_idx, shift| {
+            proj.project_to_pixels(&targets[ring_idx], shift, snap)
                 .into_iter()
                 .filter(|&(px, py)| px.is_finite() && py.is_finite())
-                .collect();
-            if line.len() >= 2 {
-                for &(px, py) in &line {
-                    out.include_cell_pt(px, py);
-                }
-                out.lines_px.push(line);
+                .collect()
+        },
+    );
+}
+
+fn project_line(proj: &GridProjector<'_>, pts: &[[f64; 2]], out: &mut ProjectedFeature) {
+    if pts.len() < 2 {
+        return;
+    }
+    let t = proj.densify_target(pts, false);
+    if t.len() < 2 {
+        return;
+    }
+    let snap = proj.has_transform();
+    for shift in proj.lon_shifts(&t) {
+        let line: Vec<(f64, f64)> = proj
+            .project_to_pixels(&t, shift, snap)
+            .into_iter()
+            .filter(|&(px, py)| px.is_finite() && py.is_finite())
+            .collect();
+        if line.len() >= 2 {
+            for &(px, py) in &line {
+                out.include_cell_pt(px, py);
             }
+            out.lines_px.push(line);
         }
     }
+}
 
-    fn project_point(&self, [x, y]: [f64; 2], out: &mut ProjectedFeature) {
-        if let Some((px, py)) = self.projector.point_to_pixel(x, y)
-            && px.is_finite()
-            && py.is_finite()
-        {
-            out.include_cell_pt(px, py);
-            out.pts_px.push((px, py));
-        }
+fn project_point(proj: &GridProjector<'_>, [x, y]: [f64; 2], out: &mut ProjectedFeature) {
+    if let Some((px, py)) = proj.point_to_pixel(x, y)
+        && px.is_finite()
+        && py.is_finite()
+    {
+        out.include_cell_pt(px, py);
+        out.pts_px.push((px, py));
     }
 }
 
@@ -766,8 +737,17 @@ impl ProjectedFeature {
         self.bounds.include_cell_pt(px, py);
     }
 
-    fn clamped_window(&self, width: usize, height: usize) -> Option<(usize, usize, usize, usize)> {
-        self.bounds.clamped_window(width, height)
+    /// The clamped pixel window the feature touches, if any.
+    fn window(&self, width: usize, height: usize) -> Option<RasterWindow> {
+        let (c0, c1, r0, r1) = self.bounds.clamped_window(width, height)?;
+        Some(RasterWindow {
+            c0,
+            r0,
+            win_w: c1 - c0,
+            win_h: r1 - r0,
+            width,
+            height,
+        })
     }
 }
 
@@ -851,47 +831,8 @@ fn rasterize_discrete(
     }
 }
 
-fn flatten_zone_geometry(geom: &ZoneGeometry) -> Result<Vec<&ZoneGeometry>, Error> {
-    let mut flat = Vec::new();
-    let mut stack = vec![(geom, 0usize)];
-    while let Some((g, depth)) = stack.pop() {
-        match g {
-            ZoneGeometry::Null => {}
-            ZoneGeometry::GeometryCollection(children) => {
-                if depth >= MAX_GEOM_COLLECTION_DEPTH {
-                    return Err(Error::InvalidGeometry(format!(
-                        "GeometryCollection exceeds max nesting depth {MAX_GEOM_COLLECTION_DEPTH}"
-                    )));
-                }
-                if children
-                    .len()
-                    .saturating_add(stack.len())
-                    .saturating_add(flat.len())
-                    > MAX_GEOM_COLLECTION_LEAVES
-                {
-                    return Err(Error::InvalidGeometry(format!(
-                        "GeometryCollection exceeds max {MAX_GEOM_COLLECTION_LEAVES} leaf geometries"
-                    )));
-                }
-                for child in children.iter().rev() {
-                    stack.push((child, depth + 1));
-                }
-            }
-            other => {
-                flat.push(other);
-                if flat.len() > MAX_GEOM_COLLECTION_LEAVES {
-                    return Err(Error::InvalidGeometry(format!(
-                        "GeometryCollection exceeds max {MAX_GEOM_COLLECTION_LEAVES} leaf geometries"
-                    )));
-                }
-            }
-        }
-    }
-    Ok(flat)
-}
-
-fn validate_finite_leaves(leaves: &[&ZoneGeometry]) -> Result<(), Error> {
-    let check = |[x, y]: [f64; 2]| -> Result<(), Error> {
+fn validate_finite_leaves(leaves: &[&ZoneGeometry]) -> Result<()> {
+    let check = |[x, y]: [f64; 2]| -> Result<()> {
         if !x.is_finite() || !y.is_finite() {
             return Err(Error::InvalidGeometry(format!(
                 "non-finite input coordinate [{x}, {y}]"
@@ -945,7 +886,7 @@ fn geometry_kind_name(g: &ZoneGeometry) -> &'static str {
 fn parse_class_id_i32(
     val: Option<&ZoneValue>,
     class_map: Option<&HashMap<String, i32>>,
-) -> Result<Option<i32>, Error> {
+) -> Result<Option<i32>> {
     let Some(v) = val else {
         return Ok(None);
     };
@@ -1002,11 +943,11 @@ fn parse_class_id_usize(
     val: Option<&ZoneValue>,
     num_classes: usize,
     class_map: Option<&HashMap<String, usize>>,
-) -> Result<Option<usize>, Error> {
+) -> Result<Option<usize>> {
     let Some(v) = val else {
         return Ok(None);
     };
-    let check_bounds = |idx: usize, raw: String| -> Result<Option<usize>, Error> {
+    let check_bounds = |idx: usize, raw: String| -> Result<Option<usize>> {
         if idx < num_classes {
             Ok(Some(idx))
         } else {
