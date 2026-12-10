@@ -1567,7 +1567,9 @@ impl ProjectedMaskWindow {
     /// Larger of the window's width and height in pixels.
     #[inline]
     pub fn max_dim(&self) -> usize {
-        (self.c1 - self.c0).max(self.r1 - self.r0)
+        self.c1
+            .saturating_sub(self.c0)
+            .max(self.r1.saturating_sub(self.r0))
     }
 }
 
