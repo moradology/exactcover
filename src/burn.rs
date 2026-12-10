@@ -32,6 +32,7 @@ pub enum BurnMerge {
 impl BurnMerge {
     /// Canonical lowercase name (`"last"`, `"first"`, `"max_class_id"`, `"min_class_id"`),
     /// accepted back by [`str::parse`].
+    #[inline]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Last => "last",
@@ -140,6 +141,7 @@ pub enum BurnMode<'a> {
 impl BurnMode<'_> {
     /// Canonical lowercase mode name (`"constant"`, `"class_id"`, `"instance_id"`,
     /// `"fractional_foreground"`, `"fractional_classes"`).
+    #[inline]
     pub const fn as_str(&self) -> &'static str {
         match self {
             Self::Constant { .. } => "constant",

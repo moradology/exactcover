@@ -202,12 +202,14 @@ impl StatScalar {
 }
 
 impl From<f32> for StatScalar {
+    #[inline]
     fn from(v: f32) -> Self {
         Self::F32(v)
     }
 }
 
 impl From<f64> for StatScalar {
+    #[inline]
     fn from(v: f64) -> Self {
         Self::F64(v)
     }
@@ -450,6 +452,7 @@ pub struct TileRegion {
 
 impl TileRegion {
     /// Every pixel of `[0, width) × [0, height)` in a buffer of `row_stride` samples per row.
+    #[inline]
     pub const fn new(row_stride: usize, width: usize, height: usize) -> Self {
         Self {
             row_stride,
@@ -1250,7 +1253,7 @@ impl Acc {
                     }
                 }
             }
-            // Fallback if tile storage variant differs from IFD sample type
+            // Fallback if tile storage variant differs from band sample type
             (acc, _) => {
                 acc.push_from_indices::<false>(data, transform, UnmaskedRect { tw, x_max, y_max });
             }
@@ -2078,11 +2081,11 @@ impl BandStatsAcc {
         };
         for block in vals.chunks(256) {
             let (chunks, remainder) = block.as_chunks::<4>();
-            for c in chunks {
-                let v0 = f64::from(c[0]);
-                let v1 = f64::from(c[1]);
-                let v2 = f64::from(c[2]);
-                let v3 = f64::from(c[3]);
+            for &[c0, c1, c2, c3] in chunks {
+                let v0 = f64::from(c0);
+                let v1 = f64::from(c1);
+                let v2 = f64::from(c2);
+                let v3 = f64::from(c3);
                 s0 += v0;
                 s1 += v1;
                 s2 += v2;
@@ -2195,7 +2198,7 @@ impl BandStatsAcc {
 /// With unit pixel weights, rio-tiler selects the first value whose cumulative count
 /// reaches `quantile_fraction * n`. An even count's median is the lower middle value.
 ///
-/// See [`quantile_linear_type7`] for the full table of quantile rules used across the workspace.
+/// See [`quantile_linear_type7`] for the full table of quantile rules used in this crate.
 pub(crate) fn quantile_rank(n: usize, quantile_fraction: f64) -> usize {
     let target = quantile_fraction * n as f64;
     (target.ceil() as usize)

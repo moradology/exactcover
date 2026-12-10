@@ -3,9 +3,7 @@
 
 use crate::error::{Error, Result};
 #[cfg(feature = "geojson")]
-use crate::geojson::{
-    GeoJsonError, GeoJsonKind, GeoJsonLimits, GeoJsonMode, GeoJsonVisitor, walk_geojson,
-};
+use crate::geojson::{GeoJsonError, GeoJsonKind, GeoJsonLimits, GeoJsonVisitor, walk_geojson};
 use crate::zone::ZoneGeometry;
 
 #[cfg(feature = "geojson")]
@@ -286,11 +284,13 @@ impl PolygonMask {
 
     /// Empty mask (e.g. RFC 7946 §3.2 Feature with `"geometry": null`). Statistics over it are
     /// the zero-count statistics of a zone outside the raster.
+    #[inline]
     pub fn empty() -> Self {
         Self::default()
     }
 
     /// Whether the mask holds no polygons, lines or points.
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.polygons.is_empty() && self.lines.is_empty() && self.points.is_empty()
     }
@@ -304,6 +304,7 @@ impl PolygonMask {
 
     /// Highest-dimension geometry kind present: polygons, else lines, else points; `None` for an
     /// empty mask.
+    #[inline]
     pub fn kind(&self) -> Option<GeomKind> {
         if !self.polygons.is_empty() {
             Some(GeomKind::Polygon)
@@ -335,6 +336,7 @@ impl PolygonMask {
     }
 
     #[cfg(feature = "geojson")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "geojson")))]
     /// Parse a GeoJSON `Geometry`, `Feature`, or `FeatureCollection` whose coordinates are WGS84
     /// `(lon, lat)` degrees (`|lon| <= 360`, `|lat| <= 90`).
     pub fn from_geojson(val: &serde_json::Value) -> Result<Self> {
@@ -342,6 +344,7 @@ impl PolygonMask {
     }
 
     #[cfg(feature = "geojson")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "geojson")))]
     /// Like [`Self::from_geojson`], but coordinates are in an arbitrary source system and
     /// `to_lonlat` maps each `(x, y)` to WGS84 `(lon, lat)` (`None` rejects the geometry).
     pub fn from_geojson_with(
@@ -400,12 +403,7 @@ impl PolygonMask {
             max_collection_levels: Some(MAX_GEOM_COLLECTION_DEPTH),
             max_leaves: Some(MAX_LEAF_GEOMETRIES),
         };
-        walk_geojson(
-            geometries.into_iter(),
-            GeoJsonMode::Strict,
-            limits,
-            &mut visitor,
-        )?;
+        walk_geojson(geometries.into_iter(), limits, &mut visitor)?;
         visitor.builder.finish()
     }
 

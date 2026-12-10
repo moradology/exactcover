@@ -320,7 +320,7 @@ fn band_stats_acc_finish_all_nan_single_pixel_extreme_and_categorical() {
     assert_eq!(collide_json["minority"], 7.0);
     assert_eq!(collide_json["valid_pixels"], 2);
 
-    // 5. High-precision f64 scale/offset on HistU8 does not narrow to f32 (#1654).
+    // 5. High-precision f64 scale/offset on HistU8 does not narrow to f32.
     let mut h_f64 = [0u64; 256];
     h_f64[1] = 1;
     h_f64[2] = 1;

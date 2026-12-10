@@ -140,6 +140,7 @@ impl ZoneFeature {
 }
 
 #[cfg(feature = "geojson")]
+#[cfg_attr(docsrs, doc(cfg(feature = "geojson")))]
 impl ZoneValue {
     /// Convert into a `serde_json::Value` (GeoJSON property encoding). Non-finite floats become
     /// `null`; [`ZoneValue::Json`] text is parsed, falling back to a JSON string when malformed.
@@ -161,6 +162,7 @@ impl ZoneValue {
 }
 
 #[cfg(feature = "geojson")]
+#[cfg_attr(docsrs, doc(cfg(feature = "geojson")))]
 impl ZoneGeometry {
     /// Serialize to RFC 7946 GeoJSON, leaving coordinates unchanged. [`ZoneGeometry::Null`]
     /// becomes `null`.
@@ -229,6 +231,7 @@ mod geo_types_impls {
             .collect()
     }
 
+    #[cfg_attr(docsrs, doc(cfg(feature = "geo-types")))]
     impl From<&Geometry<f64>> for ZoneGeometry {
         fn from(g: &Geometry<f64>) -> Self {
             match g {
@@ -252,6 +255,7 @@ mod geo_types_impls {
         }
     }
 
+    #[cfg_attr(docsrs, doc(cfg(feature = "geo-types")))]
     impl From<Geometry<f64>> for ZoneGeometry {
         fn from(g: Geometry<f64>) -> Self {
             Self::from(&g)

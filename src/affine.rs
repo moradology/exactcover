@@ -46,6 +46,7 @@ impl Affine2D {
     }
 
     /// Build a north-up transform from `[min_x, min_y, max_x, max_y]` covering `width × height` pixels.
+    #[inline]
     pub fn from_bbox(bbox: [f64; 4], width: usize, height: usize) -> Self {
         let dx = (bbox[2] - bbox[0]) / width.max(1) as f64;
         let dy = (bbox[3] - bbox[1]) / height.max(1) as f64;

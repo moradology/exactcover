@@ -8,15 +8,15 @@ repository = "https://github.com/moradology/exactcover"
 description = "Exact analytical (exactextract-style) sub-pixel polygon coverage, WGS84 authalic area weighting, zonal statistics and vector-to-raster burning. Pure Rust, WASM-ready."
 readme = "README.md"
 keywords = ["zonal-stats", "gis", "raster", "exactextract", "rasterize"]
-categories = ["science::geo", "algorithms", "mathematics"]
-include = ["/src/**/*.rs", "/Cargo.toml", "/README.md", "/LICENSE"]
+categories = ["science::geo", "algorithms", "mathematics", "wasm"]
+include = ["/src/**/*.rs", "/examples/**/*.rs", "/Cargo.toml", "/README.md", "/LICENSE"]
 
 [package.metadata.docs.rs]
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
-geo-types = { version = "0.7", optional = true }
+geo-types = { version = "0.7", default-features = false, optional = true }
 serde_json = { version = "1", optional = true }
 thiserror = "2"
 
@@ -29,15 +29,18 @@ name = "complex_and_hot_loops"
 harness = false
 
 [features]
-default = ["geojson"]
+default = ["geojson", "parallel"]
 # GeoJSON parsing (`PolygonMask::from_geojson`) and emission (`ZoneGeometry::to_geojson`,
 # `ZoneValue::to_json`) via `serde_json`. Statistics, coverage and burning never need it.
 geojson = ["dep:serde_json"]
-# `From<geo_types::Geometry>` conversions into `ZoneGeometry`.
+# Conversions between `geo_types` geometries and `ZoneGeometry` / `PolygonMask`.
 geo-types = ["dep:geo-types"]
+# Multi-threaded scanline fan-out for large coverage windows and histogram binning (no-op on wasm32).
+parallel = []
 
 [lints.rust]
 unsafe_code = "forbid"
 unreachable_pub = "warn"
 missing_docs = "warn"
 missing_debug_implementations = "warn"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(docsrs)"] }

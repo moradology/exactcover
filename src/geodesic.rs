@@ -1,4 +1,4 @@
-//! Pure-Rust WGS84 ellipsoidal geodesic inverse and direct solvers (#732, #1237).
+//! Pure-Rust WGS84 ellipsoidal geodesic inverse solver.
 //!
 //! Implements Charles Karney's ellipsoidal geodesic algorithms (2013, *Algorithms for geodesics*,
 //! Journal of Geodesy 87:43–55) on the WGS84 reference ellipsoid, including the antipodal astroid
@@ -32,17 +32,6 @@ const TOL2: f64 = 1.490_116_119_384_765_6e-8; // sqrt(f64::EPSILON)
 const TOLB: f64 = TOL0 * TOL2;
 const XTHRESH: f64 = 1000.0 * TOL2;
 
-/// Result of solving the WGS84 inverse geodesic problem between two points.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct GeodesicInverse {
-    /// Geodesic arc length along the WGS84 ellipsoid in metres (`>= 0`).
-    pub(crate) distance_m: f64,
-    /// Initial forward azimuth at point 1 in degrees clockwise from north (`[-180, 180]`).
-    pub(crate) azi1_deg: f64,
-    /// Forward azimuth arriving at point 2 in degrees clockwise from north (`[-180, 180]`).
-    pub(crate) azi2_deg: f64,
-}
-
 /// Exact quadrant-reduced `(sin(deg), cos(deg))` so cardinal angles (`0°`, `±90°`, `±180°`)
 /// yield exact `0.0` and `±1.0`.
 #[inline]
@@ -61,33 +50,6 @@ fn sincosd(x_deg: f64) -> (f64, f64) {
         if sinx == 0.0 { 0.0 } else { sinx },
         if cosx == 0.0 { 0.0 } else { cosx },
     )
-}
-
-/// `atan2(y, x)` in degrees in `[-180, 180]` with exact quadrant symmetry.
-#[inline]
-fn atan2d(mut y: f64, mut x: f64) -> f64 {
-    let mut q = 0_i32;
-    if y.abs() > x.abs() {
-        std::mem::swap(&mut x, &mut y);
-        q = 2;
-    }
-    if x < 0.0 {
-        q += 1;
-        x = -x;
-    }
-    let ang = y.atan2(x).to_degrees();
-    match q {
-        1 => {
-            if y >= 0.0 {
-                180.0 - ang
-            } else {
-                -180.0 - ang
-            }
-        }
-        2 => 90.0 - ang,
-        3 => -90.0 + ang,
-        _ => ang,
-    }
 }
 
 /// Normalize `(x, y)` to a unit vector.
@@ -286,8 +248,6 @@ fn lengths(eps: f64, sig12: f64, p1: ArcEndpoint, p2: ArcEndpoint, need_m12: boo
 struct Lambda12Eval {
     v: f64,
     dv: f64,
-    salp2: f64,
-    calp2: f64,
     sig12: f64,
     ssig1: f64,
     csig1: f64,
@@ -335,7 +295,6 @@ fn eval_lambda12(
     } else {
         (sbet1 - sbet2) * (sbet1 + sbet2)
     };
-    let salp2 = if cbet2 != cbet1 { salp0 / cbet2 } else { salp1 };
     let calp2 = if cbet2 != cbet1 || sbet2.abs() != -sbet1 {
         ((calp1 * cbet1).powi(2) + cbet2_sq_m_cbet1_sq.max(0.0)).sqrt() / cbet2
     } else {
@@ -392,8 +351,6 @@ fn eval_lambda12(
     Lambda12Eval {
         v,
         dv,
-        salp2,
-        calp2,
         sig12,
         ssig1,
         csig1,
@@ -470,46 +427,34 @@ fn inverse_start(
     }
 }
 
-/// Solve the WGS84 inverse geodesic problem from `(lon1_deg, lat1_deg)` to `(lon2_deg, lat2_deg)`.
-pub(crate) fn geodesic_inverse(
+/// Solve the WGS84 inverse geodesic distance in metres between `(lon1_deg, lat1_deg)` and
+/// `(lon2_deg, lat2_deg)`.
+pub(crate) fn geodesic_inverse_distance_m(
     lon1_deg: f64,
     lat1_deg: f64,
     lon2_deg: f64,
     lat2_deg: f64,
-) -> GeodesicInverse {
+) -> f64 {
     let mut lat1 = lat1_deg.clamp(-90.0, 90.0);
     let mut lat2 = lat2_deg.clamp(-90.0, 90.0);
     let mut lon12 = ang_diff(lon1_deg, lon2_deg);
 
     // Coincident endpoints (including same pole at any longitude).
     if lat1 == lat2 && (lon12 == 0.0 || lat1.abs() == 90.0) {
-        return GeodesicInverse {
-            distance_m: 0.0,
-            azi1_deg: 0.0,
-            azi2_deg: 0.0,
-        };
+        return 0.0;
     }
 
     // Canonicalize into lat1 <= 0, lat1 <= lat2 <= -lat1, lon12 in [0, 180].
-    let lonsign = if lon12 < 0.0 {
+    if lon12 < 0.0 {
         lon12 = -lon12;
-        -1.0
-    } else {
-        1.0
-    };
-    let swapp = if lat1.abs() < lat2.abs() {
+    }
+    if lat1.abs() < lat2.abs() {
         std::mem::swap(&mut lat1, &mut lat2);
-        -1.0
-    } else {
-        1.0
-    };
-    let latsign = if lat1 > 0.0 {
+    }
+    if lat1 > 0.0 {
         lat1 = -lat1;
         lat2 = -lat2;
-        -1.0
-    } else {
-        1.0
-    };
+    }
 
     let (sphi1, cphi1) = sincosd(lat1);
     let (sphi2, cphi2) = sincosd(lat2);
@@ -534,10 +479,8 @@ pub(crate) fn geodesic_inverse(
         dn: dn2,
     };
 
-    let (s12, mut salp1, mut calp1, mut salp2, mut calp2) = if lat1 == -90.0 {
+    let s12 = if lat1 == -90.0 {
         // Meridian from South Pole (covers all polar endpoints via canonicalization).
-        let (sa1, ca1) = (slam12, clam12);
-        let (sa2, ca2) = (0.0, 1.0);
         let (ssig1, csig1) = (-1.0, 0.0);
         let (ssig2, csig2) = (sbet2, cbet2);
         let sig12 = cbet2.atan2(-sbet2);
@@ -557,11 +500,10 @@ pub(crate) fn geodesic_inverse(
             },
             false,
         );
-        (WGS84_B * s12b, sa1, ca1, sa2, ca2)
+        WGS84_B * s12b
     } else if lon12 == 0.0 || lon12 == 180.0 {
         // Meridian (same longitude or exact opposite meridians / antipodes).
         let ca1 = if lon12 == 0.0 { 1.0 } else { -1.0 };
-        let (sa1, sa2, ca2) = (0.0, 0.0, 1.0);
         let (ssig1, csig1) = (sbet1, ca1 * cbet1);
         let (ssig2, csig2) = (sbet2, cbet2);
         let ssig12 = (csig1 * ssig2 - ssig1 * csig2).max(0.0);
@@ -583,10 +525,10 @@ pub(crate) fn geodesic_inverse(
             },
             false,
         );
-        (WGS84_B * s12b, sa1, ca1, sa2, ca2)
+        WGS84_B * s12b
     } else if lat1 == 0.0 && lat2 == 0.0 && lon12 <= 180.0 * F1 {
         // Strictly equatorial geodesic.
-        (WGS84_A * lam12, 1.0, 0.0, 1.0, 0.0)
+        WGS84_A * lam12
     } else {
         // General ellipsoidal inverse via Karney's bracketed Newton iteration.
         let (mut sa1, mut ca1) = inverse_start(p1, p2, lam12, slam12, clam12);
@@ -653,24 +595,10 @@ pub(crate) fn geodesic_inverse(
             },
             false,
         );
-        (WGS84_B * s12b, sa1, ca1, last_eval.salp2, last_eval.calp2)
+        WGS84_B * s12b
     };
 
-    // Undo canonicalization flips on azimuths.
-    if swapp < 0.0 {
-        std::mem::swap(&mut salp1, &mut salp2);
-        std::mem::swap(&mut calp1, &mut calp2);
-    }
-    salp1 *= lonsign;
-    salp2 *= lonsign;
-    calp1 *= swapp * latsign;
-    calp2 *= swapp * latsign;
-
-    GeodesicInverse {
-        distance_m: if s12.is_finite() { s12.max(0.0) } else { 0.0 },
-        azi1_deg: atan2d(salp1, calp1),
-        azi2_deg: atan2d(salp2, calp2),
-    }
+    if s12.is_finite() { s12.max(0.0) } else { 0.0 }
 }
 
 #[cfg(test)]
@@ -679,28 +607,28 @@ mod tests {
 
     #[test]
     fn equator_one_degree_is_111_319_m() {
-        let d = geodesic_inverse(0.0, 0.0, 1.0, 0.0).distance_m;
+        let d = geodesic_inverse_distance_m(0.0, 0.0, 1.0, 0.0);
         assert!((d - 111_319.49).abs() < 0.01, "{d}");
     }
 
     #[test]
     fn meridian_quarter_is_10001_966_m() {
         // Equator to pole along a meridian on WGS84.
-        let d = geodesic_inverse(0.0, 0.0, 0.0, 90.0).distance_m;
+        let d = geodesic_inverse_distance_m(0.0, 0.0, 0.0, 90.0);
         assert!((d - 10_001_965.729).abs() < 0.01, "{d}");
     }
 
     #[test]
     fn coincident_and_antimeridian_pairs() {
-        assert_eq!(geodesic_inverse(10.0, 20.0, 10.0, 20.0).distance_m, 0.0);
-        let across = geodesic_inverse(179.5, 0.0, -179.5, 0.0).distance_m;
-        let direct = geodesic_inverse(0.0, 0.0, 1.0, 0.0).distance_m;
+        assert_eq!(geodesic_inverse_distance_m(10.0, 20.0, 10.0, 20.0), 0.0);
+        let across = geodesic_inverse_distance_m(179.5, 0.0, -179.5, 0.0);
+        let direct = geodesic_inverse_distance_m(0.0, 0.0, 1.0, 0.0);
         assert!((across - direct).abs() < 1e-6);
     }
 
     #[test]
     fn nearly_antipodal_converges() {
-        let d = geodesic_inverse(0.0, 0.0, 179.7, 0.1).distance_m;
+        let d = geodesic_inverse_distance_m(0.0, 0.0, 179.7, 0.1);
         assert!(d.is_finite() && d > 19_900_000.0 && d < 20_100_000.0, "{d}");
     }
 }

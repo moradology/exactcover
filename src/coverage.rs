@@ -6,7 +6,7 @@ use std::ops::Range;
 
 use crate::affine::Affine2D;
 use crate::error::{Error, Result};
-use crate::geodesic::{WGS84_A, WGS84_E2, geodesic_inverse};
+use crate::geodesic::{WGS84_A, WGS84_E2, geodesic_inverse_distance_m};
 use crate::grid::{Grid, Window};
 use crate::polygon::{GeomKind, Polygon, PolygonMask, Ring};
 
@@ -92,7 +92,7 @@ pub(crate) fn wgs84_lonlat_segment_length_m(lo0: f64, la0: f64, lo1: f64, la1: f
     if la0.abs() > 90.0 || la1.abs() > 90.0 {
         return Err(Error::geometry("latitude outside [-90, 90]"));
     }
-    let len = geodesic_inverse(lo0, la0, lo1, la1).distance_m;
+    let len = geodesic_inverse_distance_m(lo0, la0, lo1, la1);
     if !len.is_finite() {
         return Err(Error::geometry("non-finite physical line segment length"));
     }
@@ -499,6 +499,7 @@ impl CellAreas {
     }
 
     /// Read-only view of the layout.
+    #[inline]
     pub fn view(&self) -> CellAreasView<'_> {
         match &self.model {
             AreaModel::Constant(a) => CellAreasView::Constant(*a),
@@ -943,8 +944,10 @@ fn scan_coverage_row(delta_row: &[f64], area_row: &[f64], cov_row: &mut [f64]) {
 }
 
 /// Minimum window size (cells) for the multi-threaded scanline pass.
+#[cfg(any(test, all(feature = "parallel", not(target_arch = "wasm32"))))]
 const THREADED_SCAN_MIN_CELLS: usize = 65_536;
 /// Minimum window height (rows) for the multi-threaded scanline pass.
+#[cfg(any(test, all(feature = "parallel", not(target_arch = "wasm32"))))]
 const THREADED_SCAN_MIN_ROWS: usize = 16;
 
 /// Accumulate exact polygon coverage into `cov` (length `win_w * win_h`, already validated).
@@ -1038,10 +1041,8 @@ fn rasterize_polygons_into(
                     );
                 }
             };
-            let threaded = cfg!(not(target_arch = "wasm32"))
-                && n_px >= THREADED_SCAN_MIN_CELLS
-                && win_h >= THREADED_SCAN_MIN_ROWS;
-            if threaded {
+            #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+            if n_px >= THREADED_SCAN_MIN_CELLS && win_h >= THREADED_SCAN_MIN_ROWS {
                 let threads = std::thread::available_parallelism()
                     .map(|p| p.get().clamp(2, 8))
                     .unwrap_or(4);
@@ -1054,6 +1055,8 @@ fn rasterize_polygons_into(
             } else {
                 scan_rows(0, cov);
             }
+            #[cfg(not(all(feature = "parallel", not(target_arch = "wasm32"))))]
+            scan_rows(0, cov);
         }
 
         // Shrink oversized thread-local scratch buffers so blocking pool threads never retain
@@ -1261,7 +1264,7 @@ pub(crate) fn rasterize_line_planar_lengths(
     Ok(len)
 }
 
-/// Exact shoelace area (in squared native IFD pixels) of a single polygon ring.
+/// Exact shoelace area (in squared native pixels) of a single polygon ring.
 pub(crate) fn ring_area_px(ring: &[(f64, f64)]) -> f64 {
     if ring.len() < 3 {
         return 0.0;
@@ -1478,7 +1481,7 @@ pub(crate) fn polygon_union_area_px(
     union.min(parts_area_px)
 }
 
-/// Total unclipped area (in squared native IFD pixels) of a polygon / MultiPolygon in IFD pixel
+/// Total unclipped area (in squared native pixels) of a polygon / MultiPolygon in pixel
 /// coordinates, including any portion extending outside the raster extent.
 pub(crate) fn polygon_total_area_px(polys_px: &[Vec<Vec<(f64, f64)>>]) -> f64 {
     let mut total = 0.0_f64;
@@ -1506,13 +1509,13 @@ pub(crate) struct PlanarParts {
     shifted: bool,
     /// One unshifted pixel-space copy per polygon part (empty for single-part geometries).
     pub(crate) polys_px: Vec<Vec<Vec<(f64, f64)>>>,
-    /// The grid's [`lon_period_px`], passed on to [`polygon_union_area_px`].
+    /// The grid's [`Grid::lon_period_px`], passed on to [`polygon_union_area_px`].
     pub(crate) lon_period_px: Option<f64>,
 }
 
 impl PlanarParts {
     /// Start collecting for a geometry with `parts` polygon parts on a grid whose longitude
-    /// period is `lon_period_px` columns (see [`lon_period_px`]).
+    /// period is `lon_period_px` columns (see [`Grid::lon_period_px`]).
     pub(crate) fn new(parts: usize, lon_period_px: Option<f64>) -> Self {
         Self {
             multi: parts > 1,
@@ -2250,8 +2253,8 @@ impl<F: FnMut(usize, usize)> TouchedRasterizer<F> {
     }
 }
 
-/// Pixel-space bounding-box accumulator shared by mask projection (`project_mask_to_grid`)
-/// and vector label burning (`burn_zones_to_grid`).
+/// Pixel-space bounding-box accumulator shared by mask projection ([`PolygonMask::project`])
+/// and vector label burning ([`crate::Burner`]).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PixelBoundsAcc {
     min_c: f64,
@@ -2558,7 +2561,7 @@ impl PolygonMask {
             }
             covered
         };
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
         let covered = if n_words >= 4096 {
             let threads = std::thread::available_parallelism()
                 .map(|p| p.get().clamp(2, 8))
@@ -2578,7 +2581,7 @@ impl PolygonMask {
         } else {
             pack_chunk(0, &mut words)
         };
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(not(all(feature = "parallel", not(target_arch = "wasm32"))))]
         let covered = pack_chunk(0, &mut words);
         Ok((words, covered))
     }
@@ -2591,10 +2594,6 @@ pub(crate) enum SegmentBoundary {
     /// Also emit the floor cells of both clipped endpoints. The zonal burner assigns
     /// contacts along the outer right and bottom boundaries to the last column and row.
     FloorEndpoints,
-    /// Tiler all-touched burn. Within one row or column both endpoint floors count.
-    /// Otherwise the smaller-x endpoint and interior grid corners own their floor cell,
-    /// and a cell touched only at the larger-x endpoint is excluded.
-    AllTouched,
 }
 
 // Pin each cut to its window edge before walking the cells.
@@ -2635,7 +2634,6 @@ pub(crate) fn visit_segment_cells(
     {
         return;
     }
-    let single_strip = from.0.floor() == to.0.floor() || from.1.floor() == to.1.floor();
     let increasing_x = from.0 <= to.0;
     let descending = increasing_x != (from.1 <= to.1);
 
@@ -2699,7 +2697,6 @@ pub(crate) fn visit_segment_cells(
     };
     let (mut col, mut row) = cell(from);
     let (end_col, end_row) = cell(to);
-    let left = if increasing_x { from } else { to };
     let mut entry = from;
     loop {
         // Compare the next vertical and horizontal grid crossings on the line.
@@ -2730,20 +2727,12 @@ pub(crate) fn visit_segment_cells(
         let owns_contact = match boundary {
             SegmentBoundary::PositiveLength => false,
             SegmentBoundary::FloorEndpoints => true,
-            SegmentBoundary::AllTouched => single_strip || (from != to && entry == left),
         };
         if (entry != exit || owns_contact) && cols.contains(&col) && rows.contains(&row) {
             emit(col, row, entry, exit);
         }
         if done {
             break;
-        }
-        if boundary == SegmentBoundary::AllTouched && step_x && step_y && descending {
-            // At a descending corner the floor cell is neither adjacent positive span.
-            let (cx, cy) = cell(exit);
-            if cols.contains(&cx) && rows.contains(&cy) {
-                emit(cx, cy, exit, exit);
-            }
         }
         if step_x {
             col = if col < end_col { col + 1 } else { col - 1 };

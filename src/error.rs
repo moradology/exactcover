@@ -97,6 +97,7 @@ pub enum ErrorKind {
 
 impl Error {
     /// Classify this error into a high-level [`ErrorKind`] cause.
+    #[inline]
     pub fn kind(&self) -> ErrorKind {
         match self {
             Self::AllocationLimitExceeded { .. }

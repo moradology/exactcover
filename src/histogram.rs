@@ -1,5 +1,4 @@
-//! `numpy.histogram` as rio-tiler's `get_array_statistics` calls it, shared by every
-//! statistics route so their bin edges and bin counts agree with TiTiler's.
+//! `numpy.histogram`-compatible bin edges and binning (matching rio-tiler's `get_array_statistics`).
 //!
 //! - Equal bins: the edges are `numpy.linspace(first, last, n + 1)`, i.e. `k * ((last - first) / n)
 //!   + first` with the last edge set to `last` exactly. `first, last` are the request's `range`, or
@@ -63,6 +62,7 @@ impl HistDtype {
     }
 
     /// numpy dtype name: `"float32"` or `"float64"`.
+    #[inline]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Float32 => "float32",
@@ -323,7 +323,7 @@ pub fn unsorted_counts(values: &[f32], edges: &[f64]) -> Vec<u64> {
         }
         counts
     };
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
     if values.len() >= 1 << 18 {
         let threads = std::thread::available_parallelism().map_or(4, |p| p.get().clamp(2, 8));
         let chunk = values.len().div_ceil(threads);

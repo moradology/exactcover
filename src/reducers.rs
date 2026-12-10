@@ -1078,6 +1078,7 @@ pub struct CellWeight {
 
 impl CellWeight {
     /// Coverage and statistic weight, with no area or length.
+    #[inline]
     pub const fn new(cov: f64, weight: f64) -> Self {
         Self {
             cov,
@@ -1088,6 +1089,7 @@ impl CellWeight {
     }
 
     /// Builder: set the covered ground area.
+    #[inline]
     #[must_use]
     pub const fn with_area_m2(mut self, area_m2: f64) -> Self {
         self.area_m2 = area_m2;
@@ -1095,6 +1097,7 @@ impl CellWeight {
     }
 
     /// Builder: set the physical line length.
+    #[inline]
     #[must_use]
     pub const fn with_length_m(mut self, length_m: f64) -> Self {
         self.length_m = length_m;
@@ -1181,6 +1184,7 @@ pub struct StreamingZonalAcc {
 
 impl StreamingZonalAcc {
     /// Empty accumulator for a zone of `kind`.
+    #[inline]
     pub fn new(kind: GeomKind) -> Self {
         Self {
             kind,

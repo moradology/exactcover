@@ -24,10 +24,10 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
-      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo clippy --all-targets --all-features -- -D warnings
       - run: cargo clippy --all-targets --no-default-features -- -D warnings
-      - run: cargo test
-      - run: cargo test --doc
+      - run: cargo test --all-targets --all-features
+      - run: cargo test --doc --all-features
       - run: cargo test --no-default-features
 
   msrv:
@@ -37,7 +37,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.88
       - uses: Swatinem/rust-cache@v2
-      - run: cargo check --all-targets
+      - run: cargo check --all-targets --all-features
       - run: cargo check --no-default-features
 
   wasm:
@@ -49,7 +49,7 @@ jobs:
         with:
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
-      - run: cargo check --target wasm32-unknown-unknown
+      - run: cargo check --target wasm32-unknown-unknown --all-features
       - run: cargo check --target wasm32-unknown-unknown --no-default-features
       - name: no-default-features build is serde_json-free
         run: |
@@ -82,6 +82,7 @@ jobs:
             echo "unexpected files in package" >&2
             exit 1
           fi
+      - run: cargo package --all-features
 
   fuzz:
     name: fuzz smoke
