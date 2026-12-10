@@ -559,7 +559,15 @@ impl CoveredAreas {
 
     /// Covered area (m²) of the cell at window offset `(dx, dy)`.
     #[inline]
+    ///
+    /// # Panics
+    ///
+    /// Panics when `(dx, dy)` is outside the window.
     pub fn at(&self, dx: usize, dy: usize) -> f64 {
+        assert!(
+            dx < self.window.width && dy < self.window.height,
+            "cell ({dx}, {dy}) outside area window"
+        );
         self.values[dy * self.window.width + dx]
     }
 
@@ -1928,6 +1936,7 @@ impl Coverage {
             dx < self.window.width,
             "column {dx} outside coverage window"
         );
+        assert!(dy < self.window.height, "row {dy} outside coverage window");
         self.values[dy * self.window.width + dx]
     }
 

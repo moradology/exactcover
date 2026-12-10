@@ -1126,3 +1126,20 @@ fn unbounded_cell_limit_is_clamped_to_allocatable_size() {
             .unwrap_err();
     assert!(matches!(err, Error::WindowTooLarge { .. }), "{err:?}");
 }
+
+#[test]
+#[should_panic(expected = "outside coverage window")]
+fn coverage_at_panics_on_row_out_of_window() {
+    let cov = Coverage::new(Window::new(0, 0, 2, 2), vec![0.0; 4]).unwrap();
+    cov.at(0, 2);
+}
+
+#[test]
+#[should_panic(expected = "outside area window")]
+fn covered_areas_at_panics_on_column_out_of_window() {
+    let areas = CoveredAreas {
+        window: Window::new(0, 0, 2, 2),
+        values: vec![0.0; 4],
+    };
+    areas.at(2, 0);
+}
