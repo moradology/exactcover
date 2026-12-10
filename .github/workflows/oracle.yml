@@ -1,0 +1,30 @@
+name: Oracle
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "17 5 * * 1" # weekly: regenerate fixtures and diff
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_MIN_STACK: 8388608
+  EXACTEXTRACT_VERSION: "0.3.0"
+
+jobs:
+  exactextract:
+    name: differential vs exactextract 0.3.0
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Regenerate reference fixtures with pinned exactextract
+        run: uv run --with exactextract==$EXACTEXTRACT_VERSION --with numpy python oracle/gen_exactextract.py tests/fixtures/exactextract_coverage.json
+      - name: Fixtures must match the checked-in copy
+        run: git diff --exit-code -- tests/fixtures
+      - name: Compare exactcover against the fixtures
+        run: cargo test --test exactextract_differential
