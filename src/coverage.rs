@@ -831,6 +831,8 @@ fn checked_window_cells(
     win_h: usize,
     max_cells: usize,
 ) -> Result<usize> {
+    // The output holds one `f64` per cell, and a `Vec` cannot exceed `isize::MAX` bytes.
+    let max_cells = max_cells.min(isize::MAX as usize / std::mem::size_of::<f64>());
     let too_large = || Error::WindowTooLarge {
         width: win_w,
         height: win_h,

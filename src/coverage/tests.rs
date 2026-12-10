@@ -1117,3 +1117,12 @@ fn all_touched_rejects_oversized_grid_before_allocation() {
     let err = empty.rasterize_all_touched_bits(&grid).unwrap_err();
     assert!(matches!(err, Error::WindowTooLarge { .. }), "{err:?}");
 }
+
+#[test]
+fn unbounded_cell_limit_is_clamped_to_allocatable_size() {
+    let side = 1usize << 30;
+    let err =
+        Coverage::rasterize_with_limit(&[], &[], &[], Window::new(0, 0, side, side), usize::MAX)
+            .unwrap_err();
+    assert!(matches!(err, Error::WindowTooLarge { .. }), "{err:?}");
+}
