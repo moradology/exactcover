@@ -1706,7 +1706,38 @@ impl BandStatsAcc {
     }
 
     /// Finish accumulation and return the statistics for this band.
+    ///
+    /// A `HistU16` accumulator whose length is not exactly 65536 bins is malformed; it yields
+    /// empty statistics here. Use [`Self::try_finalize_typed`] to get an error instead.
     pub fn finalize_typed(self, params: &BandStatsFinalize<'_>) -> BandStats {
+        let masked = params.denom_pixels;
+        let (opts, description, dtype) = (params.opts, params.description, params.dtype);
+        match self.try_finalize_typed(params) {
+            Ok(stats) => stats,
+            Err(_) => BandStats::empty(
+                StatCount::Int(masked),
+                Some(description.to_owned()),
+                opts,
+                dtype.unwrap_or(HistDtype::Float64),
+            ),
+        }
+    }
+
+    /// Like [`Self::finalize_typed`], but validates the accumulator at finalize time and returns
+    /// an error for a `HistU16` histogram that does not have exactly 65536 bins.
+    pub fn try_finalize_typed(self, params: &BandStatsFinalize<'_>) -> Result<BandStats, Error> {
+        if let Self::HistU16(hist) = &self
+            && hist.len() != 65_536
+        {
+            return Err(Error::BadRequest(format!(
+                "HistU16 accumulator requires 65536 bins, got {}",
+                hist.len()
+            )));
+        }
+        let hist_sample_type = match &self {
+            Self::HistU8(_) => SampleType::Uint8,
+            _ => SampleType::Uint16,
+        };
         let BandStatsFinalize {
             denom_pixels,
             unscale,
@@ -1734,11 +1765,11 @@ impl BandStatsAcc {
                     offset,
                     description,
                     opts,
-                    dtype: dtype.unwrap_or(HistDtype::for_sample_type(SampleType::Uint16, unscale)),
+                    dtype: dtype.unwrap_or(HistDtype::for_sample_type(hist_sample_type, unscale)),
                 },
             )
         };
-        match self {
+        Ok(match self {
             Self::HistU8(mut hist) => finalize_hist(&mut hist),
             Self::HistU16(mut hist) => finalize_hist(&mut hist),
             Self::Floats(vals) => {
@@ -1764,7 +1795,7 @@ impl BandStatsAcc {
                 dtype.unwrap_or(HistDtype::Float64),
                 sort_f64_radix,
             ),
-        }
+        })
     }
 }
 

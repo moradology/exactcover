@@ -983,3 +983,31 @@ fn dense_and_weighted_stats_handle_underflow_categorical_midpoint_and_p100() {
     };
     assert_eq!(v[0][0], 2);
 }
+
+#[test]
+fn hist_u16_wrong_length_is_rejected_at_finalize() {
+    let opts = StatsOptions::default();
+    for len in [10usize, 65_535, 65_537] {
+        let acc = BandStatsAcc::HistU16(vec![1u64; len]);
+        let err = acc.try_finalize_typed(&finalize_default(5, &opts));
+        assert!(err.is_err(), "len {len} must be rejected");
+        // The infallible path must not panic or truncate silently into bogus stats.
+        let stats =
+            BandStatsAcc::HistU16(vec![1u64; len]).finalize_typed(&finalize_default(5, &opts));
+        assert_eq!(stats.to_json()["valid_pixels"].as_f64().unwrap_or(0.0), 0.0);
+    }
+    let ok =
+        BandStatsAcc::HistU16(vec![0u64; 65_536]).try_finalize_typed(&finalize_default(0, &opts));
+    assert!(ok.is_ok());
+}
+
+#[test]
+fn hist_u8_finalize_uses_uint8_sample_type() {
+    let opts = StatsOptions::default();
+    let mut h = [0u64; 256];
+    h[3] = 2;
+    let stats = BandStatsAcc::HistU8(h)
+        .try_finalize_typed(&finalize_default(2, &opts))
+        .unwrap();
+    assert_eq!(stats.to_json()["max"].as_f64(), Some(3.0));
+}
