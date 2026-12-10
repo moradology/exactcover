@@ -825,7 +825,11 @@ pub(crate) const MAX_COVERAGE_WINDOW_CELLS: usize = 1 << 26;
 ///
 /// Checked before the mask is allocated so a hostile grid cannot trigger a capacity-overflow
 /// panic or exhaust memory.
+#[cfg(target_pointer_width = "64")]
 pub(crate) const MAX_TOUCHED_MASK_CELLS: usize = 1 << 32;
+/// On 32-bit targets `1 << 32` overflows `usize`; cap at the largest allocatable size instead.
+#[cfg(not(target_pointer_width = "64"))]
+pub(crate) const MAX_TOUCHED_MASK_CELLS: usize = isize::MAX as usize;
 
 /// Largest window origin + extent accepted on either axis (`2^53`), so every cell index is an
 /// exactly representable `f64` and `i64` arithmetic on window bounds cannot overflow.
