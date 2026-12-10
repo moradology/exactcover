@@ -901,6 +901,9 @@ impl StreamingZonalAcc {
             }
             return;
         }
+        // Non-finite or negative measures contribute nothing, so they cannot poison the sums.
+        let clean = |x: f64| if x.is_finite() && x >= 0.0 { x } else { 0.0 };
+        let (cov, area_m2, length_m) = (clean(cov), clean(area_m2), clean(length_m));
         self.valid_pixels_all += 1;
         self.count_cov += cov;
         self.sum_cov += cov * v;
@@ -921,7 +924,7 @@ impl StreamingZonalAcc {
                 self.max_v = v;
             }
         }
-        if weight > 0.0 {
+        if weight.is_finite() && weight > 0.0 {
             let anchor = *self.w_anchor.get_or_insert(v);
             let u = v - anchor;
             let new_w = self.w_total + weight;

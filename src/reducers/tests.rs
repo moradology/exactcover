@@ -1034,3 +1034,18 @@ fn streaming_zonal_acc_is_order_independent_at_large_offset() {
         assert_eq!(json["std"].as_f64(), Some(1.0));
     }
 }
+
+#[test]
+fn streaming_zonal_acc_non_finite_inputs_do_not_poison_state() {
+    let mut acc = StreamingZonalAcc::new();
+    acc.push_with_length(1.0, 1.0, 1.0, 1.0, 1.0, true);
+    acc.push_with_length(3.0, 1.0, f64::INFINITY, 1.0, 1.0, true);
+    acc.push_with_length(3.0, 1.0, f64::NAN, 1.0, 1.0, true);
+    acc.push_with_length(3.0, f64::INFINITY, 1.0, f64::NAN, -2.0, true);
+    acc.push_with_length(3.0, -1.0, -1.0, f64::INFINITY, f64::INFINITY, true);
+    let json = acc.finalize_json(ZonalGeomKind::Polygon, None, "b1");
+    for k in ["mean", "std", "sum", "count"] {
+        assert!(json[k].as_f64().is_some_and(f64::is_finite), "{k}: {json}");
+    }
+    assert_eq!(json["mean"].as_f64(), Some(2.0));
+}
