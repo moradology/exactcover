@@ -8,7 +8,7 @@ Dependencies: `thiserror`, plus `serde_json` with the default `geojson` feature.
 
 - **Analytical coverage (`ProjectedMask::coverage`, `Coverage::rasterize`)**: scanline Green's-theorem fractional coverage per pixel for polygons with holes, multipolygons, lines, and points, plus union areas that count overlaps once. Coverage is exact (no small-value cutoff); separate polygons in one call combine by capped addition (`min(1, a + b)`), which equals the union for non-overlapping parts. Windows are size-checked before allocation.
 - **WGS84 ellipsoidal area weighting**: per-cell ground areas (`CellAreas`) from authalic zone integrals (`wgs84::authalic_q`, `wgs84::geographic_cell_area_m2`), Karney geodesic line lengths (`wgs84::segment_length_m`), and antimeridian longitude wrapping on geographic grids.
-- **Zonal statistics & histograms**: coverage- and area-weighted `BandStats` (`zonal_stats`, `weighted_stats`), tile accumulators (`BandStatsAcc`, `StreamingZonalAcc`), type-7 quantiles, and `numpy.histogram`-compatible bins (`HistogramSpec`, `histogram::Binner`).
+- **Zonal statistics & histograms**: coverage- and area-weighted `BandStats` (`zonal_stats`, `zonal_stats_band`, `weighted_stats` using weighted midpoint-CDF quantiles), tile/dense accumulators (`BandStatsAcc`, `dense_stats` using lower nearest-rank quantiles; `weighted_step_stats` using weighted-step quantiles; `StreamingZonalAcc` for streaming cubes), standalone Hyndman-Fan type-7 quantile helpers (`support::quantile_linear_type7`), and `numpy.histogram`-compatible bins (`HistogramSpec`, `histogram::Binner`).
 - **Label burning (`Burner`)**: constant, class-ID, instance-ID, and fractional-coverage modes with `last`/`first`/`min`/`max` overlap rules.
 
 ## Example
@@ -56,12 +56,18 @@ assert_eq!(labels.data, LabelData::I32(vec![0; 16]));
 
 ## Features and support
 
-- `geojson` *(default)*: GeoJSON parsing (`PolygonMask::from_geojson`) and emission
-  (`ZoneGeometry::to_geojson`, `ZoneValue::to_json`) via `serde_json`. Build with
-  `default-features = false` for a `serde_json`-free crate; everything else is available.
-- `geo-types`: `From<geo_types::Geometry<f64>>` for `ZoneGeometry`.
-- MSRV: Rust 1.88. CI covers x86_64 and aarch64 Linux, and `wasm32-unknown-unknown` with and
-  without default features.
+- `geojson` *(default)*: GeoJSON parsing (`PolygonMask::from_geojson`, `from_planar_geojson`,
+  `from_lonlat_geojson`) and emission (`ZoneGeometry::to_geojson`, `ZoneValue::to_json`) via
+  `serde_json`. Build with `default-features = false` for a `serde_json`-free, single-threaded
+  crate; everything else is available.
+- `parallel` *(default)*: multi-threaded scanline fan-out for large coverage windows and histogram
+  binning (automatically disabled on `wasm32`). Disable with `default-features = false` to avoid
+  internal `std::thread::scope` spawning under concurrent server workloads.
+- `geo-types`: `From<geo_types::*>` conversions for `ZoneGeometry` (`Polygon`, `MultiPolygon`,
+  `LineString`, `MultiLineString`, `Point`, `MultiPoint`, `Rect`, `Geometry`) and
+  `TryFrom<geo_types::*>` conversions directly into `PolygonMask`.
+- MSRV: Rust 1.88. CI covers x86_64 and aarch64 Linux, and `wasm32-unknown-unknown` with
+  `--all-features` and `--no-default-features`.
 - Fuzzing: `cargo +nightly fuzz run polygon_ingest` / `coverage_plane` (see `fuzz/`).
 
 ## What this is not

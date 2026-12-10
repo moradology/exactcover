@@ -19,15 +19,30 @@
 //!   binning shared by every statistics path.
 //!
 //! The crate works in **pixel / grid space** using a local [`Affine2D`]; CRS handling is left to
-//! the caller, who may pass a transform closure `Fn(f64, f64) -> Option<(f64, f64)>` to the
-//! `*_with` entry points and [`Burner::reproject`].
+//! the caller, who may pass a transform closure to the `*_with` entry points, [`CrsMapping`], and
+//! [`Burner::reproject`].
+//!
+//! ## Coordinate transform conventions
+//!
+//! Closure failure semantics differ intentionally by stage:
+//!
+//! | Stage | Entry points | Closure signature | Failure signal & effect |
+//! | --- | --- | --- | --- |
+//! | Ingest | [`PolygonMask::from_geometry_with`], [`PolygonMask::from_geojson_with`] | `Fn(f64, f64) -> Option<(f64, f64)>` | `None` or non-finite **fails** with [`Error::InvalidInput`] |
+//! | Project & burn | [`PolygonMask::project_with`], [`PolygonMask::rasterize_all_touched_with`], [`PolygonMask::rasterize_all_touched_bits_with`], [`Burner::reproject`], [`CrsMapping::lonlat_to_grid`] | `Fn(f64, f64) -> Option<(f64, f64)>` | `None` or non-finite **silently drops** the unprojectable vertex/point |
+//! | Area & geodesic | [`CellAreas::from_mapping`], [`ProjectedMask::integrate_area_with`], [`ProjectedMask::integrate_area_for_with`], [`ProjectedMask::line_lengths_m_with`], [`CrsMapping::grid_to_lonlat`] | `Fn(f64, f64) -> (f64, f64)` | Non-finite (`NaN`) signals an unmappable point (`CellAreas` skips invalid lattice nodes; area/length integrators fail with [`Error::InvalidGeometry`]) |
 //!
 //! ## Cargo features
 //!
-//! * `geojson` *(default)* — GeoJSON parsing ([`PolygonMask::from_geojson`]) and emission
+//! * `geojson` *(default)* — GeoJSON parsing ([`PolygonMask::from_geojson`],
+//!   [`PolygonMask::from_planar_geojson`], [`PolygonMask::from_lonlat_geojson`]) and emission
 //!   ([`ZoneGeometry::to_geojson`], [`ZoneValue::to_json`]) via `serde_json`. Everything else
 //!   works with `default-features = false`.
-//! * `geo-types` — `From<geo_types::Geometry<f64>>` for [`ZoneGeometry`].
+//! * `parallel` *(default)* — multi-threaded scanline fan-out for large coverage windows and
+//!   histogram binning (no-op on `wasm32`). Disable with `default-features = false` in
+//!   multi-tenant servers that manage their own thread pools.
+//! * `geo-types` — `From<geo_types::*>` conversions for [`ZoneGeometry`] and `TryFrom<geo_types::*>`
+//!   conversions for [`PolygonMask`].
 //!
 //! ```
 //! use exactcover::{Affine2D, Grid, GridKind, PolygonMask, StatsOptions, ZoneGeometry, zonal_stats_band};

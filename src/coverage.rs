@@ -486,10 +486,13 @@ impl CellAreas {
         self.window
     }
 
-    /// Area (m²) of the full cell at window offset `(dx, dy)`.
+    /// Area (m²) of the full cell at window-local `(local_col, local_row)`.
+    ///
+    /// Indices are 0-indexed from `window.col0, window.row0`, in `(col, row)` order — NOT
+    /// `(row, col)`.
     #[inline]
-    pub fn at(&self, dx: usize, dy: usize) -> f64 {
-        self.model.area_at(dx, dy)
+    pub fn at(&self, local_col: usize, local_row: usize) -> f64 {
+        self.model.area_at(local_col, local_row)
     }
 
     /// Whether every cell has the same area.
@@ -559,18 +562,39 @@ impl CoveredAreas {
         &self.values
     }
 
-    /// Covered area (m²) of the cell at window offset `(dx, dy)`.
+    /// Number of cells in the window (`width * height`).
     #[inline]
+    pub fn len(&self) -> usize {
+        self.values.len()
+    }
+
+    /// `true` when the window holds no cells.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.values.is_empty()
+    }
+
+    /// Iterator over row-major covered areas (m²).
+    #[inline]
+    pub fn iter(&self) -> std::slice::Iter<'_, f64> {
+        self.values.iter()
+    }
+
+    /// Covered area (m²) of the cell at window-local `(local_col, local_row)`.
+    ///
+    /// Indices are 0-indexed from `window.col0, window.row0`, in `(col, row)` order — NOT
+    /// `(row, col)`.
     ///
     /// # Panics
     ///
-    /// Panics when `(dx, dy)` is outside the window.
-    pub fn at(&self, dx: usize, dy: usize) -> f64 {
+    /// Panics when `(local_col, local_row)` is outside the window.
+    #[inline]
+    pub fn at(&self, local_col: usize, local_row: usize) -> f64 {
         assert!(
-            dx < self.window.width && dy < self.window.height,
-            "cell ({dx}, {dy}) outside area window"
+            local_col < self.window.width && local_row < self.window.height,
+            "cell ({local_col}, {local_row}) outside area window"
         );
-        self.values[dy * self.window.width + dx]
+        self.values[local_row * self.window.width + local_col]
     }
 
     /// Total covered area (m²).
@@ -585,6 +609,28 @@ impl CoveredAreas {
     #[inline]
     pub fn matches_cell_product(&self) -> bool {
         self.matches_cell_product
+    }
+}
+
+impl AsRef<[f64]> for CoveredAreas {
+    #[inline]
+    fn as_ref(&self) -> &[f64] {
+        &self.values
+    }
+}
+
+impl std::ops::Index<(usize, usize)> for CoveredAreas {
+    type Output = f64;
+
+    /// Index by window-local `(local_col, local_row)` — 0-indexed from `window.col0, window.row0`,
+    /// `(col, row)` order, NOT `(row, col)`.
+    #[inline]
+    fn index(&self, (local_col, local_row): (usize, usize)) -> &f64 {
+        assert!(
+            local_col < self.window.width && local_row < self.window.height,
+            "cell ({local_col}, {local_row}) outside area window"
+        );
+        &self.values[local_row * self.window.width + local_col]
     }
 }
 
@@ -2113,27 +2159,81 @@ impl Coverage {
         &self.values
     }
 
+    /// Number of cells in the window (`width * height`).
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.values.len()
+    }
+
+    /// `true` when the window holds no cells.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.values.is_empty()
+    }
+
+    /// Iterator over row-major coverage values.
+    #[inline]
+    pub fn iter(&self) -> std::slice::Iter<'_, f64> {
+        self.values.iter()
+    }
+
     /// Take the row-major values.
     #[inline]
     pub fn into_vec(self) -> Vec<f64> {
         self.values
     }
 
-    /// Value at window offset `(dx, dy)`. Panics when out of the window.
+    /// Value at window-local `(local_col, local_row)`.
+    ///
+    /// Indices are 0-indexed from `window.col0, window.row0`, in `(col, row)` order — NOT
+    /// `(row, col)`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `(local_col, local_row)` is outside the window.
     #[inline]
-    pub fn at(&self, dx: usize, dy: usize) -> f64 {
+    pub fn at(&self, local_col: usize, local_row: usize) -> f64 {
         assert!(
-            dx < self.window.width,
-            "column {dx} outside coverage window"
+            local_col < self.window.width,
+            "column {local_col} outside coverage window"
         );
-        assert!(dy < self.window.height, "row {dy} outside coverage window");
-        self.values[dy * self.window.width + dx]
+        assert!(
+            local_row < self.window.height,
+            "row {local_row} outside coverage window"
+        );
+        self.values[local_row * self.window.width + local_col]
     }
 
     /// Sum of all values.
     #[inline]
     pub fn sum(&self) -> f64 {
         self.values.iter().sum()
+    }
+}
+
+impl AsRef<[f64]> for Coverage {
+    #[inline]
+    fn as_ref(&self) -> &[f64] {
+        &self.values
+    }
+}
+
+impl std::ops::Index<(usize, usize)> for Coverage {
+    type Output = f64;
+
+    /// Index by window-local `(local_col, local_row)` — 0-indexed from `window.col0, window.row0`,
+    /// `(col, row)` order, NOT `(row, col)`.
+    #[inline]
+    fn index(&self, (local_col, local_row): (usize, usize)) -> &f64 {
+        assert!(
+            local_col < self.window.width,
+            "column {local_col} outside coverage window"
+        );
+        assert!(
+            local_row < self.window.height,
+            "row {local_row} outside coverage window"
+        );
+        &self.values[local_row * self.window.width + local_col]
     }
 }
 

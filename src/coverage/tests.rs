@@ -1169,3 +1169,32 @@ fn covered_areas_at_panics_on_column_out_of_window() {
     };
     areas.at(2, 0);
 }
+
+#[test]
+fn coverage_and_covered_areas_as_ref_index_and_iter() {
+    let cov = Coverage::new(Window::new(0, 0, 2, 2), vec![0.1, 0.2, 0.3, 0.4]).unwrap();
+    assert_eq!(cov.len(), 4);
+    assert!(!cov.is_empty());
+    assert_eq!(cov.as_ref(), &[0.1, 0.2, 0.3, 0.4]);
+    assert_eq!(cov[(1, 0)], 0.2);
+    assert_eq!(cov[(0, 1)], 0.3);
+    assert_eq!(
+        cov.iter().copied().collect::<Vec<_>>(),
+        vec![0.1, 0.2, 0.3, 0.4]
+    );
+
+    let areas = CoveredAreas {
+        window: Window::new(1, 2, 2, 2),
+        values: vec![10.0, 20.0, 30.0, 40.0],
+        matches_cell_product: false,
+    };
+    assert_eq!(areas.len(), 4);
+    assert!(!areas.is_empty());
+    assert_eq!(areas.as_ref(), &[10.0, 20.0, 30.0, 40.0]);
+    assert_eq!(areas[(1, 0)], 20.0);
+    assert_eq!(areas[(0, 1)], 30.0);
+    assert_eq!(
+        areas.iter().copied().collect::<Vec<_>>(),
+        vec![10.0, 20.0, 30.0, 40.0]
+    );
+}

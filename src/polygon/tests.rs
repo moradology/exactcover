@@ -176,10 +176,17 @@ fn from_geometry_reprojects_projected_polygon() {
 }
 
 #[test]
-fn from_geometry_out_of_bounds_wgs84_returns_invalid_input() {
-    let err =
-        PolygonMask::from_geometry(&ZoneGeometry::Point([500_000.0, 4_200_000.0])).unwrap_err();
+fn from_lonlat_geometry_rejects_out_of_bounds_while_planar_accepts_utm() {
+    let utm_pt = ZoneGeometry::Point([500_000.0, 4_200_000.0]);
+    let err = PolygonMask::from_lonlat_geometry(&utm_pt).unwrap_err();
     assert!(matches!(err, Error::InvalidInput(ref m) if m.contains("WGS84")));
+
+    // Planar and general `from_geometry` accept arbitrary finite coordinates without WGS84 rejection.
+    let planar = PolygonMask::from_planar_geometry(&utm_pt).unwrap();
+    assert_eq!(planar.points(), [[500_000.0, 4_200_000.0]]);
+    assert_eq!(PolygonMask::from_geometry(&utm_pt).unwrap(), planar);
+    assert_eq!(PolygonMask::try_from(&utm_pt).unwrap(), planar);
+    assert_eq!(PolygonMask::try_from(utm_pt).unwrap(), planar);
 }
 
 #[test]
@@ -318,14 +325,17 @@ mod geojson {
             }))
             .is_err()
         );
-        // Projected coordinates without CRS are rejected with helpful error
-        assert!(
-            PolygonMask::from_geojson(&json!({
-                "type": "Point",
-                "coordinates": [500_000.0, 4_200_000.0]
-            }))
-            .is_err()
-        );
+        // Projected coordinates without CRS are rejected by from_lonlat_geojson with helpful error,
+        // while from_geojson / from_planar_geojson / TryFrom<&Value> accept planar coordinates.
+        let utm_json = json!({
+            "type": "Point",
+            "coordinates": [500_000.0, 4_200_000.0]
+        });
+        assert!(PolygonMask::from_lonlat_geojson(&utm_json).is_err());
+        let planar = PolygonMask::from_planar_geojson(&utm_json).unwrap();
+        assert_eq!(planar.points(), [[500_000.0, 4_200_000.0]]);
+        assert_eq!(PolygonMask::from_geojson(&utm_json).unwrap(), planar);
+        assert_eq!(PolygonMask::try_from(&utm_json).unwrap(), planar);
         // Unsupported geometry type
         let err = PolygonMask::from_geojson(&json!({
             "type": "CurvePolygon",
@@ -610,7 +620,7 @@ mod geojson {
 
     #[test]
     fn wgs84_longitude_exceeding_360_rejected() {
-        let err = PolygonMask::from_geojson(&json!({
+        let err = PolygonMask::from_lonlat_geojson(&json!({
             "type": "Point",
             "coordinates": [360.1, 0.0]
         }))
@@ -620,7 +630,7 @@ mod geojson {
 
     #[test]
     fn wgs84_latitude_exceeding_90_rejected() {
-        let err = PolygonMask::from_geojson(&json!({
+        let err = PolygonMask::from_lonlat_geojson(&json!({
             "type": "Point",
             "coordinates": [0.0, 90.1]
         }))

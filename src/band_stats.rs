@@ -215,6 +215,15 @@ impl From<f64> for StatScalar {
     }
 }
 
+impl std::fmt::Display for StatScalar {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::F32(v) => write!(f, "{v}"),
+            Self::F64(v) => write!(f, "{v}"),
+        }
+    }
+}
+
 /// Count: an exact integer for unweighted statistics, a coverage sum for zonal statistics.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum StatCount {
@@ -231,6 +240,15 @@ impl StatCount {
         match self {
             Self::Int(v) => v as f64,
             Self::Float(v) => v,
+        }
+    }
+}
+
+impl std::fmt::Display for StatCount {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Int(v) => write!(f, "{v}"),
+            Self::Float(v) => write!(f, "{v}"),
         }
     }
 }
@@ -456,7 +474,26 @@ pub struct TileRegion {
 }
 
 impl TileRegion {
+    /// Contiguous tile of `width × height` pixels (`row_stride == width`).
+    ///
+    /// Prefer this over [`Self::new`] for dense buffers; chain [`Self::with_row_stride`] when the
+    /// buffer rows are padded.
+    #[inline]
+    pub const fn dense(width: usize, height: usize) -> Self {
+        Self {
+            row_stride: width,
+            width,
+            height,
+            x0: 0,
+            y0: 0,
+            step: 1,
+        }
+    }
+
     /// Every pixel of `[0, width) × [0, height)` in a buffer of `row_stride` samples per row.
+    ///
+    /// Note the parameter order: `(row_stride, width, height)`. For contiguous tiles, prefer
+    /// [`Self::dense`]`(width, height)` (optionally chained with [`Self::with_row_stride`]).
     #[inline]
     pub const fn new(row_stride: usize, width: usize, height: usize) -> Self {
         Self {
@@ -469,8 +506,18 @@ impl TileRegion {
         }
     }
 
+    /// Builder: override the number of samples per buffer row (default: `width` from
+    /// [`Self::dense`]).
+    #[inline]
+    #[must_use]
+    pub const fn with_row_stride(mut self, row_stride: usize) -> Self {
+        self.row_stride = row_stride;
+        self
+    }
+
     /// Builder: sample only `x0, x0 + step, ...` × `y0, y0 + step, ...` (e.g. to preview a large
     /// tile without overviews). Masks for a strided region are compact: one byte per sample.
+    #[inline]
     #[must_use]
     pub const fn strided(mut self, x0: usize, y0: usize, step: NonZeroUsize) -> Self {
         self.x0 = x0;

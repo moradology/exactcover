@@ -221,6 +221,21 @@ impl Window {
     }
 }
 
+impl std::fmt::Display for Window {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "[{}..{}, {}..{}] ({}x{})",
+            self.col0,
+            self.col_end(),
+            self.row0,
+            self.row_end(),
+            self.width,
+            self.height
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -230,7 +245,7 @@ mod tests {
         let t = Affine2D::from_gdal([0.0, 1.0, 0.0, 4.0, 0.0, -1.0]);
         assert!(Grid::new(t, 0, 4, GridKind::Planar).is_err());
         assert!(matches!(
-            Grid::new(Affine2D::from([0.0; 6]), 4, 4, GridKind::Planar),
+            Grid::new(Affine2D::from_matrix([0.0; 6]), 4, 4, GridKind::Planar),
             Err(Error::SingularTransform)
         ));
         let g = Grid::new(t, 4, 4, GridKind::Planar).unwrap();
@@ -256,6 +271,7 @@ mod tests {
         assert!(w.is_empty());
         assert_eq!(w.cells(), Some(0));
         assert_eq!(w.col_end(), 6);
+        assert_eq!(w.to_string(), "[2..6, 3..3] (4x0)");
         assert_eq!(Window::new(0, 0, usize::MAX, 2).cells(), None);
     }
 }

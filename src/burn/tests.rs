@@ -1016,10 +1016,15 @@ fn class_id_parses_scalar_zone_values() {
         ZoneGeometry::Polygon(vec![rect(0.0, 0.0, 1.0, 1.0)]),
         vec![("cls", ZoneValue::Float(1.5))],
     );
-    assert!(matches!(
-        burn(&grid, &[frac_feat], class_id("cls", 99, BurnMerge::Last)),
-        Err(Error::InvalidClassId { .. })
-    ));
+    let err = burn(&grid, &[frac_feat], class_id("cls", 99, BurnMerge::Last)).unwrap_err();
+    assert!(matches!(err, Error::InvalidInput(_)), "{err:?}");
+    assert!(!err.to_string().contains("0..0"), "{err}");
+
+    let bad_str = ZoneFeature::new(ZoneGeometry::Polygon(vec![rect(0.0, 0.0, 1.0, 1.0)]))
+        .with_property("cls", "not_a_number");
+    let err = burn(&grid, &[bad_str], class_id("cls", 99, BurnMerge::Last)).unwrap_err();
+    assert!(matches!(err, Error::InvalidInput(_)), "{err:?}");
+    assert!(!err.to_string().contains("0..0"), "{err}");
 }
 
 #[test]

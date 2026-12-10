@@ -26,6 +26,39 @@ pub struct Affine2D {
 }
 
 impl Affine2D {
+    /// Identity transform (`x = col`, `y = row`).
+    pub const IDENTITY: Self = Self {
+        a: 1.0,
+        b: 0.0,
+        c: 0.0,
+        d: 0.0,
+        e: 1.0,
+        f: 0.0,
+    };
+
+    /// Build from row-major matrix coefficients `[a, b, c, d, e, f]` where
+    /// `x = a * col + b * row + c` and `y = d * col + e * row + f`.
+    ///
+    /// For GDAL's `[origin_x, pixel_w, row_rot, origin_y, col_rot, pixel_h]` order, use
+    /// [`Self::from_gdal`] instead.
+    #[inline]
+    pub const fn from_matrix(m: [f64; 6]) -> Self {
+        Self {
+            a: m[0],
+            b: m[1],
+            c: m[2],
+            d: m[3],
+            e: m[4],
+            f: m[5],
+        }
+    }
+
+    /// Convert to row-major matrix coefficients `[a, b, c, d, e, f]`.
+    #[inline]
+    pub const fn to_matrix(&self) -> [f64; 6] {
+        [self.a, self.b, self.c, self.d, self.e, self.f]
+    }
+
     /// Build from a GDAL geotransform `[origin_x, pixel_w, row_rot, origin_y, col_rot, pixel_h]`.
     #[inline]
     pub const fn from_gdal(gt: [f64; 6]) -> Self {
@@ -113,23 +146,10 @@ impl Affine2D {
     }
 }
 
-impl From<[f64; 6]> for Affine2D {
-    /// Interpret `[a, b, c, d, e, f]` in field order (not GDAL order).
-    fn from(v: [f64; 6]) -> Self {
-        Self {
-            a: v[0],
-            b: v[1],
-            c: v[2],
-            d: v[3],
-            e: v[4],
-            f: v[5],
-        }
-    }
-}
-
-impl From<Affine2D> for [f64; 6] {
-    fn from(t: Affine2D) -> Self {
-        [t.a, t.b, t.c, t.d, t.e, t.f]
+impl Default for Affine2D {
+    #[inline]
+    fn default() -> Self {
+        Self::IDENTITY
     }
 }
 
@@ -149,25 +169,26 @@ mod tests {
     #[test]
     fn singular_and_non_finite_do_not_invert() {
         assert!(
-            Affine2D::from([1.0, 2.0, 0.0, 2.0, 4.0, 0.0])
+            Affine2D::from_matrix([1.0, 2.0, 0.0, 2.0, 4.0, 0.0])
                 .invert()
                 .is_none()
         );
         assert!(
-            Affine2D::from([f64::NAN, 0.0, 0.0, 0.0, 1.0, 0.0])
+            Affine2D::from_matrix([f64::NAN, 0.0, 0.0, 0.0, 1.0, 0.0])
                 .invert()
                 .is_none()
         );
     }
 
     #[test]
-    fn gdal_and_array_conversions() {
+    fn gdal_matrix_and_identity_conversions() {
+        assert_eq!(Affine2D::default(), Affine2D::IDENTITY);
+        assert_eq!(Affine2D::IDENTITY.forward(3.0, 4.0), (3.0, 4.0));
         let gt = [100.0, 2.0, 0.0, 50.0, 0.0, -2.0];
         let t = Affine2D::from_gdal(gt);
         assert_eq!(t.to_gdal(), gt);
         assert!(t.is_axis_aligned());
-        let arr: [f64; 6] = t.into();
-        assert_eq!(Affine2D::from(arr), t);
+        assert_eq!(Affine2D::from_matrix(t.to_matrix()), t);
         let b = Affine2D::from_bbox([0.0, 0.0, 10.0, 20.0], 5, 10);
         assert_eq!(b.forward(0.0, 0.0), (0.0, 20.0));
         assert_eq!(b.forward(5.0, 10.0), (10.0, 0.0));

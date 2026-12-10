@@ -32,7 +32,7 @@ pub enum Error {
         value: f64,
     },
     /// Two windows that must describe the same cells differ.
-    #[error("{what} window {actual:?} does not match coverage window {expected:?}")]
+    #[error("{what} window {actual} does not match coverage window {expected}")]
     WindowMismatch {
         /// The input whose window was checked.
         what: &'static str,
@@ -170,5 +170,14 @@ mod tests {
             limit: 8,
         };
         assert_eq!(e.kind(), ErrorKind::LimitExceeded);
+        let wm = Error::WindowMismatch {
+            what: "cell areas",
+            expected: crate::Window::new(0, 0, 2, 2),
+            actual: crate::Window::new(1, 1, 3, 4),
+        };
+        assert_eq!(
+            wm.to_string(),
+            "cell areas window [1..4, 1..5] (3x4) does not match coverage window [0..2, 0..2] (2x2)"
+        );
     }
 }

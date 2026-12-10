@@ -5,10 +5,11 @@
 use std::collections::BTreeMap;
 
 /// Typed scalar feature property value.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 #[non_exhaustive]
 pub enum ZoneValue {
     /// Missing value.
+    #[default]
     Null,
     /// Boolean.
     Bool(bool),
@@ -22,6 +23,69 @@ pub enum ZoneValue {
     String(String),
     /// Raw JSON text.
     Json(String),
+}
+
+impl From<bool> for ZoneValue {
+    #[inline]
+    fn from(v: bool) -> Self {
+        Self::Bool(v)
+    }
+}
+
+impl From<i32> for ZoneValue {
+    #[inline]
+    fn from(v: i32) -> Self {
+        Self::Int(i64::from(v))
+    }
+}
+
+impl From<i64> for ZoneValue {
+    #[inline]
+    fn from(v: i64) -> Self {
+        Self::Int(v)
+    }
+}
+
+impl From<u32> for ZoneValue {
+    #[inline]
+    fn from(v: u32) -> Self {
+        Self::UInt(u64::from(v))
+    }
+}
+
+impl From<u64> for ZoneValue {
+    #[inline]
+    fn from(v: u64) -> Self {
+        Self::UInt(v)
+    }
+}
+
+impl From<f32> for ZoneValue {
+    #[inline]
+    fn from(v: f32) -> Self {
+        Self::Float(f64::from(v))
+    }
+}
+
+impl From<f64> for ZoneValue {
+    #[inline]
+    fn from(v: f64) -> Self {
+        Self::Float(v)
+    }
+}
+
+impl From<String> for ZoneValue {
+    #[inline]
+    fn from(v: String) -> Self {
+        Self::String(v)
+    }
+}
+
+impl From<&str> for ZoneValue {
+    #[inline]
+    fn from(v: &str) -> Self {
+        Self::String(v.to_owned())
+    }
 }
 
 /// Typed 2-D geometry (XY coordinates), mirroring the GeoJSON geometry types.
@@ -126,16 +190,52 @@ impl ZoneFeature {
 
     /// Builder: attach an id.
     #[must_use]
-    pub fn with_id(mut self, id: ZoneValue) -> Self {
-        self.id = Some(id);
+    pub fn with_id(mut self, id: impl Into<ZoneValue>) -> Self {
+        self.id = Some(id.into());
         self
     }
 
     /// Builder: attach a property.
     #[must_use]
-    pub fn with_property(mut self, key: impl Into<String>, value: ZoneValue) -> Self {
-        self.properties.insert(key.into(), value);
+    pub fn with_property(mut self, key: impl Into<String>, value: impl Into<ZoneValue>) -> Self {
+        self.properties.insert(key.into(), value.into());
         self
+    }
+}
+
+#[cfg(test)]
+mod zone_value_tests {
+    use super::*;
+
+    #[test]
+    fn zone_value_default_and_from_conversions() {
+        assert_eq!(ZoneValue::default(), ZoneValue::Null);
+        assert_eq!(ZoneValue::from(true), ZoneValue::Bool(true));
+        assert_eq!(ZoneValue::from(-5_i32), ZoneValue::Int(-5));
+        assert_eq!(ZoneValue::from(99_i64), ZoneValue::Int(99));
+        assert_eq!(ZoneValue::from(7_u32), ZoneValue::UInt(7));
+        assert_eq!(ZoneValue::from(42_u64), ZoneValue::UInt(42));
+        assert_eq!(ZoneValue::from(1.5_f32), ZoneValue::Float(1.5));
+        assert_eq!(ZoneValue::from(2.25_f64), ZoneValue::Float(2.25));
+        assert_eq!(
+            ZoneValue::from("forest"),
+            ZoneValue::String("forest".into())
+        );
+        assert_eq!(
+            ZoneValue::from(String::from("water")),
+            ZoneValue::String("water".into())
+        );
+
+        let f = ZoneFeature::new(ZoneGeometry::Null)
+            .with_id(1)
+            .with_property("class", 3)
+            .with_property("label", "oak");
+        assert_eq!(f.id, Some(ZoneValue::Int(1)));
+        assert_eq!(f.properties.get("class"), Some(&ZoneValue::Int(3)));
+        assert_eq!(
+            f.properties.get("label"),
+            Some(&ZoneValue::String("oak".into()))
+        );
     }
 }
 
@@ -214,7 +314,12 @@ fn geojson_impl(
 #[cfg(feature = "geo-types")]
 mod geo_types_impls {
     use super::ZoneGeometry;
-    use geo_types::{Coord, Geometry, LineString, Polygon};
+    use crate::error::Error;
+    use crate::polygon::PolygonMask;
+    use geo_types::{
+        Coord, Geometry, LineString, MultiLineString, MultiPoint, MultiPolygon, Point, Polygon,
+        Rect,
+    };
 
     fn xy(c: &Coord<f64>) -> [f64; 2] {
         [c.x, c.y]
@@ -232,24 +337,118 @@ mod geo_types_impls {
     }
 
     #[cfg_attr(docsrs, doc(cfg(feature = "geo-types")))]
+    impl From<&Point<f64>> for ZoneGeometry {
+        fn from(p: &Point<f64>) -> Self {
+            Self::Point(xy(&p.0))
+        }
+    }
+
+    #[cfg_attr(docsrs, doc(cfg(feature = "geo-types")))]
+    impl From<Point<f64>> for ZoneGeometry {
+        fn from(p: Point<f64>) -> Self {
+            Self::from(&p)
+        }
+    }
+
+    #[cfg_attr(docsrs, doc(cfg(feature = "geo-types")))]
+    impl From<&MultiPoint<f64>> for ZoneGeometry {
+        fn from(mp: &MultiPoint<f64>) -> Self {
+            Self::MultiPoint(mp.0.iter().map(|p| xy(&p.0)).collect())
+        }
+    }
+
+    #[cfg_attr(docsrs, doc(cfg(feature = "geo-types")))]
+    impl From<MultiPoint<f64>> for ZoneGeometry {
+        fn from(mp: MultiPoint<f64>) -> Self {
+            Self::from(&mp)
+        }
+    }
+
+    #[cfg_attr(docsrs, doc(cfg(feature = "geo-types")))]
+    impl From<&LineString<f64>> for ZoneGeometry {
+        fn from(l: &LineString<f64>) -> Self {
+            Self::LineString(line(l))
+        }
+    }
+
+    #[cfg_attr(docsrs, doc(cfg(feature = "geo-types")))]
+    impl From<LineString<f64>> for ZoneGeometry {
+        fn from(l: LineString<f64>) -> Self {
+            Self::from(&l)
+        }
+    }
+
+    #[cfg_attr(docsrs, doc(cfg(feature = "geo-types")))]
+    impl From<&MultiLineString<f64>> for ZoneGeometry {
+        fn from(ml: &MultiLineString<f64>) -> Self {
+            Self::MultiLineString(ml.0.iter().map(line).collect())
+        }
+    }
+
+    #[cfg_attr(docsrs, doc(cfg(feature = "geo-types")))]
+    impl From<MultiLineString<f64>> for ZoneGeometry {
+        fn from(ml: MultiLineString<f64>) -> Self {
+            Self::from(&ml)
+        }
+    }
+
+    #[cfg_attr(docsrs, doc(cfg(feature = "geo-types")))]
+    impl From<&Polygon<f64>> for ZoneGeometry {
+        fn from(p: &Polygon<f64>) -> Self {
+            Self::Polygon(rings(p))
+        }
+    }
+
+    #[cfg_attr(docsrs, doc(cfg(feature = "geo-types")))]
+    impl From<Polygon<f64>> for ZoneGeometry {
+        fn from(p: Polygon<f64>) -> Self {
+            Self::from(&p)
+        }
+    }
+
+    #[cfg_attr(docsrs, doc(cfg(feature = "geo-types")))]
+    impl From<&MultiPolygon<f64>> for ZoneGeometry {
+        fn from(mp: &MultiPolygon<f64>) -> Self {
+            Self::MultiPolygon(mp.0.iter().map(rings).collect())
+        }
+    }
+
+    #[cfg_attr(docsrs, doc(cfg(feature = "geo-types")))]
+    impl From<MultiPolygon<f64>> for ZoneGeometry {
+        fn from(mp: MultiPolygon<f64>) -> Self {
+            Self::from(&mp)
+        }
+    }
+
+    #[cfg_attr(docsrs, doc(cfg(feature = "geo-types")))]
+    impl From<&Rect<f64>> for ZoneGeometry {
+        fn from(r: &Rect<f64>) -> Self {
+            Self::Polygon(rings(&r.to_polygon()))
+        }
+    }
+
+    #[cfg_attr(docsrs, doc(cfg(feature = "geo-types")))]
+    impl From<Rect<f64>> for ZoneGeometry {
+        fn from(r: Rect<f64>) -> Self {
+            Self::from(&r)
+        }
+    }
+
+    #[cfg_attr(docsrs, doc(cfg(feature = "geo-types")))]
     impl From<&Geometry<f64>> for ZoneGeometry {
         fn from(g: &Geometry<f64>) -> Self {
             match g {
-                Geometry::Point(p) => Self::Point(xy(&p.0)),
+                Geometry::Point(p) => Self::from(p),
                 Geometry::Line(l) => Self::LineString(vec![xy(&l.start), xy(&l.end)]),
-                Geometry::LineString(l) => Self::LineString(line(l)),
-                Geometry::Polygon(p) => Self::Polygon(rings(p)),
-                Geometry::MultiPoint(mp) => {
-                    Self::MultiPoint(mp.0.iter().map(|p| xy(&p.0)).collect())
-                }
-                Geometry::MultiLineString(ml) => {
-                    Self::MultiLineString(ml.0.iter().map(line).collect())
-                }
-                Geometry::MultiPolygon(mp) => Self::MultiPolygon(mp.0.iter().map(rings).collect()),
+                Geometry::LineString(l) => Self::from(l),
+                Geometry::Polygon(p) => Self::from(p),
+                Geometry::MultiPoint(mp) => Self::from(mp),
+                Geometry::MultiLineString(ml) => Self::from(ml),
+                Geometry::MultiPolygon(mp) => Self::from(mp),
                 Geometry::GeometryCollection(gc) => {
                     Self::GeometryCollection(gc.0.iter().map(Self::from).collect())
                 }
-                Geometry::Rect(r) => Self::Polygon(rings(&r.to_polygon())),
+                Geometry::Rect(r) => Self::from(r),
                 Geometry::Triangle(t) => Self::Polygon(rings(&t.to_polygon())),
             }
         }
@@ -259,6 +458,79 @@ mod geo_types_impls {
     impl From<Geometry<f64>> for ZoneGeometry {
         fn from(g: Geometry<f64>) -> Self {
             Self::from(&g)
+        }
+    }
+
+    #[cfg_attr(docsrs, doc(cfg(feature = "geo-types")))]
+    impl TryFrom<&Polygon<f64>> for PolygonMask {
+        type Error = Error;
+
+        fn try_from(p: &Polygon<f64>) -> Result<Self, Error> {
+            Self::from_polygons(vec![rings(p)])
+        }
+    }
+
+    #[cfg_attr(docsrs, doc(cfg(feature = "geo-types")))]
+    impl TryFrom<Polygon<f64>> for PolygonMask {
+        type Error = Error;
+
+        fn try_from(p: Polygon<f64>) -> Result<Self, Error> {
+            Self::try_from(&p)
+        }
+    }
+
+    #[cfg_attr(docsrs, doc(cfg(feature = "geo-types")))]
+    impl TryFrom<&MultiPolygon<f64>> for PolygonMask {
+        type Error = Error;
+
+        fn try_from(mp: &MultiPolygon<f64>) -> Result<Self, Error> {
+            Self::from_polygons(mp.0.iter().map(rings).collect())
+        }
+    }
+
+    #[cfg_attr(docsrs, doc(cfg(feature = "geo-types")))]
+    impl TryFrom<MultiPolygon<f64>> for PolygonMask {
+        type Error = Error;
+
+        fn try_from(mp: MultiPolygon<f64>) -> Result<Self, Error> {
+            Self::try_from(&mp)
+        }
+    }
+
+    #[cfg_attr(docsrs, doc(cfg(feature = "geo-types")))]
+    impl TryFrom<&Rect<f64>> for PolygonMask {
+        type Error = Error;
+
+        fn try_from(r: &Rect<f64>) -> Result<Self, Error> {
+            Self::from_polygons(vec![rings(&r.to_polygon())])
+        }
+    }
+
+    #[cfg_attr(docsrs, doc(cfg(feature = "geo-types")))]
+    impl TryFrom<Rect<f64>> for PolygonMask {
+        type Error = Error;
+
+        fn try_from(r: Rect<f64>) -> Result<Self, Error> {
+            Self::try_from(&r)
+        }
+    }
+
+    #[cfg_attr(docsrs, doc(cfg(feature = "geo-types")))]
+    impl TryFrom<&Geometry<f64>> for PolygonMask {
+        type Error = Error;
+
+        fn try_from(g: &Geometry<f64>) -> Result<Self, Error> {
+            let zg = ZoneGeometry::from(g);
+            Self::from_planar_geometry(&zg)
+        }
+    }
+
+    #[cfg_attr(docsrs, doc(cfg(feature = "geo-types")))]
+    impl TryFrom<Geometry<f64>> for PolygonMask {
+        type Error = Error;
+
+        fn try_from(g: Geometry<f64>) -> Result<Self, Error> {
+            Self::try_from(&g)
         }
     }
 
@@ -276,12 +548,49 @@ mod geo_types_impls {
                     (1.0, 2.0),
                 ])],
             );
-            let z = ZoneGeometry::from(Geometry::Polygon(poly));
+            let z_direct = ZoneGeometry::from(&poly);
+            let z = ZoneGeometry::from(Geometry::Polygon(poly.clone()));
+            assert_eq!(z, z_direct);
             let ZoneGeometry::Polygon(r) = &z else {
                 panic!("{z:?}")
             };
             assert_eq!(r.len(), 2);
             assert_eq!(r[0].first(), r[0].last());
+
+            let mask = PolygonMask::try_from(&poly).unwrap();
+            assert_eq!(mask.polygons().len(), 1);
+            assert_eq!(mask, PolygonMask::try_from(poly).unwrap());
+
+            let mp = MultiPolygon::new(vec![
+                geo_types::Rect::new(
+                    Coord {
+                        x: 500_000.0,
+                        y: 4_200_000.0,
+                    },
+                    Coord {
+                        x: 500_100.0,
+                        y: 4_200_100.0,
+                    },
+                )
+                .to_polygon(),
+            ]);
+            let mp_mask = PolygonMask::try_from(mp).unwrap();
+            assert_eq!(mp_mask.polygons().len(), 1);
+
+            let rect = Rect::new(Coord { x: 1.0, y: 2.0 }, Coord { x: 5.0, y: 6.0 });
+            let rect_mask = PolygonMask::try_from(rect).unwrap();
+            assert_eq!(rect_mask.bbox(), Some([1.0, 2.0, 5.0, 6.0]));
+
+            let ls = LineString::from(vec![(0.0, 0.0), (2.0, 2.0)]);
+            assert_eq!(
+                ZoneGeometry::from(ls),
+                ZoneGeometry::LineString(vec![[0.0, 0.0], [2.0, 2.0]])
+            );
+            assert_eq!(
+                ZoneGeometry::from(Point::new(3.0, 4.0)),
+                ZoneGeometry::Point([3.0, 4.0])
+            );
+
             let gc =
                 Geometry::GeometryCollection(geo_types::GeometryCollection(vec![Geometry::Point(
                     geo_types::Point::new(1.0, 2.0),
@@ -290,6 +599,8 @@ mod geo_types_impls {
                 ZoneGeometry::from(&gc),
                 ZoneGeometry::GeometryCollection(vec![ZoneGeometry::Point([1.0, 2.0])])
             );
+            let gc_mask = PolygonMask::try_from(&gc).unwrap();
+            assert_eq!(gc_mask.points(), [[1.0, 2.0]]);
         }
     }
 }

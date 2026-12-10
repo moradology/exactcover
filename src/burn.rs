@@ -944,25 +944,18 @@ fn parse_class_id_i32(
         ZoneValue::Bool(b) => Ok(Some(i32::from(*b))),
         ZoneValue::Int(i) => i32::try_from(*i)
             .map(Some)
-            .map_err(|_| Error::InvalidClassId {
-                value: i.to_string(),
-                num_classes: 0,
-            }),
+            .map_err(|_| Error::invalid(format!("class id {i} is outside i32 range"))),
         ZoneValue::UInt(u) => i32::try_from(*u)
             .map(Some)
-            .map_err(|_| Error::InvalidClassId {
-                value: u.to_string(),
-                num_classes: 0,
-            }),
+            .map_err(|_| Error::invalid(format!("class id {u} is outside i32 range"))),
         ZoneValue::Float(f) => {
             if !f.is_finite() {
                 return Ok(None);
             }
             if f.fract() != 0.0 || *f < i32::MIN as f64 || *f > i32::MAX as f64 {
-                return Err(Error::InvalidClassId {
-                    value: f.to_string(),
-                    num_classes: 0,
-                });
+                return Err(Error::invalid(format!(
+                    "class id {f} is not a representable i32 integer"
+                )));
             }
             Ok(Some(*f as i32))
         }
@@ -979,10 +972,7 @@ fn parse_class_id_i32(
                 s.trim()
                     .parse::<i32>()
                     .map(Some)
-                    .map_err(|_| Error::InvalidClassId {
-                        value: s.clone(),
-                        num_classes: 0,
-                    })
+                    .map_err(|_| Error::invalid(format!("class id '{s}' cannot be parsed as i32")))
             }
         }
     }

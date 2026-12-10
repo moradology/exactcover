@@ -1,5 +1,5 @@
-//! Zone masks ([`PolygonMask`]): validated, flattened polygons, lines and points in WGS84
-//! `(lon, lat)` degrees, parsed from [`ZoneGeometry`] or GeoJSON.
+//! Zone masks ([`PolygonMask`]): validated, flattened polygons, lines and points in either
+//! planar grid coordinates or WGS84 `(lon, lat)` degrees, parsed from [`ZoneGeometry`] or GeoJSON.
 
 use crate::error::{Error, Result};
 #[cfg(feature = "geojson")]
@@ -56,8 +56,17 @@ pub struct PolygonMask {
     bbox: Option<[f64; 4]>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CoordBounds {
+    /// Any finite `(x, y)` coordinates (planar / projected / local grid).
+    Planar,
+    /// WGS84 `(lon, lat)` degrees (`|lon| <= 360`, `|lat| <= 90`).
+    LonLat,
+}
+
 struct MaskBuilder<'a> {
     transform: ToLonLat<'a>,
+    bounds: CoordBounds,
     label: &'static str,
     crs_hint: &'static str,
     total_vertices: usize,
@@ -68,9 +77,15 @@ struct MaskBuilder<'a> {
 }
 
 impl<'a> MaskBuilder<'a> {
-    fn new(transform: ToLonLat<'a>, label: &'static str, crs_hint: &'static str) -> Self {
+    fn new(
+        transform: ToLonLat<'a>,
+        bounds: CoordBounds,
+        label: &'static str,
+        crs_hint: &'static str,
+    ) -> Self {
         Self {
             transform,
+            bounds,
             label,
             crs_hint,
             total_vertices: 0,
@@ -109,7 +124,7 @@ impl<'a> MaskBuilder<'a> {
             }
             Ok([lo, la])
         } else {
-            if x.abs() > 360.0 || y.abs() > 90.0 {
+            if self.bounds == CoordBounds::LonLat && (x.abs() > 360.0 || y.abs() > 90.0) {
                 return Err(Error::invalid(format!(
                     "{} coordinate [{x}, {y}] is outside WGS84 lon/lat bounds ([-360, 360] x [-90, 90]); {}",
                     self.label, self.crs_hint
@@ -337,25 +352,48 @@ impl PolygonMask {
 
     #[cfg(feature = "geojson")]
     #[cfg_attr(docsrs, doc(cfg(feature = "geojson")))]
-    /// Parse a GeoJSON `Geometry`, `Feature`, or `FeatureCollection` whose coordinates are WGS84
-    /// `(lon, lat)` degrees (`|lon| <= 360`, `|lat| <= 90`).
+    /// Parse a GeoJSON `Geometry`, `Feature`, or `FeatureCollection` with finite coordinates in
+    /// any coordinate system (planar, projected, or geographic).
+    ///
+    /// To enforce RFC 7946 WGS84 `(lon, lat)` degree bounds (`|lon| <= 360`, `|lat| <= 90`), use
+    /// [`Self::from_lonlat_geojson`].
     pub fn from_geojson(val: &serde_json::Value) -> Result<Self> {
-        Self::from_geojson_impl(val, None)
+        Self::from_planar_geojson(val)
     }
 
     #[cfg(feature = "geojson")]
     #[cfg_attr(docsrs, doc(cfg(feature = "geojson")))]
-    /// Like [`Self::from_geojson`], but coordinates are in an arbitrary source system and
-    /// `to_lonlat` maps each `(x, y)` to WGS84 `(lon, lat)` (`None` rejects the geometry).
-    pub fn from_geojson_with(
-        val: &serde_json::Value,
-        to_lonlat: impl Fn(f64, f64) -> Option<(f64, f64)>,
-    ) -> Result<Self> {
-        Self::from_geojson_impl(val, Some(&to_lonlat))
+    /// Parse a GeoJSON `Geometry`, `Feature`, or `FeatureCollection` whose coordinates are finite
+    /// planar/projected coordinates (no WGS84 lon/lat bounds check).
+    pub fn from_planar_geojson(val: &serde_json::Value) -> Result<Self> {
+        Self::from_geojson_impl(val, None, CoordBounds::Planar)
     }
 
     #[cfg(feature = "geojson")]
-    fn from_geojson_impl(val: &serde_json::Value, transform: ToLonLat<'_>) -> Result<Self> {
+    #[cfg_attr(docsrs, doc(cfg(feature = "geojson")))]
+    /// Parse a GeoJSON `Geometry`, `Feature`, or `FeatureCollection` whose coordinates are WGS84
+    /// `(lon, lat)` degrees (`|lon| <= 360`, `|lat| <= 90`).
+    pub fn from_lonlat_geojson(val: &serde_json::Value) -> Result<Self> {
+        Self::from_geojson_impl(val, None, CoordBounds::LonLat)
+    }
+
+    #[cfg(feature = "geojson")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "geojson")))]
+    /// Like [`Self::from_geojson`], transforming each `(x, y)` through `to_target`. Returning
+    /// `None` (or non-finite coordinates) fails ingestion with [`Error::InvalidInput`].
+    pub fn from_geojson_with(
+        val: &serde_json::Value,
+        to_target: impl Fn(f64, f64) -> Option<(f64, f64)>,
+    ) -> Result<Self> {
+        Self::from_geojson_impl(val, Some(&to_target), CoordBounds::Planar)
+    }
+
+    #[cfg(feature = "geojson")]
+    fn from_geojson_impl(
+        val: &serde_json::Value,
+        transform: ToLonLat<'_>,
+        bounds: CoordBounds,
+    ) -> Result<Self> {
         let mut geometries: Vec<&serde_json::Value> = Vec::new();
         match val.get("type").and_then(|v| v.as_str()) {
             Some("FeatureCollection") => {
@@ -393,8 +431,9 @@ impl PolygonMask {
         let mut visitor = MaskGeoJsonVisitor {
             builder: MaskBuilder::new(
                 transform,
+                bounds,
                 "GeoJSON",
-                "if coordinates are not WGS84 degrees, use `from_geojson_with` to supply a transform",
+                "for planar coordinates use `from_planar_geojson`, or use `from_geojson_with` to reproject",
             ),
             target: MaskTarget::Point,
         };
@@ -507,29 +546,51 @@ impl PolygonMask {
         Self::from_parts(polygons, Vec::new(), Vec::new())
     }
 
-    /// Build a mask from a [`ZoneGeometry`] in WGS84 degrees. [`ZoneGeometry::Null`] (or an
-    /// empty collection) gives [`Self::empty`].
+    /// Build a mask from a [`ZoneGeometry`] with finite coordinates in any coordinate system
+    /// (planar, projected, or geographic). [`ZoneGeometry::Null`] (or an empty collection) gives
+    /// [`Self::empty`].
+    ///
+    /// To enforce WGS84 `(lon, lat)` degree bounds (`|lon| <= 360`, `|lat| <= 90`), use
+    /// [`Self::from_lonlat_geometry`].
     pub fn from_geometry(geom: &ZoneGeometry) -> Result<Self> {
-        Self::from_geometry_impl(geom, None)
+        Self::from_planar_geometry(geom)
     }
 
-    /// Like [`Self::from_geometry`] with a source-to-WGS84 coordinate mapping.
+    /// Build a mask from a [`ZoneGeometry`] in planar/projected coordinates (validates finiteness
+    /// and complexity caps without imposing WGS84 lon/lat bounds).
+    pub fn from_planar_geometry(geom: &ZoneGeometry) -> Result<Self> {
+        Self::from_geometry_impl(geom, None, CoordBounds::Planar)
+    }
+
+    /// Build a mask from a [`ZoneGeometry`] in WGS84 `(lon, lat)` degrees (`|lon| <= 360`,
+    /// `|lat| <= 90`). [`ZoneGeometry::Null`] (or an empty collection) gives [`Self::empty`].
+    pub fn from_lonlat_geometry(geom: &ZoneGeometry) -> Result<Self> {
+        Self::from_geometry_impl(geom, None, CoordBounds::LonLat)
+    }
+
+    /// Like [`Self::from_geometry`] with a coordinate transform applied to every vertex. Returning
+    /// `None` (or non-finite coordinates) fails ingestion with [`Error::InvalidInput`].
     pub fn from_geometry_with(
         geom: &ZoneGeometry,
-        to_lonlat: impl Fn(f64, f64) -> Option<(f64, f64)>,
+        to_target: impl Fn(f64, f64) -> Option<(f64, f64)>,
     ) -> Result<Self> {
-        Self::from_geometry_impl(geom, Some(&to_lonlat))
+        Self::from_geometry_impl(geom, Some(&to_target), CoordBounds::Planar)
     }
 
-    fn from_geometry_impl(geom: &ZoneGeometry, transform: ToLonLat<'_>) -> Result<Self> {
+    fn from_geometry_impl(
+        geom: &ZoneGeometry,
+        transform: ToLonLat<'_>,
+        bounds: CoordBounds,
+    ) -> Result<Self> {
         let flat = flatten_geometry(geom)?;
         if flat.is_empty() {
             return Ok(Self::empty());
         }
         let mut builder = MaskBuilder::new(
             transform,
+            bounds,
             "zone",
-            "if coordinates are not WGS84 degrees, use `from_geometry_with` to supply a transform",
+            "for planar coordinates use `from_planar_geometry`, or use `from_geometry_with` to reproject",
         );
         for g in flat {
             match g {
@@ -636,6 +697,32 @@ impl PolygonMask {
                 .is_some_and(|outer| Self::ring_contains(outer, lon, lat))
                 && !poly[1..].iter().any(|h| Self::ring_contains(h, lon, lat))
         })
+    }
+}
+
+impl TryFrom<&ZoneGeometry> for PolygonMask {
+    type Error = Error;
+
+    fn try_from(geom: &ZoneGeometry) -> Result<Self> {
+        Self::from_planar_geometry(geom)
+    }
+}
+
+impl TryFrom<ZoneGeometry> for PolygonMask {
+    type Error = Error;
+
+    fn try_from(geom: ZoneGeometry) -> Result<Self> {
+        Self::from_planar_geometry(&geom)
+    }
+}
+
+#[cfg(feature = "geojson")]
+#[cfg_attr(docsrs, doc(cfg(feature = "geojson")))]
+impl TryFrom<&serde_json::Value> for PolygonMask {
+    type Error = Error;
+
+    fn try_from(val: &serde_json::Value) -> Result<Self> {
+        Self::from_planar_geojson(val)
     }
 }
 

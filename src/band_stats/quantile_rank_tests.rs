@@ -346,3 +346,16 @@ fn from_f32_vec_and_from_f64_vec_filter_nodata_and_apply_transform_in_place() {
     assert_eq!(st64.count, StatCount::Int(2));
     assert_eq!(st64.valid_percent, 50.0);
 }
+
+#[test]
+fn tile_region_dense_with_row_stride_and_display_traits() {
+    assert_eq!(TileRegion::dense(4, 3), TileRegion::new(4, 4, 3));
+    assert_eq!(
+        TileRegion::dense(4, 3).with_row_stride(8),
+        TileRegion::new(8, 4, 3)
+    );
+    assert_eq!(StatScalar::F32(2.5).to_string(), "2.5");
+    assert_eq!(StatScalar::F64(3.25).to_string(), "3.25");
+    assert_eq!(StatCount::Int(7).to_string(), "7");
+    assert_eq!(StatCount::Float(1.5).to_string(), "1.5");
+}

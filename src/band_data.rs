@@ -473,6 +473,74 @@ fn check_len(what: &'static str, expected: usize, actual: usize) -> Result<()> {
     Ok(())
 }
 
+impl<'a> From<&'a [f32]> for BandData<'a> {
+    #[inline]
+    fn from(data: &'a [f32]) -> Self {
+        Self::F32(Cow::Borrowed(data))
+    }
+}
+
+impl From<Vec<f32>> for BandData<'static> {
+    #[inline]
+    fn from(data: Vec<f32>) -> Self {
+        Self::F32(Cow::Owned(data))
+    }
+}
+
+impl<'a> From<&'a [f64]> for BandData<'a> {
+    #[inline]
+    fn from(data: &'a [f64]) -> Self {
+        Self::F64(Cow::Borrowed(data))
+    }
+}
+
+impl From<Vec<f64>> for BandData<'static> {
+    #[inline]
+    fn from(data: Vec<f64>) -> Self {
+        Self::F64(Cow::Owned(data))
+    }
+}
+
+impl<'a> From<&'a [u8]> for BandData<'a> {
+    #[inline]
+    fn from(data: &'a [u8]) -> Self {
+        Self::U8 {
+            data: Cow::Borrowed(data),
+            nodata: None,
+        }
+    }
+}
+
+impl From<Vec<u8>> for BandData<'static> {
+    #[inline]
+    fn from(data: Vec<u8>) -> Self {
+        Self::U8 {
+            data: Cow::Owned(data),
+            nodata: None,
+        }
+    }
+}
+
+impl<'a> From<&'a [u16]> for BandData<'a> {
+    #[inline]
+    fn from(data: &'a [u16]) -> Self {
+        Self::U16 {
+            data: Cow::Borrowed(data),
+            nodata: None,
+        }
+    }
+}
+
+impl From<Vec<u16>> for BandData<'static> {
+    #[inline]
+    fn from(data: Vec<u16>) -> Self {
+        Self::U16 {
+            data: Cow::Owned(data),
+            nodata: None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -642,5 +710,21 @@ mod tests {
         assert!(odd.validate_exact_len("band", 1).is_err());
         let mismatched = BandData::complex_f64_planar(&[1.0_f64, 2.0][..], &[3.0_f64][..]);
         assert!(mismatched.validate_exact_len("band", 1).is_err());
+    }
+
+    #[test]
+    fn from_slice_and_vec_conversions() {
+        let f32s = [1.5_f32, 2.5];
+        assert_eq!(BandData::from(f32s.as_slice()).get_f32(1), 2.5);
+        assert_eq!(BandData::from(vec![3.5_f32]).get_f32(0), 3.5);
+        let f64s = [4.25_f64];
+        assert_eq!(BandData::from(f64s.as_slice()).get_f64(0), 4.25);
+        assert_eq!(BandData::from(vec![5.25_f64]).get_f64(0), 5.25);
+        let u8s = [7_u8, 8];
+        assert_eq!(BandData::from(u8s.as_slice()).get_f32(1), 8.0);
+        assert_eq!(BandData::from(vec![9_u8]).get_f32(0), 9.0);
+        let u16s = [1000_u16];
+        assert_eq!(BandData::from(u16s.as_slice()).get_f64(0), 1000.0);
+        assert_eq!(BandData::from(vec![2000_u16]).get_f64(0), 2000.0);
     }
 }
