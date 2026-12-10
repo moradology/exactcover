@@ -801,7 +801,7 @@ fn accumulate_edge_exact(
 fn containing_cell(a: f64, b: f64) -> i64 {
     let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
     let min_cell = lo.floor() as i64;
-    let max_cell = ((hi.ceil() as i64) - 1).max(min_cell);
+    let max_cell = (hi.ceil() as i64).saturating_sub(1).max(min_cell);
     ((0.5 * (lo + hi)).floor() as i64).clamp(min_cell, max_cell)
 }
 
