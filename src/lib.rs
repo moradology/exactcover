@@ -71,6 +71,7 @@ mod band_stats;
 mod burn;
 mod clip;
 mod coverage;
+mod edge_index;
 mod error;
 mod geodesic;
 #[cfg(feature = "geojson")]
@@ -106,7 +107,8 @@ pub use self::burn::{
     BurnMerge, BurnMode, Burner, LabelData, Labels, ParseBurnMergeError, burn_features,
 };
 pub use self::coverage::{
-    COV_EPS, CellAreas, CellAreasView, Coverage, CoveredAreas, PIXEL_SET_EPS, ProjectedMask,
+    COV_EPS, CellAreas, CellAreasView, Coverage, CoverageScratch, CoverageView, CoveredAreas,
+    PIXEL_SET_EPS, ProjectedMask,
 };
 pub use self::error::{Error, ErrorKind, Result};
 pub use self::grid::{Grid, GridKind, Window};

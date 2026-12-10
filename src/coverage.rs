@@ -3,8 +3,10 @@
 
 use std::cell::RefCell;
 use std::ops::Range;
+use std::sync::{Arc, OnceLock};
 
 use crate::affine::Affine2D;
+use crate::edge_index::EdgeIndex;
 use crate::error::{Error, Result};
 use crate::geodesic::{WGS84_A, WGS84_E2, geodesic_inverse_distance_m};
 use crate::grid::{Grid, Window};
@@ -854,7 +856,9 @@ fn accumulate_edge_exact(
     [x0, y0]: [f64; 2],
     [x1, y1]: [f64; 2],
     window: EdgeGridWindow,
-    scratch: &mut ZonalScratch,
+    area: &mut [f64],
+    run_delta: &mut [f64],
+    t_breaks: &mut Vec<f64>,
 ) {
     let EdgeGridWindow {
         c0,
@@ -862,11 +866,6 @@ fn accumulate_edge_exact(
         win_w,
         win_h,
     } = window;
-    let ZonalScratch {
-        area,
-        run_delta,
-        t_breaks,
-    } = scratch;
     let dy_total = y1 - y0;
     if dy_total == 0.0 || !x0.is_finite() || !y0.is_finite() || !x1.is_finite() || !y1.is_finite() {
         return;
@@ -1110,6 +1109,156 @@ fn scan_coverage_row(delta_row: &[f64], area_row: &[f64], cov_row: &mut [f64]) {
     }
 }
 
+/// First-polygon variant of [`scan_coverage_row`] that overwrites `cov_row` directly (avoiding a
+/// prior `cov.fill(0.0)` pass) and clears any non-zero entries of `delta_row` and `area_row` back
+/// to `0.0` in-place so the next strip/polygon never needs `area.fill(0.0)` or
+/// `run_delta.fill(0.0)`.
+#[inline]
+fn scan_coverage_row_first_and_clear(
+    delta_row: &mut [f64],
+    area_row: &mut [f64],
+    cov_row: &mut [f64],
+) {
+    let win_w = cov_row.len();
+    let mut prefix = 0.0_f64;
+    let mut i = 0usize;
+    let chunks_end = win_w & !3;
+    while i < chunks_end {
+        let d0 = delta_row[i];
+        let d1 = delta_row[i + 1];
+        let d2 = delta_row[i + 2];
+        let d3 = delta_row[i + 3];
+        let a0 = area_row[i];
+        let a1 = area_row[i + 1];
+        let a2 = area_row[i + 2];
+        let a3 = area_row[i + 3];
+        let any_nonzero = d0.to_bits()
+            | d1.to_bits()
+            | d2.to_bits()
+            | d3.to_bits()
+            | a0.to_bits()
+            | a1.to_bits()
+            | a2.to_bits()
+            | a3.to_bits();
+        if any_nonzero == 0 {
+            let v = prefix.clamp(0.0, 1.0);
+            let out = if v > 0.0 { v } else { 0.0 };
+            cov_row[i] = out;
+            cov_row[i + 1] = out;
+            cov_row[i + 2] = out;
+            cov_row[i + 3] = out;
+        } else {
+            for k in 0..4 {
+                let idx = i + k;
+                let d = delta_row[idx];
+                if d != 0.0 {
+                    delta_row[idx] = 0.0;
+                    prefix += d;
+                }
+                let a = area_row[idx];
+                if a != 0.0 {
+                    area_row[idx] = 0.0;
+                }
+                let v = (prefix + a).clamp(0.0, 1.0);
+                cov_row[idx] = if v > 0.0 { v } else { 0.0 };
+            }
+        }
+        i += 4;
+    }
+    while i < win_w {
+        let d = delta_row[i];
+        if d != 0.0 {
+            delta_row[i] = 0.0;
+            prefix += d;
+        }
+        let a = area_row[i];
+        if a != 0.0 {
+            area_row[i] = 0.0;
+        }
+        let v = (prefix + a).clamp(0.0, 1.0);
+        cov_row[i] = if v > 0.0 { v } else { 0.0 };
+        i += 1;
+    }
+    // Clear the trailing sentinel column (`win_w`) written by edges in the last column.
+    if let Some(last) = delta_row.last_mut()
+        && *last != 0.0
+    {
+        *last = 0.0;
+    }
+}
+
+/// Subsequent-polygon variant of [`scan_coverage_row`] that accumulates with capped addition and
+/// clears non-zero `delta_row` / `area_row` entries back to `0.0` in-place.
+#[inline]
+fn scan_coverage_row_add_and_clear(
+    delta_row: &mut [f64],
+    area_row: &mut [f64],
+    cov_row: &mut [f64],
+) {
+    let win_w = cov_row.len();
+    let mut prefix = 0.0_f64;
+    let mut i = 0usize;
+    let chunks_end = win_w & !3;
+    while i < chunks_end {
+        let any_nonzero = delta_row[i].to_bits()
+            | delta_row[i + 1].to_bits()
+            | delta_row[i + 2].to_bits()
+            | delta_row[i + 3].to_bits()
+            | area_row[i].to_bits()
+            | area_row[i + 1].to_bits()
+            | area_row[i + 2].to_bits()
+            | area_row[i + 3].to_bits();
+        if any_nonzero == 0 {
+            let v = prefix.clamp(0.0, 1.0);
+            if v > 0.0 {
+                cov_row[i] = (cov_row[i] + v).min(1.0);
+                cov_row[i + 1] = (cov_row[i + 1] + v).min(1.0);
+                cov_row[i + 2] = (cov_row[i + 2] + v).min(1.0);
+                cov_row[i + 3] = (cov_row[i + 3] + v).min(1.0);
+            }
+        } else {
+            for k in 0..4 {
+                let idx = i + k;
+                let d = delta_row[idx];
+                if d != 0.0 {
+                    delta_row[idx] = 0.0;
+                    prefix += d;
+                }
+                let a = area_row[idx];
+                if a != 0.0 {
+                    area_row[idx] = 0.0;
+                }
+                let v = (prefix + a).clamp(0.0, 1.0);
+                if v > 0.0 {
+                    cov_row[idx] = (cov_row[idx] + v).min(1.0);
+                }
+            }
+        }
+        i += 4;
+    }
+    while i < win_w {
+        let d = delta_row[i];
+        if d != 0.0 {
+            delta_row[i] = 0.0;
+            prefix += d;
+        }
+        let a = area_row[i];
+        if a != 0.0 {
+            area_row[i] = 0.0;
+        }
+        let v = (prefix + a).clamp(0.0, 1.0);
+        if v > 0.0 {
+            cov_row[i] = (cov_row[i] + v).min(1.0);
+        }
+        i += 1;
+    }
+    if let Some(last) = delta_row.last_mut()
+        && *last != 0.0
+    {
+        *last = 0.0;
+    }
+}
+
 /// Minimum window size (cells) for the multi-threaded scanline pass.
 #[cfg(any(test, all(feature = "parallel", not(target_arch = "wasm32"))))]
 const THREADED_SCAN_MIN_CELLS: usize = 65_536;
@@ -1188,13 +1337,32 @@ fn rasterize_polygons_into<P: AsRef<[Ring]>>(
                     win_w,
                     win_h,
                 };
+                let ZonalScratch {
+                    area,
+                    run_delta,
+                    t_breaks,
+                } = &mut *st;
                 if need_reverse {
                     for i in 0..n {
-                        accumulate_edge_exact(eff_ring[(i + 1) % n], eff_ring[i], window, &mut st);
+                        accumulate_edge_exact(
+                            eff_ring[(i + 1) % n],
+                            eff_ring[i],
+                            window,
+                            &mut area[..n_px],
+                            &mut run_delta[..n_delta],
+                            t_breaks,
+                        );
                     }
                 } else {
                     for i in 0..n {
-                        accumulate_edge_exact(eff_ring[i], eff_ring[(i + 1) % n], window, &mut st);
+                        accumulate_edge_exact(
+                            eff_ring[i],
+                            eff_ring[(i + 1) % n],
+                            window,
+                            &mut area[..n_px],
+                            &mut run_delta[..n_delta],
+                            t_breaks,
+                        );
                     }
                 }
             }
@@ -1243,6 +1411,90 @@ fn rasterize_polygons_into<P: AsRef<[Ring]>>(
             st.t_breaks = Vec::new();
         }
     });
+}
+
+/// Accumulate exact polygon coverage from a pre-oriented [`EdgeIndex`] into `cov` using
+/// caller-owned scratch buffers (no thread-local access and zero heap allocations once warm).
+///
+/// Invariant: `area` and `run_delta` are all-zero on entry and are restored to all-zero on exit
+/// by clearing touched entries in-place during the scanline pass.
+///
+/// Returns `true` if `cov` was initialized by at least one overlapping polygon; if `false`, the
+/// caller must zero `cov`.
+#[allow(clippy::too_many_arguments)]
+fn rasterize_indexed_polygons_into(
+    index: &EdgeIndex,
+    c0: usize,
+    r0: usize,
+    win_w: usize,
+    win_h: usize,
+    cov: &mut [f64],
+    area: &mut Vec<f64>,
+    run_delta: &mut Vec<f64>,
+    t_breaks: &mut Vec<f64>,
+    active_edges: &mut Vec<u32>,
+) -> bool {
+    if index.polygons().is_empty() || cov.is_empty() {
+        return false;
+    }
+    let n_px = cov.len();
+    let c0_i = c0 as i64;
+    let r0_i = r0 as i64;
+    let c1_i = c0_i + win_w as i64;
+    let r1_i = r0_i + win_h as i64;
+    let stride_delta = win_w + 1;
+    let n_delta = win_h * stride_delta;
+    let window = EdgeGridWindow {
+        c0: c0_i,
+        r0: r0_i,
+        win_w,
+        win_h,
+    };
+
+    let mut cov_initialized = false;
+    for poly in index.polygons() {
+        if !poly.may_overlap(c1_i, r0_i, r1_i) {
+            continue;
+        }
+        if area.len() < n_px {
+            area.resize(n_px, 0.0);
+        }
+        if run_delta.len() < n_delta {
+            run_delta.resize(n_delta, 0.0);
+        }
+        let area_buf = &mut area[..n_px];
+        let delta_buf = &mut run_delta[..n_delta];
+
+        let mut any_edge = false;
+        poly.visit_edges_in_rows(r0_i, r1_i, active_edges, |p0, p1| {
+            any_edge = true;
+            accumulate_edge_exact(p0, p1, window, area_buf, delta_buf, t_breaks);
+        });
+
+        if !any_edge {
+            continue;
+        }
+
+        if !cov_initialized {
+            for ((cov_row, delta_row), area_row) in cov
+                .chunks_exact_mut(win_w)
+                .zip(delta_buf.chunks_exact_mut(stride_delta))
+                .zip(area_buf.chunks_exact_mut(win_w))
+            {
+                scan_coverage_row_first_and_clear(delta_row, area_row, cov_row);
+            }
+            cov_initialized = true;
+        } else {
+            for ((cov_row, delta_row), area_row) in cov
+                .chunks_exact_mut(win_w)
+                .zip(delta_buf.chunks_exact_mut(stride_delta))
+                .zip(area_buf.chunks_exact_mut(win_w))
+            {
+                scan_coverage_row_add_and_clear(delta_row, area_row, cov_row);
+            }
+        }
+    }
+    cov_initialized
 }
 
 /// Visit exact polygon coverage over `[c0..c0+win_w) × [r0..r0+win_h)` in row-major tiles of at
@@ -1742,6 +1994,8 @@ pub struct ProjectedMask {
     clipped_outside: bool,
     kind: Option<GeomKind>,
     grid: Grid,
+    /// Lazily constructed y-bucketed spatial edge index for random-access strip/tile coverage.
+    edge_index: OnceLock<Arc<EdgeIndex>>,
 }
 
 impl ProjectedMask {
@@ -1813,6 +2067,113 @@ impl ProjectedMask {
         let mut cov = self.polygon_coverage(max_cells)?;
         self.add_lines_and_points(&mut cov);
         Ok(cov)
+    }
+
+    /// Coverage of polygons, lines and points over an arbitrary `window` (e.g. a horizontal strip
+    /// or tile), with the [`Coverage::DEFAULT_MAX_CELLS`] cap.
+    ///
+    /// Uses a lazily constructed spatial edge index on `self` so repeated random-access strip or
+    /// tile queries avoid rescanning the full polygon. For zero-allocation reuse across repeated
+    /// strips, prefer [`Self::coverage_into`].
+    pub fn coverage_in(&self, window: Window) -> Result<Coverage> {
+        self.coverage_in_with_limit(window, Coverage::DEFAULT_MAX_CELLS)
+    }
+
+    /// [`Self::coverage_in`] with a caller-chosen cap on the window's cell count.
+    pub fn coverage_in_with_limit(&self, window: Window, max_cells: usize) -> Result<Coverage> {
+        let mut scratch = CoverageScratch::new();
+        let view = self.coverage_into_with_limit(window, max_cells, &mut scratch)?;
+        Ok(Coverage {
+            window: view.window,
+            values: scratch.values,
+        })
+    }
+
+    /// Rasterize exact coverage of polygons, lines and points over `window` into caller-owned
+    /// `scratch`, returning a borrowed [`CoverageView`] backed by `scratch`, with the
+    /// [`Coverage::DEFAULT_MAX_CELLS`] cap.
+    ///
+    /// Once `self`'s internal spatial edge index is initialized and `scratch` is warmed up for the
+    /// window size, repeated calls across arbitrary (including out-of-order) strips or tiles
+    /// perform **zero heap allocations** and produce results bit-identical to [`Self::coverage`].
+    pub fn coverage_into<'a>(
+        &self,
+        window: Window,
+        scratch: &'a mut CoverageScratch,
+    ) -> Result<CoverageView<'a>> {
+        self.coverage_into_with_limit(window, Coverage::DEFAULT_MAX_CELLS, scratch)
+    }
+
+    /// [`Self::coverage_into`] with a caller-chosen cap on the window's cell count.
+    pub fn coverage_into_with_limit<'a>(
+        &self,
+        window: Window,
+        max_cells: usize,
+        scratch: &'a mut CoverageScratch,
+    ) -> Result<CoverageView<'a>> {
+        let n_px = checked_window_cells(
+            window.col0,
+            window.row0,
+            window.width,
+            window.height,
+            max_cells,
+        )?;
+        if scratch.values.len() != n_px {
+            scratch.values.resize(n_px, 0.0);
+        }
+        if n_px == 0 {
+            return Ok(CoverageView {
+                window,
+                values: &scratch.values,
+            });
+        }
+        let index = self.edge_index();
+        let CoverageScratch {
+            values,
+            area,
+            run_delta,
+            t_breaks,
+            active_edges,
+        } = scratch;
+        let initialized = rasterize_indexed_polygons_into(
+            index,
+            window.col0,
+            window.row0,
+            window.width,
+            window.height,
+            values,
+            area,
+            run_delta,
+            t_breaks,
+            active_edges,
+        );
+        if !initialized {
+            values.fill(0.0);
+        }
+        rasterize_lines_and_points_into(
+            &self.lines_px,
+            &self.pts_px,
+            !self.polys_px.is_empty(),
+            window.col0,
+            window.row0,
+            window.width,
+            window.height,
+            values,
+        );
+        Ok(CoverageView {
+            window,
+            values: &scratch.values,
+        })
+    }
+
+    #[inline]
+    fn edge_index(&self) -> &EdgeIndex {
+        self.edge_index.get_or_init(|| {
+            Arc::new(EdgeIndex::build(
+                &self.polys_px,
+                self.grid.height() as usize,
+            ))
+        })
     }
 
     /// Coverage of the polygon parts only, over [`Self::window`].
@@ -2208,6 +2569,232 @@ impl Coverage {
     #[inline]
     pub fn sum(&self) -> f64 {
         self.values.iter().sum()
+    }
+
+    /// Value at window-local `(local_col, local_row)`, or `None` when out of bounds.
+    ///
+    /// Indices are 0-indexed from `window.col0, window.row0`, in `(col, row)` order — NOT
+    /// `(row, col)`.
+    #[inline]
+    pub fn get(&self, local_col: usize, local_row: usize) -> Option<f64> {
+        if local_col < self.window.width && local_row < self.window.height {
+            Some(self.values[local_row * self.window.width + local_col])
+        } else {
+            None
+        }
+    }
+
+    /// Borrowed [`CoverageView`] over this coverage.
+    #[inline]
+    pub fn view(&self) -> CoverageView<'_> {
+        CoverageView {
+            window: self.window,
+            values: &self.values,
+        }
+    }
+}
+
+/// Reusable scratch buffers for zero-allocation strip and tile coverage via
+/// [`ProjectedMask::coverage_into`] and [`ProjectedMask::coverage_into_with_limit`].
+///
+/// Holds both the output coverage plane and the internal scanline working buffers so callers own
+/// allocation lifetime explicitly without thread-local storage.
+#[derive(Debug, Clone, Default)]
+pub struct CoverageScratch {
+    values: Vec<f64>,
+    area: Vec<f64>,
+    run_delta: Vec<f64>,
+    t_breaks: Vec<f64>,
+    active_edges: Vec<u32>,
+}
+
+impl CoverageScratch {
+    /// Create an empty scratch buffer (allocates nothing until first use).
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            values: Vec::new(),
+            area: Vec::new(),
+            run_delta: Vec::new(),
+            t_breaks: Vec::new(),
+            active_edges: Vec::new(),
+        }
+    }
+
+    /// Create a scratch buffer pre-sized for windows of up to `cells` cells.
+    pub fn with_capacity(cells: usize) -> Self {
+        Self {
+            values: Vec::with_capacity(cells),
+            area: Vec::with_capacity(cells),
+            run_delta: Vec::with_capacity(cells.saturating_add(cells / 16).max(cells)),
+            t_breaks: Vec::with_capacity(64),
+            active_edges: Vec::with_capacity(256),
+        }
+    }
+
+    /// Create a scratch buffer pre-sized for `width × height` windows so even the first
+    /// [`ProjectedMask::coverage_into`] call avoids resizing the cell planes.
+    pub fn for_window(width: usize, height: usize) -> Self {
+        let cells = width.saturating_mul(height);
+        let delta_cells = height.saturating_mul(width.saturating_add(1));
+        Self {
+            values: Vec::with_capacity(cells),
+            area: Vec::with_capacity(cells),
+            run_delta: Vec::with_capacity(delta_cells),
+            t_breaks: Vec::with_capacity(64),
+            active_edges: Vec::with_capacity(256),
+        }
+    }
+
+    /// Allocated cell capacity of the output coverage plane.
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.values.capacity()
+    }
+
+    /// Clear logical lengths to zero while retaining all allocated capacities for reuse.
+    #[inline]
+    pub fn clear(&mut self) {
+        self.values.clear();
+        self.area.clear();
+        self.run_delta.clear();
+        self.t_breaks.clear();
+        self.active_edges.clear();
+    }
+
+    /// Clear and shrink retained capacities down toward `min_cells` (passing `0` frees excess
+    /// memory).
+    pub fn shrink_to(&mut self, min_cells: usize) {
+        self.clear();
+        self.values.shrink_to(min_cells);
+        self.area.shrink_to(min_cells);
+        self.run_delta.shrink_to(min_cells);
+        self.t_breaks.shrink_to(min_cells.min(64));
+        self.active_edges.shrink_to(min_cells.min(256));
+    }
+
+    /// Shrink all retained buffers as close as possible to their current lengths.
+    pub fn shrink_to_fit(&mut self) {
+        self.values.shrink_to_fit();
+        self.area.shrink_to_fit();
+        self.run_delta.shrink_to_fit();
+        self.t_breaks.shrink_to_fit();
+        self.active_edges.shrink_to_fit();
+    }
+}
+
+/// Borrowed view of exact per-cell coverage over a [`Window`], returned by
+/// [`ProjectedMask::coverage_into`] and [`Coverage::view`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CoverageView<'a> {
+    window: Window,
+    values: &'a [f64],
+}
+
+impl<'a> CoverageView<'a> {
+    /// The window the values cover.
+    #[inline]
+    pub fn window(&self) -> Window {
+        self.window
+    }
+
+    /// Row-major values, `width * height` long.
+    #[inline]
+    pub fn as_slice(&self) -> &'a [f64] {
+        self.values
+    }
+
+    /// Number of cells in the window (`width * height`).
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.values.len()
+    }
+
+    /// `true` when the window holds no cells.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.values.is_empty()
+    }
+
+    /// Iterator over row-major coverage values.
+    #[inline]
+    pub fn iter(&self) -> std::slice::Iter<'a, f64> {
+        self.values.iter()
+    }
+
+    /// Value at window-local `(local_col, local_row)`, or `None` when out of bounds.
+    ///
+    /// Indices are 0-indexed from `window.col0, window.row0`, in `(col, row)` order — NOT
+    /// `(row, col)`.
+    #[inline]
+    pub fn get(&self, local_col: usize, local_row: usize) -> Option<f64> {
+        if local_col < self.window.width && local_row < self.window.height {
+            Some(self.values[local_row * self.window.width + local_col])
+        } else {
+            None
+        }
+    }
+
+    /// Value at window-local `(local_col, local_row)`.
+    ///
+    /// Indices are 0-indexed from `window.col0, window.row0`, in `(col, row)` order — NOT
+    /// `(row, col)`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `(local_col, local_row)` is outside the window.
+    #[inline]
+    pub fn at(&self, local_col: usize, local_row: usize) -> f64 {
+        assert!(
+            local_col < self.window.width,
+            "column {local_col} outside coverage window"
+        );
+        assert!(
+            local_row < self.window.height,
+            "row {local_row} outside coverage window"
+        );
+        self.values[local_row * self.window.width + local_col]
+    }
+
+    /// Sum of all values.
+    #[inline]
+    pub fn sum(&self) -> f64 {
+        self.values.iter().sum()
+    }
+
+    /// Clone the borrowed values into an owned [`Coverage`].
+    #[inline]
+    pub fn to_coverage(&self) -> Coverage {
+        Coverage {
+            window: self.window,
+            values: self.values.to_vec(),
+        }
+    }
+}
+
+impl AsRef<[f64]> for CoverageView<'_> {
+    #[inline]
+    fn as_ref(&self) -> &[f64] {
+        self.values
+    }
+}
+
+impl std::ops::Index<(usize, usize)> for CoverageView<'_> {
+    type Output = f64;
+
+    /// Index by window-local `(local_col, local_row)` — 0-indexed from `window.col0, window.row0`,
+    /// `(col, row)` order, NOT `(row, col)`.
+    #[inline]
+    fn index(&self, (local_col, local_row): (usize, usize)) -> &f64 {
+        assert!(
+            local_col < self.window.width,
+            "column {local_col} outside coverage window"
+        );
+        assert!(
+            local_row < self.window.height,
+            "row {local_row} outside coverage window"
+        );
+        &self.values[local_row * self.window.width + local_col]
     }
 }
 
@@ -2804,6 +3391,7 @@ impl PolygonMask {
             clipped_outside,
             kind: self.kind(),
             grid: *grid,
+            edge_index: OnceLock::new(),
         }
     }
 

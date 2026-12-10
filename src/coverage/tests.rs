@@ -1198,3 +1198,153 @@ fn coverage_and_covered_areas_as_ref_index_and_iter() {
         vec![10.0, 20.0, 30.0, 40.0]
     );
 }
+
+fn assert_indexed_matches_direct_bits(projected: &ProjectedMask, windows: &[Window]) {
+    let mut scratch = CoverageScratch::new();
+    for &w in windows {
+        let direct = try_rasterize_exact_coverage(
+            &projected.polys_px,
+            &projected.lines_px,
+            &projected.pts_px,
+            w.col0,
+            w.row0,
+            w.width,
+            w.height,
+        )
+        .unwrap();
+        let view = projected.coverage_into(w, &mut scratch).unwrap();
+        assert_eq!(view.window(), w);
+        assert_eq!(view.len(), direct.len());
+        for (i, (&got, &exp)) in view.as_slice().iter().zip(&direct).enumerate() {
+            assert_eq!(
+                got.to_bits(),
+                exp.to_bits(),
+                "bit mismatch at linear index {i} in {w:?}: got {got}, expected {exp}"
+            );
+        }
+        let owned = projected.coverage_in(w).unwrap();
+        assert_eq!(owned.as_slice(), view.as_slice());
+    }
+}
+
+#[test]
+fn coverage_into_bit_identical_antimeridian_slivers_tall_and_out_of_bounds() {
+    use std::f64::consts::TAU;
+
+    // 1. Antimeridian-crossing polygon on a geographic grid (creates ±360° shifted copies).
+    let geo_grid =
+        Grid::from_bbox([-180.0, -90.0, 180.0, 90.0], 360, 180, GridKind::Geographic).unwrap();
+    let mut am_ring = Vec::with_capacity(200);
+    for i in 0..200 {
+        let t = TAU * (i as f64) / 200.0;
+        let r = if i % 2 == 0 { 22.0 } else { 11.0 };
+        am_ring.push([175.0 + r * t.cos(), 5.0 + r * t.sin()]);
+    }
+    let am_mask = PolygonMask::from_geometry(&ZoneGeometry::Polygon(vec![am_ring])).unwrap();
+    let am_proj = am_mask.project(&geo_grid);
+    let am_windows = vec![
+        Window::new(0, 64, 360, 16),
+        Window::new(0, 80, 360, 16),
+        Window::new(340, 72, 20, 16), // right edge (c0 >> left of shifted copy)
+        Window::new(0, 72, 30, 16),   // left edge (antimeridian wrap copy)
+        Window::new(0, 0, 360, 180),  // full grid (wide-query fast path)
+    ];
+    assert_indexed_matches_direct_bits(&am_proj, &am_windows);
+
+    // 2. Thin slivers + tall edges (> 100 rows) + vertices outside [0, grid_height)
+    //    (exercises `tall` bucket list, two-pointer merge, and multi-bucket dedup).
+    let grid = Grid::from_bbox([0.0, 0.0, 256.0, 256.0], 256, 256, GridKind::Planar).unwrap();
+    let mut tall_and_detailed = Vec::with_capacity(160);
+    // Start above the grid (y = -20) and drop straight down to y = 270 (tall edge!).
+    tall_and_detailed.push([20.25, -20.0]);
+    tall_and_detailed.push([20.75, 270.0]);
+    // Return up the right side with 150 zigzag vertices spanning 20..240.
+    for i in 0..150 {
+        let y = 240.0 - (i as f64) * (220.0 / 150.0);
+        let x = if i % 2 == 0 { 180.3 } else { 95.7 };
+        tall_and_detailed.push([x, y]);
+    }
+    // Add a thin sub-pixel sliver polygon (1e-5 px wide) as a second part.
+    let sliver = vec![
+        [100.1, 50.2],
+        [100.10001, 50.2],
+        [100.10001, 90.8],
+        [100.1, 90.8],
+    ];
+    let geom = ZoneGeometry::MultiPolygon(vec![vec![tall_and_detailed], vec![sliver]]);
+    let proj = PolygonMask::from_geometry(&geom).unwrap().project(&grid);
+    let windows = vec![
+        Window::new(0, 0, 256, 16),     // aligned bucket 0 + tall edge
+        Window::new(0, 16, 256, 16),    // aligned bucket 1 + tall edge
+        Window::new(0, 7, 256, 16),     // unaligned 2-bucket + tall edge
+        Window::new(50, 48, 128, 32),   // right-shifted c0 > 20.75 (tall edge to left of c0!)
+        Window::new(150, 100, 100, 16), // right-shifted c0 inside zigzag
+        Window::new(0, 240, 256, 16),   // bottom strip
+        Window::new(0, 260, 256, 16),   // beyond grid_height (only tall/out-of-range edge!)
+        Window::new(0, 0, 256, 256),    // full grid
+    ];
+    assert_indexed_matches_direct_bits(&proj, &windows);
+}
+
+#[test]
+fn coverage_scratch_and_view_api_and_limits() {
+    let grid = Grid::from_bbox([0.0, 0.0, 16.0, 16.0], 16, 16, GridKind::Planar).unwrap();
+    let poly = ZoneGeometry::Polygon(vec![vec![
+        [2.5, 2.0],
+        [10.5, 2.0],
+        [10.5, 10.0],
+        [2.5, 10.0],
+    ]]);
+    let proj = PolygonMask::from_geometry(&poly).unwrap().project(&grid);
+
+    let mut scratch = CoverageScratch::default();
+    assert_eq!(scratch.capacity(), 0);
+
+    // Empty window succeeds with empty view.
+    let empty_w = Window::new(0, 0, 16, 0);
+    let empty_view = proj.coverage_into(empty_w, &mut scratch).unwrap();
+    assert!(empty_view.is_empty());
+    assert_eq!(empty_view.len(), 0);
+    assert_eq!(empty_view.get(0, 0), None);
+
+    // Limit check fails before allocating.
+    let err = proj
+        .coverage_into_with_limit(Window::new(0, 0, 16, 4), 32, &mut scratch)
+        .unwrap_err();
+    assert!(matches!(err, Error::WindowTooLarge { .. }), "{err:?}");
+    assert_eq!(scratch.capacity(), 0);
+
+    // Normal strip + CoverageView methods (north-up grid: y in [2, 10] maps to rows [6, 14)).
+    let w = Window::new(0, 6, 16, 4);
+    let view = proj.coverage_into(w, &mut scratch).unwrap();
+    assert_eq!(view.window(), w);
+    assert_eq!(view.len(), 64);
+    assert!(!view.is_empty());
+    assert_eq!(view.get(2, 0), Some(0.5));
+    assert_eq!(view.at(3, 0), 1.0);
+    assert_eq!(view[(3, 0)], 1.0);
+    assert_eq!(view.get(16, 0), None);
+    assert_eq!(view.get(0, 4), None);
+    assert_eq!(view.as_ref().len(), 64);
+    assert_eq!(view.iter().count(), 64);
+    assert!((view.sum() - 32.0).abs() < 1e-12);
+    let owned = view.to_coverage();
+    assert_eq!(owned.view(), view);
+    assert_eq!(owned.get(2, 0), Some(0.5));
+    assert_eq!(owned.get(99, 0), None);
+
+    // clear retains capacity; shrink_to(0) releases it.
+    let cap = scratch.capacity();
+    assert!(cap >= 64);
+    scratch.clear();
+    assert_eq!(scratch.capacity(), cap);
+    scratch.shrink_to(0);
+    assert_eq!(scratch.capacity(), 0);
+
+    let pre = CoverageScratch::with_capacity(128);
+    assert!(pre.capacity() >= 128);
+    let mut pre_win = CoverageScratch::for_window(16, 4);
+    assert!(pre_win.capacity() >= 64);
+    pre_win.shrink_to_fit();
+    assert_eq!(pre_win.capacity(), 0);
+}

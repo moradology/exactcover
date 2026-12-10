@@ -28,6 +28,10 @@ stats_alloc = "0.1"
 name = "complex_and_hot_loops"
 harness = false
 
+[[bench]]
+name = "strip_coverage"
+harness = false
+
 [features]
 default = ["geojson", "parallel"]
 # GeoJSON parsing (`PolygonMask::from_geojson`) and emission (`ZoneGeometry::to_geojson`,
