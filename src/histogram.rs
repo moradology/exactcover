@@ -29,8 +29,9 @@ impl HistDtype {
     /// The edge type numpy uses for a band read with this sample type. rio-tiler casts a band to
     /// float32 when it applies scales and offsets, so an unscaled band of any type is float32.
     pub fn for_sample_type(st: crate::band_data::SampleType, unscale: bool) -> Self {
-        if st == crate::band_data::SampleType::Float32
-            || (unscale && st != crate::band_data::SampleType::Float64)
+        use crate::band_data::SampleType;
+        if matches!(st, SampleType::Float32 | SampleType::ComplexFloat32)
+            || (unscale && !matches!(st, SampleType::Float64 | SampleType::ComplexFloat64))
         {
             Self::Float32
         } else {

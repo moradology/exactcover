@@ -55,7 +55,7 @@ impl Grid {
         check_dims(width, height)?;
         let dx = (bbox[2] - bbox[0]) / f64::from(width);
         let dy = (bbox[3] - bbox[1]) / f64::from(height);
-        if !bbox.iter().all(|v| v.is_finite()) || !(dx.is_finite() && dy.is_finite()) {
+        if !(bbox.iter().all(|v| v.is_finite()) && dx.is_finite() && dy.is_finite()) {
             return Err(Error::invalid(format!("grid bbox {bbox:?} is not finite")));
         }
         if dx <= 0.0 || dy <= 0.0 {

@@ -803,10 +803,7 @@ fn rasterize_discrete(
                     continue;
                 }
                 xs.sort_unstable_by(f64::total_cmp);
-                #[allow(clippy::chunks_exact_to_as_chunks)]
-                for pair in xs.chunks_exact(2) {
-                    let x_lo = pair[0];
-                    let x_hi = pair[1];
+                for &[x_lo, x_hi] in xs.as_chunks::<2>().0 {
                     // Pixel center c + 0.5 in [x_lo, x_hi) => c >= ceil(x_lo - 0.5), c < ceil(x_hi - 0.5).
                     let cs = ((x_lo - 0.5).ceil() as isize).max(c0 as isize) as usize;
                     let ce =

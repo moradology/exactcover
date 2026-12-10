@@ -3,7 +3,7 @@
 
 use std::num::NonZeroUsize;
 
-use crate::band_data::{BandData, SampleType};
+use crate::band_data::{BandData, SampleType, complex_mag_f32, complex_mag_f64};
 use crate::error::{Error, Result};
 use crate::histogram::{AscendingBins, HistDtype, bin_of, sorted_bin_ranges};
 
@@ -90,15 +90,14 @@ impl HistogramSpec {
     /// Validate the request without data: explicit edges and ranges must be usable.
     pub(crate) fn validate(&self) -> Result<()> {
         match self {
-            Self::Edges(e) => {
+            Self::Edges(e)
                 if e.len() < 2
                     || !e.iter().all(|v| v.is_finite())
-                    || e.windows(2).any(|w| w[0] > w[1])
-                {
-                    return Err(Error::invalid(
-                        "histogram edges need at least two finite, non-decreasing values",
-                    ));
-                }
+                    || e.windows(2).any(|w| w[0] > w[1]) =>
+            {
+                return Err(Error::invalid(
+                    "histogram edges need at least two finite, non-decreasing values",
+                ));
             }
             Self::Bins {
                 range: Some((lo, hi)),
@@ -708,6 +707,14 @@ fn validate_band_len(data: &BandData<'_>, required: usize) -> Result<()> {
         BandData::RgbU8Channel { rgb, channel, .. } => {
             (*channel as usize) < 3 && required.checked_mul(3).is_some_and(|n| n <= rgb.len())
         }
+        BandData::ComplexF32Planar { re, im } => required <= re.len().min(im.len()),
+        BandData::ComplexF32Interleaved(slice) => {
+            required.checked_mul(2).is_some_and(|n| n <= slice.len())
+        }
+        BandData::ComplexF64Planar { re, im } => required <= re.len().min(im.len()),
+        BandData::ComplexF64Interleaved(slice) => {
+            required.checked_mul(2).is_some_and(|n| n <= slice.len())
+        }
     };
     if ok {
         Ok(())
@@ -752,6 +759,284 @@ fn zeroed_hist<const N: usize>() -> Box<[u64; N]> {
     }
 }
 
+/// Hoist `BandData` variant (and optional `valid`/`nodata` checks) outside `indices` iteration,
+/// yielding each pixel as `f32`.
+#[inline(always)]
+fn for_each_f32_from_band(
+    data: &BandData<'_>,
+    indices: impl PixelIndices,
+    mut emit: impl FnMut(f32),
+) {
+    match data {
+        BandData::F32(s) => {
+            let s = &s[..];
+            indices.for_each_idx(|idx| emit(s[idx]));
+        }
+        BandData::F64(s) => {
+            let s = &s[..];
+            indices.for_each_idx(|idx| emit(s[idx] as f32));
+        }
+        BandData::U16 { data, nodata } => {
+            let s = &data[..];
+            if let Some(nd) = *nodata {
+                indices.for_each_idx(|idx| {
+                    let v = s[idx];
+                    emit(if v == nd { f32::NAN } else { f32::from(v) });
+                });
+            } else {
+                indices.for_each_idx(|idx| emit(f32::from(s[idx])));
+            }
+        }
+        BandData::U8 { data, nodata } => {
+            let s = &data[..];
+            if let Some(nd) = *nodata {
+                indices.for_each_idx(|idx| {
+                    let v = s[idx];
+                    emit(if v == nd { f32::NAN } else { f32::from(v) });
+                });
+            } else {
+                indices.for_each_idx(|idx| emit(f32::from(s[idx])));
+            }
+        }
+        BandData::RgbU8Channel {
+            rgb,
+            channel,
+            nodata,
+        } => {
+            let rgb = &rgb[..];
+            let ch = usize::from(*channel);
+            if let Some(nd) = *nodata {
+                indices.for_each_idx(|idx| {
+                    let v = rgb[idx * 3 + ch];
+                    emit(if v == nd { f32::NAN } else { f32::from(v) });
+                });
+            } else {
+                indices.for_each_idx(|idx| emit(f32::from(rgb[idx * 3 + ch])));
+            }
+        }
+        BandData::I64 {
+            data,
+            nodata,
+            valid,
+        } => {
+            let s = &data[..];
+            let nd = *nodata;
+            match valid.as_deref() {
+                Some(m) => indices.for_each_idx(|idx| {
+                    if m[idx] == 0 {
+                        emit(f32::NAN);
+                    } else {
+                        let v = s[idx];
+                        emit(if nd == Some(v) { f32::NAN } else { v as f32 });
+                    }
+                }),
+                None => indices.for_each_idx(|idx| {
+                    let v = s[idx];
+                    emit(if nd == Some(v) { f32::NAN } else { v as f32 });
+                }),
+            }
+        }
+        BandData::U64 {
+            data,
+            nodata,
+            valid,
+        } => {
+            let s = &data[..];
+            let nd = *nodata;
+            match valid.as_deref() {
+                Some(m) => indices.for_each_idx(|idx| {
+                    if m[idx] == 0 {
+                        emit(f32::NAN);
+                    } else {
+                        let v = s[idx];
+                        emit(if nd == Some(v) { f32::NAN } else { v as f32 });
+                    }
+                }),
+                None => indices.for_each_idx(|idx| {
+                    let v = s[idx];
+                    emit(if nd == Some(v) { f32::NAN } else { v as f32 });
+                }),
+            }
+        }
+        BandData::ComplexF32Planar { re, im } => {
+            let (re, im) = (&re[..], &im[..]);
+            indices.for_each_idx(|idx| emit(complex_mag_f32(re[idx], im[idx])));
+        }
+        BandData::ComplexF32Interleaved(s) => {
+            let s = &s[..];
+            indices.for_each_idx(|idx| {
+                let base = idx * 2;
+                emit(complex_mag_f32(s[base], s[base + 1]));
+            });
+        }
+        BandData::ComplexF64Planar { re, im } => {
+            let (re, im) = (&re[..], &im[..]);
+            indices.for_each_idx(|idx| emit(complex_mag_f64(re[idx], im[idx]) as f32));
+        }
+        BandData::ComplexF64Interleaved(s) => {
+            let s = &s[..];
+            indices.for_each_idx(|idx| {
+                let base = idx * 2;
+                emit(complex_mag_f64(s[base], s[base + 1]) as f32);
+            });
+        }
+    }
+}
+
+/// Hoist `BandData` variant (and optional `valid`/`nodata` checks) outside `indices` iteration,
+/// yielding each pixel as exact `f64`.
+#[inline(always)]
+fn for_each_f64_from_band(
+    data: &BandData<'_>,
+    indices: impl PixelIndices,
+    mut emit: impl FnMut(f64),
+) {
+    match data {
+        BandData::F64(s) => {
+            let s = &s[..];
+            indices.for_each_idx(|idx| emit(s[idx]));
+        }
+        BandData::F32(s) => {
+            let s = &s[..];
+            indices.for_each_idx(|idx| emit(f64::from(s[idx])));
+        }
+        BandData::U16 { data, nodata } => {
+            let s = &data[..];
+            if let Some(nd) = *nodata {
+                indices.for_each_idx(|idx| {
+                    let v = s[idx];
+                    emit(if v == nd { f64::NAN } else { f64::from(v) });
+                });
+            } else {
+                indices.for_each_idx(|idx| emit(f64::from(s[idx])));
+            }
+        }
+        BandData::U8 { data, nodata } => {
+            let s = &data[..];
+            if let Some(nd) = *nodata {
+                indices.for_each_idx(|idx| {
+                    let v = s[idx];
+                    emit(if v == nd { f64::NAN } else { f64::from(v) });
+                });
+            } else {
+                indices.for_each_idx(|idx| emit(f64::from(s[idx])));
+            }
+        }
+        BandData::RgbU8Channel {
+            rgb,
+            channel,
+            nodata,
+        } => {
+            let rgb = &rgb[..];
+            let ch = usize::from(*channel);
+            if let Some(nd) = *nodata {
+                indices.for_each_idx(|idx| {
+                    let v = rgb[idx * 3 + ch];
+                    emit(if v == nd { f64::NAN } else { f64::from(v) });
+                });
+            } else {
+                indices.for_each_idx(|idx| emit(f64::from(rgb[idx * 3 + ch])));
+            }
+        }
+        BandData::I64 {
+            data,
+            nodata,
+            valid,
+        } => {
+            let s = &data[..];
+            let nd = *nodata;
+            match valid.as_deref() {
+                Some(m) => indices.for_each_idx(|idx| {
+                    if m[idx] == 0 {
+                        emit(f64::NAN);
+                    } else {
+                        let v = s[idx];
+                        emit(if nd == Some(v) { f64::NAN } else { v as f64 });
+                    }
+                }),
+                None => indices.for_each_idx(|idx| {
+                    let v = s[idx];
+                    emit(if nd == Some(v) { f64::NAN } else { v as f64 });
+                }),
+            }
+        }
+        BandData::U64 {
+            data,
+            nodata,
+            valid,
+        } => {
+            let s = &data[..];
+            let nd = *nodata;
+            match valid.as_deref() {
+                Some(m) => indices.for_each_idx(|idx| {
+                    if m[idx] == 0 {
+                        emit(f64::NAN);
+                    } else {
+                        let v = s[idx];
+                        emit(if nd == Some(v) { f64::NAN } else { v as f64 });
+                    }
+                }),
+                None => indices.for_each_idx(|idx| {
+                    let v = s[idx];
+                    emit(if nd == Some(v) { f64::NAN } else { v as f64 });
+                }),
+            }
+        }
+        BandData::ComplexF32Planar { re, im } => {
+            let (re, im) = (&re[..], &im[..]);
+            indices.for_each_idx(|idx| emit(f64::from(complex_mag_f32(re[idx], im[idx]))));
+        }
+        BandData::ComplexF32Interleaved(s) => {
+            let s = &s[..];
+            indices.for_each_idx(|idx| {
+                let base = idx * 2;
+                emit(f64::from(complex_mag_f32(s[base], s[base + 1])));
+            });
+        }
+        BandData::ComplexF64Planar { re, im } => {
+            let (re, im) = (&re[..], &im[..]);
+            indices.for_each_idx(|idx| emit(complex_mag_f64(re[idx], im[idx])));
+        }
+        BandData::ComplexF64Interleaved(s) => {
+            let s = &s[..];
+            indices.for_each_idx(|idx| {
+                let base = idx * 2;
+                emit(complex_mag_f64(s[base], s[base + 1]));
+            });
+        }
+    }
+}
+
+#[inline(always)]
+fn push_f32_value(
+    vals: &mut Vec<f32>,
+    v: f32,
+    nd_ov: Option<f64>,
+    scale_offset: Option<(f32, f32)>,
+) {
+    if v.is_finite() && nd_ov != Some(f64::from(v)) {
+        vals.push(match scale_offset {
+            Some((sc, off)) => v * sc + off,
+            None => v,
+        });
+    }
+}
+
+#[inline(always)]
+fn push_f64_value(
+    vals: &mut Vec<f64>,
+    v: f64,
+    nd_ov: Option<f64>,
+    scale_offset: Option<(f64, f64)>,
+) {
+    if v.is_finite() && nd_ov != Some(v) {
+        vals.push(match scale_offset {
+            Some((sc, off)) => v * sc + off,
+            None => v,
+        });
+    }
+}
+
 impl Acc {
     fn for_sample_type(st: SampleType, capacity_hint: usize) -> Self {
         match st {
@@ -772,35 +1057,36 @@ impl Acc {
         indices: impl PixelIndices,
     ) {
         let nd_ov = params.nodata;
-        let unscale = params.unscale();
+        let scale_offset = params.scale_offset;
         match self {
-            Self::Floats64(vals) => indices.for_each_idx(|idx| {
-                let mut v = data.get_f64(idx);
-                if v.is_finite() && nd_ov != Some(v) {
-                    if unscale {
-                        v = v * params.scale() + params.offset();
-                    }
-                    vals.push(v);
-                }
-            }),
-            Self::HistU8(hist) => indices.for_each_idx(|idx| {
-                push_hist_f32::<CHECK_HIST_ND_OV>(&mut hist[..], 255.0, data.get_f32(idx), nd_ov);
-            }),
-            Self::HistU16(hist) => indices.for_each_idx(|idx| {
-                push_hist_f32::<CHECK_HIST_ND_OV>(&mut hist[..], 65535.0, data.get_f32(idx), nd_ov);
-            }),
-            Self::Floats(vals) => {
-                let sc = params.scale() as f32;
-                let off = params.offset() as f32;
-                indices.for_each_idx(|idx| {
-                    let mut v = data.get_f32(idx);
-                    if v.is_finite() && nd_ov != Some(f64::from(v)) {
-                        if unscale {
-                            v = v * sc + off;
-                        }
+            Self::Floats64(vals) => match (nd_ov, scale_offset) {
+                (None, None) => for_each_f64_from_band(data, indices, |v| {
+                    if v.is_finite() {
                         vals.push(v);
                     }
-                });
+                }),
+                (nd, so) => for_each_f64_from_band(data, indices, |v| {
+                    push_f64_value(vals, v, nd, so);
+                }),
+            },
+            Self::HistU8(hist) => for_each_f32_from_band(data, indices, |v| {
+                push_hist_f32::<CHECK_HIST_ND_OV>(&mut hist[..], 255.0, v, nd_ov);
+            }),
+            Self::HistU16(hist) => for_each_f32_from_band(data, indices, |v| {
+                push_hist_f32::<CHECK_HIST_ND_OV>(&mut hist[..], 65535.0, v, nd_ov);
+            }),
+            Self::Floats(vals) => {
+                let so32 = scale_offset.map(|(s, o)| (s as f32, o as f32));
+                match (nd_ov, so32) {
+                    (None, None) => for_each_f32_from_band(data, indices, |v| {
+                        if v.is_finite() {
+                            vals.push(v);
+                        }
+                    }),
+                    (nd, so) => for_each_f32_from_band(data, indices, |v| {
+                        push_f32_value(vals, v, nd, so);
+                    }),
+                }
             }
         }
     }
@@ -818,6 +1104,11 @@ impl Acc {
             return Ok(());
         }
         validate_tile_rect(data, tw, x_max, y_max)?;
+        let nd_ov = transform.nodata;
+        let so64 = transform.scale_offset;
+        let so32 = so64.map(|(s, o)| (s as f32, o as f32));
+        let contiguous = tw == x_max;
+        let count = y_max * x_max;
         match (self, data) {
             (
                 Self::HistU8(hist),
@@ -867,23 +1158,94 @@ impl Acc {
             }
             (Self::Floats(vals), BandData::F32(slab)) => {
                 let slice = &slab[..];
-                let nd_ov = transform.nodata;
-                if transform.unscale() {
-                    let sc = transform.scale() as f32;
-                    let off = transform.offset() as f32;
-                    for ly in 0..y_max {
-                        for &v in &slice[ly * tw..ly * tw + x_max] {
-                            if v.is_finite() && nd_ov != Some(f64::from(v)) {
-                                vals.push(v * sc + off);
-                            }
-                        }
+                if contiguous {
+                    for &v in &slice[..count] {
+                        push_f32_value(vals, v, nd_ov, so32);
                     }
                 } else {
                     for ly in 0..y_max {
                         for &v in &slice[ly * tw..ly * tw + x_max] {
-                            if v.is_finite() && nd_ov != Some(f64::from(v)) {
-                                vals.push(v);
-                            }
+                            push_f32_value(vals, v, nd_ov, so32);
+                        }
+                    }
+                }
+            }
+            (Self::Floats(vals), BandData::ComplexF32Planar { re, im }) => {
+                let (re, im) = (&re[..], &im[..]);
+                if contiguous {
+                    for (&r, &i) in re[..count].iter().zip(&im[..count]) {
+                        push_f32_value(vals, complex_mag_f32(r, i), nd_ov, so32);
+                    }
+                } else {
+                    for ly in 0..y_max {
+                        let start = ly * tw;
+                        for (&r, &i) in re[start..start + x_max]
+                            .iter()
+                            .zip(&im[start..start + x_max])
+                        {
+                            push_f32_value(vals, complex_mag_f32(r, i), nd_ov, so32);
+                        }
+                    }
+                }
+            }
+            (Self::Floats(vals), BandData::ComplexF32Interleaved(slab)) => {
+                let slice = &slab[..];
+                if contiguous {
+                    for &[r, i] in slice[..count * 2].as_chunks::<2>().0 {
+                        push_f32_value(vals, complex_mag_f32(r, i), nd_ov, so32);
+                    }
+                } else {
+                    for ly in 0..y_max {
+                        let start = ly * tw * 2;
+                        for &[r, i] in slice[start..start + x_max * 2].as_chunks::<2>().0 {
+                            push_f32_value(vals, complex_mag_f32(r, i), nd_ov, so32);
+                        }
+                    }
+                }
+            }
+            (Self::Floats64(vals), BandData::F64(slab)) => {
+                let slice = &slab[..];
+                if contiguous {
+                    for &v in &slice[..count] {
+                        push_f64_value(vals, v, nd_ov, so64);
+                    }
+                } else {
+                    for ly in 0..y_max {
+                        for &v in &slice[ly * tw..ly * tw + x_max] {
+                            push_f64_value(vals, v, nd_ov, so64);
+                        }
+                    }
+                }
+            }
+            (Self::Floats64(vals), BandData::ComplexF64Planar { re, im }) => {
+                let (re, im) = (&re[..], &im[..]);
+                if contiguous {
+                    for (&r, &i) in re[..count].iter().zip(&im[..count]) {
+                        push_f64_value(vals, complex_mag_f64(r, i), nd_ov, so64);
+                    }
+                } else {
+                    for ly in 0..y_max {
+                        let start = ly * tw;
+                        for (&r, &i) in re[start..start + x_max]
+                            .iter()
+                            .zip(&im[start..start + x_max])
+                        {
+                            push_f64_value(vals, complex_mag_f64(r, i), nd_ov, so64);
+                        }
+                    }
+                }
+            }
+            (Self::Floats64(vals), BandData::ComplexF64Interleaved(slab)) => {
+                let slice = &slab[..];
+                if contiguous {
+                    for &[r, i] in slice[..count * 2].as_chunks::<2>().0 {
+                        push_f64_value(vals, complex_mag_f64(r, i), nd_ov, so64);
+                    }
+                } else {
+                    for ly in 0..y_max {
+                        let start = ly * tw * 2;
+                        for &[r, i] in slice[start..start + x_max * 2].as_chunks::<2>().0 {
+                            push_f64_value(vals, complex_mag_f64(r, i), nd_ov, so64);
                         }
                     }
                 }
@@ -1267,12 +1629,26 @@ impl BandStatsAcc {
 /// assert_eq!(stats.valid_percent, 66.67);
 /// ```
 pub fn dense_stats<T: Sample>(pixels: &[T], opts: &StatsOptions) -> Result<BandStats> {
-    let finite = pixels.iter().map(|&v| v.to_f64()).filter(|v| v.is_finite());
+    opts.histogram.validate()?;
     let acc = if T::IS_F64 {
-        Acc::Floats64(finite.collect())
+        let mut vals = Vec::with_capacity(pixels.len());
+        for &v in pixels {
+            let f = v.to_f64();
+            if f.is_finite() {
+                vals.push(f);
+            }
+        }
+        Acc::Floats64(vals)
     } else {
         // `T` is `f32`, so the round trip through `f64` is exact.
-        Acc::Floats(finite.map(|v| v as f32).collect())
+        let mut vals = Vec::with_capacity(pixels.len());
+        for &v in pixels {
+            let f = v.to_f64() as f32;
+            if f.is_finite() {
+                vals.push(f);
+            }
+        }
+        Acc::Floats(vals)
     };
     BandStatsAcc {
         acc,
@@ -1280,6 +1656,60 @@ pub fn dense_stats<T: Sample>(pixels: &[T], opts: &StatsOptions) -> Result<BandS
         dtype: DtypeRule::Infer,
     }
     .finish(pixels.len(), opts)
+}
+
+/// Unweighted statistics of a typed [`BandData`] buffer without intermediate copying or
+/// pre-materialising complex magnitudes.
+///
+/// Unsigned 8- and 16-bit bands accumulate into exact counting histograms; floating-point,
+/// 64-bit integer, and complex bands accumulate finite values directly (complex samples are
+/// reduced by magnitude `hypot(re, im)`, with non-finite components treated as masked).
+///
+/// Fails when the band's internal layout is malformed (e.g. mismatched planar lengths, odd
+/// interleaved complex length, or out-of-range RGB channel) or the histogram request is invalid.
+///
+/// ```
+/// use exactcover::{BandData, StatsOptions, dense_band_stats};
+/// let band = BandData::complex_f32_planar(&[3.0_f32, f32::NAN][..], &[4.0_f32, 1.0][..]);
+/// let stats = dense_band_stats(&band, &StatsOptions::default()).unwrap();
+/// assert_eq!(stats.mean, Some(5.0));
+/// assert_eq!(stats.valid_percent, 50.0);
+/// ```
+pub fn dense_band_stats(data: &BandData<'_>, opts: &StatsOptions) -> Result<BandStats> {
+    opts.histogram.validate()?;
+    let n = data.len();
+    data.validate_exact_len("band", n)?;
+    let (mut acc, dtype) = match data {
+        BandData::U8 { .. } | BandData::RgbU8Channel { .. } => (
+            Acc::HistU8(zeroed_hist()),
+            DtypeRule::Sample(SampleType::Uint8),
+        ),
+        BandData::U16 { .. } => (
+            Acc::HistU16(zeroed_hist()),
+            DtypeRule::Sample(SampleType::Uint16),
+        ),
+        BandData::F32(_)
+        | BandData::ComplexF32Planar { .. }
+        | BandData::ComplexF32Interleaved(_) => {
+            (Acc::Floats(Vec::with_capacity(n)), DtypeRule::Infer)
+        }
+        BandData::F64(_)
+        | BandData::I64 { .. }
+        | BandData::U64 { .. }
+        | BandData::ComplexF64Planar { .. }
+        | BandData::ComplexF64Interleaved(_) => {
+            (Acc::Floats64(Vec::with_capacity(n)), DtypeRule::Infer)
+        }
+    };
+    if n > 0 {
+        acc.push_tile_unmasked(data, n, n, 1, ValueTransform::IDENTITY)?;
+    }
+    BandStatsAcc {
+        acc,
+        transform: ValueTransform::IDENTITY,
+        dtype,
+    }
+    .finish(n, opts)
 }
 
 /// Pixel sample types accepted by the zonal and dense reducers: `f32` and `f64`.
@@ -1355,15 +1785,15 @@ pub(crate) mod sealed {
         }
         #[inline]
         fn sort_keys(keys: &mut [u64]) {
-            keys.sort_unstable();
+            super::radix_sort_by_u64(keys, |&k| k);
         }
         #[inline]
         fn sort_cov_vals(items: &mut [(u64, f64)]) {
-            items.sort_unstable_by_key(|&(k, _)| k);
+            super::radix_sort_by_u64(items, |&(k, _)| k);
         }
         #[inline]
         fn sort_weighted_vals(items: &mut [(u64, f64, f64)]) {
-            items.sort_unstable_by_key(|&(k, _, _)| k);
+            super::radix_sort_by_u64(items, |&(k, _, _)| k);
         }
     }
 }
@@ -1647,9 +2077,8 @@ impl BandStatsAcc {
             }
         };
         for block in vals.chunks(256) {
-            #[allow(clippy::chunks_exact_to_as_chunks)]
-            let mut chunks = block.chunks_exact(4);
-            for c in &mut chunks {
+            let (chunks, remainder) = block.as_chunks::<4>();
+            for c in chunks {
                 let v0 = f64::from(c[0]);
                 let v1 = f64::from(c[1]);
                 let v2 = f64::from(c[2]);
@@ -1671,7 +2100,7 @@ impl BandStatsAcc {
                 q2 += x2 * x2;
                 q3 += x3 * x3;
             }
-            for &v in chunks.remainder() {
+            for &v in remainder {
                 let vf = f64::from(v);
                 s0 += vf;
                 let x = diff_scaled(vf);
@@ -2079,14 +2508,51 @@ pub(crate) fn sort_f32_radix(data: &mut [f32]) {
     radix_sort_by_u32(data, |&v| f32_to_sortable_u32(v));
 }
 
-/// Sort finite `f64` slices in ascending numerical order using fused-histogram 6-pass
-/// `11 + 11 + 11 + 11 + 10 + 10`-bit LSD radix sort (`O(N)`), skipping uniform passes
-/// (e.g. `f32`-promoted or integer-valued `f64` rasters skip the bottom 2–3 passes).
-pub(crate) fn sort_f64_radix(data: &mut [f64]) {
+/// Fused-histogram LSD radix sort keyed by an order-preserving `u64`: computes all histograms in
+/// one sequential pass, skips uniform passes (e.g. `f32`-promoted or narrow-range `f64`), and uses
+/// `O(N)` sequential-read scatter passes.
+#[inline]
+pub(crate) fn radix_sort_by_u64<T: Copy + Default>(data: &mut [T], key: impl Fn(&T) -> u64) {
     let n = data.len();
     if n < 512 {
-        data.sort_unstable_by(f64::total_cmp);
+        data.sort_unstable_by_key(|x| key(x));
         return;
+    }
+
+    if n > 2_097_152 {
+        let mut c0 = [0usize; 256];
+        let mut c1 = [0usize; 256];
+        let mut c2 = [0usize; 256];
+        let mut c3 = [0usize; 256];
+        let mut c4 = [0usize; 256];
+        let mut c5 = [0usize; 256];
+        let mut c6 = [0usize; 256];
+        let mut c7 = [0usize; 256];
+        for item in data.iter() {
+            let k = key(item);
+            c0[(k & 0xFF) as usize] += 1;
+            c1[((k >> 8) & 0xFF) as usize] += 1;
+            c2[((k >> 16) & 0xFF) as usize] += 1;
+            c3[((k >> 24) & 0xFF) as usize] += 1;
+            c4[((k >> 32) & 0xFF) as usize] += 1;
+            c5[((k >> 40) & 0xFF) as usize] += 1;
+            c6[((k >> 48) & 0xFF) as usize] += 1;
+            c7[(k >> 56) as usize] += 1;
+        }
+        return run_radix_passes(
+            data,
+            key,
+            [
+                (0, 0xFF, &mut c0),
+                (8, 0xFF, &mut c1),
+                (16, 0xFF, &mut c2),
+                (24, 0xFF, &mut c3),
+                (32, 0xFF, &mut c4),
+                (40, 0xFF, &mut c5),
+                (48, 0xFF, &mut c6),
+                (56, 0xFF, &mut c7),
+            ],
+        );
     }
 
     let mut c0 = [0usize; 2048];
@@ -2095,8 +2561,8 @@ pub(crate) fn sort_f64_radix(data: &mut [f64]) {
     let mut c3 = [0usize; 2048];
     let mut c4 = [0usize; 1024];
     let mut c5 = [0usize; 1024];
-    for &v in data.iter() {
-        let k = f64_to_sortable_u64(v);
+    for item in data.iter() {
+        let k = key(item);
         c0[(k & 0x7FF) as usize] += 1;
         c1[((k >> 11) & 0x7FF) as usize] += 1;
         c2[((k >> 22) & 0x7FF) as usize] += 1;
@@ -2107,7 +2573,7 @@ pub(crate) fn sort_f64_radix(data: &mut [f64]) {
 
     run_radix_passes(
         data,
-        |&v| f64_to_sortable_u64(v),
+        key,
         [
             (0, 0x7FF, &mut c0),
             (11, 0x7FF, &mut c1),
@@ -2117,6 +2583,13 @@ pub(crate) fn sort_f64_radix(data: &mut [f64]) {
             (54, 0x3FF, &mut c5),
         ],
     );
+}
+
+/// Sort finite `f64` slices in ascending numerical order using fused-histogram LSD radix sort
+/// (`O(N)`), skipping uniform passes (e.g. `f32`-promoted or integer-valued `f64` rasters skip the
+/// bottom 2–3 passes).
+pub(crate) fn sort_f64_radix(data: &mut [f64]) {
+    radix_sort_by_u64(data, |&v| f64_to_sortable_u64(v));
 }
 
 fn run_radix_passes<T: Copy + Default, const N: usize>(

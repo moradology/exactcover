@@ -73,8 +73,8 @@ pub use self::affine::Affine2D;
 pub use self::band_data::{BandData, SampleType};
 pub use self::band_stats::{
     BandStats, BandStatsAcc, CategoryStat, GeomMeasure, Histogram, HistogramSpec, Sample,
-    StatCount, StatScalar, StatsOptions, TileRegion, ValueTransform, Weighting, dense_stats,
-    weighted_step_stats,
+    StatCount, StatScalar, StatsOptions, TileRegion, ValueTransform, Weighting, dense_band_stats,
+    dense_stats, weighted_step_stats,
 };
 pub use self::burn::{BurnMerge, BurnMode, Burner, LabelData, Labels, ParseBurnMergeError};
 pub use self::coverage::{CellAreas, CellAreasView, Coverage, CoveredAreas, ProjectedMask};
@@ -82,7 +82,7 @@ pub use self::error::{Error, ErrorKind, Result};
 pub use self::grid::{Grid, GridKind, Window};
 pub use self::polygon::{GeomKind, Polygon, PolygonMask, Ring};
 pub use self::reducers::{
-    AreaWeights, Band, CellWeight, CrsMapping, StreamingZonalAcc, ZonalWeights, weighted_stats,
-    zonal_stats,
+    AreaWeights, Band, CellWeight, CrsMapping, StreamingZonalAcc, ZonalWeights,
+    weighted_band_stats, weighted_stats, zonal_band_stats, zonal_stats,
 };
 pub use self::zone::{ZoneFeature, ZoneGeometry, ZoneValue};
