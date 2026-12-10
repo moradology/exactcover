@@ -74,6 +74,20 @@ impl Affine2D {
         if !all.iter().all(|v| v.is_finite()) {
             return None;
         }
+        if self.is_axis_aligned() {
+            // Invert each axis directly: the determinant of a tiny but well-conditioned
+            // diagonal transform underflows the absolute cutoff below.
+            let (a, e) = (1.0 / self.a, 1.0 / self.e);
+            let (c, f) = (-self.c * a, -self.f * e);
+            return [a, c, e, f].iter().all(|v| v.is_finite()).then_some(Self {
+                a,
+                b: 0.0,
+                c,
+                d: 0.0,
+                e,
+                f,
+            });
+        }
         let det = self.a * self.e - self.b * self.d;
         if !det.is_finite() || det.abs() < 1e-30 {
             return None;

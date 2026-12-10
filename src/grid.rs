@@ -259,3 +259,31 @@ mod tests {
         assert_eq!(Window::new(0, 0, usize::MAX, 2).cells(), None);
     }
 }
+
+#[cfg(test)]
+mod grid_constructor_consistency_tests {
+    use super::*;
+
+    #[test]
+    fn new_accepts_the_affine_of_a_tiny_bbox_grid() {
+        let g = Grid::from_bbox([0.0, 0.0, 1e-16, 1e-16], 1, 1, GridKind::Planar).unwrap();
+        let again = Grid::new(g.affine(), 1, 1, GridKind::Planar).unwrap();
+        assert_eq!(again.affine(), g.affine());
+    }
+
+    #[test]
+    fn new_still_rejects_zero_scale() {
+        let zero = Affine2D {
+            a: 0.0,
+            b: 0.0,
+            c: 0.0,
+            d: 0.0,
+            e: -1.0,
+            f: 0.0,
+        };
+        assert!(matches!(
+            Grid::new(zero, 1, 1, GridKind::Planar),
+            Err(Error::SingularTransform)
+        ));
+    }
+}
