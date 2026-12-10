@@ -756,3 +756,39 @@ fn tall_rectangle_first_cell_is_not_erased_by_edge_cutoff() {
     let cov = try_rasterize_exact_coverage(&[sq(0.0, 0.0, 1.0, h)], &[], &[], 0, 0, 1, 1).unwrap();
     assert_eq!(cov, vec![1.0]);
 }
+
+#[test]
+fn planar_parts_mismatched_shifts_and_copies_do_not_panic() {
+    let a = sq(0.0, 0.0, 10.0, 10.0);
+    let b = sq(360.0, 0.0, 370.0, 10.0);
+    // Zero shift at index 2 but only two copies: falls back to projecting.
+    let mut planar = PlanarParts::new(2, None);
+    planar.add(&[360.0, 720.0, 0.0], &[b.clone(), b.clone()], |s| {
+        assert_eq!(s, 0.0);
+        a.clone()
+    });
+    assert_eq!(planar.polys_px.len(), 1);
+    // Empty copies with non-empty shifts.
+    planar.add(&[0.0, 360.0], &[], |_| a.clone());
+    assert_eq!(planar.polys_px.len(), 2);
+}
+
+#[test]
+fn projected_mask_window_max_dim_saturates_on_inverted_window() {
+    let w = ProjectedMaskWindow {
+        polys_px: Vec::new(),
+        planar: PlanarParts::new(1, None),
+        poly_area_px: 0.0,
+        lines_px: Vec::new(),
+        pts_px: Vec::new(),
+        c0: 10,
+        c1: 3,
+        r0: 5,
+        r1: 9,
+        clipped_outside: false,
+    };
+    assert!(w.is_empty());
+    assert_eq!(w.max_dim(), 4);
+    let w2 = ProjectedMaskWindow { r0: 9, r1: 2, ..w };
+    assert_eq!(w2.max_dim(), 0);
+}

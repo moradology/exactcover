@@ -1510,8 +1510,14 @@ impl PlanarParts {
             // (e.g. `[-20, -10]` shifted by `+360` aligns with `[340, 350]` on a `0..360` raster).
             self.polys_px.push(copies[0].clone());
         } else {
-            match shifts.iter().position(|&s| s == 0.0) {
-                Some(i) => self.polys_px.push(copies[i].clone()),
+            // `shifts` and `copies` should be in lockstep; if they are not, a missing copy falls
+            // back to projecting the part unshifted instead of indexing out of bounds.
+            match shifts
+                .iter()
+                .position(|&s| s == 0.0)
+                .and_then(|i| copies.get(i))
+            {
+                Some(copy) => self.polys_px.push(copy.clone()),
                 None => self.polys_px.push(project(0.0)),
             }
         }
