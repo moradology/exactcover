@@ -307,7 +307,7 @@ fn q1_q2_q3_zero_cov_categorical_and_point_line_semantics() {
     );
     let to_lonlat = local_tangent_lonlat(37.95, -123.0, 500_000.0, 4_200_000.0);
     let line_len_m = rasterize_line_geodesic_lengths_m_with(
-        &[vec![(0.0, 0.0), (100.0, 100.0)]],
+        &[vec![[0.0, 0.0], [100.0, 100.0]]],
         0,
         0,
         100,
@@ -360,7 +360,7 @@ fn covered_plane(
     let mask =
         PolygonMask::from_geometry_with(&ZoneGeometry::MultiPolygon(polys), |x, y| Some((x, y)))
             .unwrap();
-    let projected = mask.project(&grid).unwrap();
+    let projected = mask.project(&grid);
     let cells = CellAreas::equal_area(&grid, cell_area_m2.sqrt()).unwrap();
     let covered = projected.integrate_area(&cells).unwrap();
     assert_eq!(covered.window(), grid.window());
@@ -525,8 +525,7 @@ fn exact_coverage_ignores_non_finite_projected_ring_vertices_without_scanline_bl
         [6.0, 6.0],
         [2.0, 6.0],
     ];
-    let ring_px: Vec<(f64, f64)> = ring.iter().map(|&[x, y]| (x, y)).collect();
-    assert!((ring_area_px(&ring_px) - 16.0).abs() < 1e-12);
+    assert!((ring_area_px(&ring) - 16.0).abs() < 1e-12);
     let cov = raster(&[vec![ring]], &[], &[], Window::new(0, 0, 10, 10));
     let sum = cov.sum();
     assert!(
@@ -700,7 +699,7 @@ fn streaming_zonal_acc_and_valid_percent_snapping_edge_cases() {
 
 #[test]
 fn nonfinite_line_cell_edge_propagates_error() {
-    let line = vec![(0.0, 0.5), (2.0, 0.5)];
+    let line = vec![[0.0, 0.5], [2.0, 0.5]];
     let err = rasterize_line_geodesic_lengths_m_with(&[line], 0, 0, 2, 1, |px, py| {
         if (px - 1.0).abs() < 1e-9 {
             (f64::NAN, f64::NAN)

@@ -4,6 +4,7 @@ use crate::clip::sutherland_hodgman_clip_ring;
 use crate::coverage::{AreaModel, COV_EPS, wgs84_authalic_q};
 use crate::error::{Error, Result};
 use crate::geodesic::WGS84_B;
+use crate::polygon::Polygon;
 
 type Pt = [f64; 2];
 
@@ -63,19 +64,25 @@ fn ground_area(ring: &[Pt], to_lonlat: &impl Fn(f64, f64) -> (f64, f64)) -> f64 
 /// Ground area of the polygon interior inside each cell, from polygon-only `coverage` over a
 /// row-major window of `width` columns whose upper-left pixel is `origin`. Full cells reuse
 /// `model`'s area; only partly covered cells are clipped and integrated through `to_lonlat`
-/// (pixel coordinates to `(lon, lat)` degrees). Returns `None` when no cell is partly covered
-/// and `mixed` is unset, so full-cell areas times coverage are already exact.
-pub(crate) fn covered_areas(
+/// (pixel coordinates to `(lon, lat)` degrees).
+///
+/// Returns `(values, has_boundary)` where `values` is `None` when no cell is partly covered and
+/// `mixed` is unset (so full-cell areas times coverage are already exact), and `has_boundary`
+/// reports whether any cell had partial coverage (`COV_EPS < c < 1.0`).
+pub(crate) fn covered_areas<F>(
     model: &AreaModel,
-    polygons: &[Vec<Vec<(f64, f64)>>],
+    polygons: &[Polygon],
     coverage: &[f64],
     origin: [usize; 2],
     width: usize,
     mixed: bool,
-    to_lonlat: &dyn Fn(f64, f64) -> (f64, f64),
-) -> Result<Option<Vec<f64>>> {
+    to_lonlat: F,
+) -> Result<(Option<Vec<f64>>, bool)>
+where
+    F: Fn(f64, f64) -> (f64, f64),
+{
     if coverage.is_empty() {
-        return Ok(Some(Vec::new()));
+        return Ok((Some(Vec::new()), false));
     }
     if width == 0 || !coverage.len().is_multiple_of(width) {
         return Err(Error::invalid("invalid polygon coverage window width"));
@@ -83,7 +90,7 @@ pub(crate) fn covered_areas(
     let partial = |c: f64| c > COV_EPS && c < 1.0;
     let has_boundary = coverage.iter().any(|&c| partial(c));
     if !mixed && !has_boundary {
-        return Ok(None);
+        return Ok((None, false));
     }
     let mut vals: Vec<_> = coverage
         .iter()
@@ -101,13 +108,22 @@ pub(crate) fn covered_areas(
         let bounds = [x, y, x + width, y + coverage.len() / width];
         for poly in polygons {
             for (i, ring) in poly.iter().enumerate() {
-                let ring: Vec<_> = ring
+                let finite_ring: Vec<Pt>;
+                let eff_ring: &[Pt] = if ring
                     .iter()
-                    .filter(|(x, y)| x.is_finite() && y.is_finite())
-                    .map(|&(x, y)| [x, y])
-                    .collect();
+                    .all(|&[rx, ry]| rx.is_finite() && ry.is_finite())
+                {
+                    ring
+                } else {
+                    finite_ring = ring
+                        .iter()
+                        .copied()
+                        .filter(|&[rx, ry]| rx.is_finite() && ry.is_finite())
+                        .collect();
+                    &finite_ring
+                };
                 visit_boundary(
-                    &ring,
+                    eff_ring,
                     bounds,
                     &|x0, y0, x1, y1| {
                         (y0..y1).any(|r| {
@@ -131,7 +147,7 @@ pub(crate) fn covered_areas(
         }
         *area = area.max(0.0);
     }
-    Ok(Some(vals))
+    Ok((Some(vals), has_boundary))
 }
 
 // Partition the window along grid lines, passing only the surviving ring fragments

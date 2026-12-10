@@ -69,6 +69,18 @@ mod reducers;
 pub mod wgs84;
 mod zone;
 
+/// Low-level geometric, segment-traversal, snapping, and quantile primitives shared with
+/// downstream geospatial crates.
+pub mod support {
+    pub use crate::band_stats::{quantile_linear_type7, quantile_linear_type7_f32, quantile_rank};
+    pub use crate::coverage::{
+        COV_EPS, PIXEL_SET_EPS, SegmentBoundary, SmallShifts, SmallShiftsIter,
+        finite_points_bounds, point_lon_shift, ring_lon_shifts_tol, ring_signed_area,
+        snap_near_int, traverse_segment,
+    };
+    pub use crate::reducers::{snap_count, weighted_valid_percent_and_masked};
+}
+
 pub use self::affine::Affine2D;
 pub use self::band_data::{BandData, SampleType};
 pub use self::band_stats::{
@@ -76,8 +88,12 @@ pub use self::band_stats::{
     StatCount, StatScalar, StatsOptions, TileRegion, ValueTransform, Weighting, dense_band_stats,
     dense_stats, weighted_step_stats,
 };
-pub use self::burn::{BurnMerge, BurnMode, Burner, LabelData, Labels, ParseBurnMergeError};
-pub use self::coverage::{CellAreas, CellAreasView, Coverage, CoveredAreas, ProjectedMask};
+pub use self::burn::{
+    BurnMerge, BurnMode, Burner, LabelData, Labels, ParseBurnMergeError, burn_features,
+};
+pub use self::coverage::{
+    COV_EPS, CellAreas, CellAreasView, Coverage, CoveredAreas, PIXEL_SET_EPS, ProjectedMask,
+};
 pub use self::error::{Error, ErrorKind, Result};
 pub use self::grid::{Grid, GridKind, Window};
 pub use self::polygon::{GeomKind, Polygon, PolygonMask, Ring};

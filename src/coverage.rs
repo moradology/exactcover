@@ -59,12 +59,12 @@ pub(crate) fn wgs84_geographic_cell_area_m2(
 }
 
 /// Minimum per-pixel weight to accumulate into weighted sums (`count`, `sum`, `area`, `mean`).
-pub(crate) const COV_EPS: f64 = 1e-12;
+pub const COV_EPS: f64 = 1e-12;
 
 /// Minimum per-pixel weight for pixel-set statistics (`valid_pixels`, `masked_pixels`,
 /// `valid_percent`, `min`, `max`, `unique`, `majority`, `minority`, categorical keys) so
 /// `1e-9..1e-8 px²` CRS round-trip residue on aligned boundaries never admits neighbor pixels.
-pub(crate) const PIXEL_SET_EPS: f64 = 1e-6;
+pub const PIXEL_SET_EPS: f64 = 1e-6;
 
 /// Local WGS84 meridional radius `R_M`, prime-vertical radius `R_N`, and `|cos(phi)|` at `lat_deg`.
 #[inline]
@@ -101,7 +101,7 @@ pub(crate) fn wgs84_lonlat_segment_length_m(lo0: f64, la0: f64, lo1: f64, la1: f
 
 /// Snap values within `1e-6` of an integer onto it.
 #[inline]
-pub(crate) fn snap_near_int(v: f64) -> f64 {
+pub fn snap_near_int(v: f64) -> f64 {
     let r = v.round();
     if (v - r).abs() < 1e-6 { r } else { v }
 }
@@ -538,11 +538,12 @@ impl CellAreas {
 }
 
 /// Ground area (m²) of a polygon's interior inside each cell of a window, already integrated
-/// over the cell's coverage. Produced only by [`ProjectedMask::integrate_area`].
+/// over the cell's coverage. Produced by [`ProjectedMask::integrate_area`] and its variants.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CoveredAreas {
     window: Window,
     values: Vec<f64>,
+    matches_cell_product: bool,
 }
 
 impl CoveredAreas {
@@ -573,14 +574,130 @@ impl CoveredAreas {
     }
 
     /// Total covered area (m²).
+    #[inline]
     pub fn total(&self) -> f64 {
         self.values.iter().sum()
     }
+
+    /// `true` when every cell's covered area equals `coverage * cell_area` (e.g. equal-area grids
+    /// or polygon-only masks with no partially covered boundary cells), so callers do not need to
+    /// rescan the window or store a separate per-cell area plane.
+    #[inline]
+    pub fn matches_cell_product(&self) -> bool {
+        self.matches_cell_product
+    }
 }
 
-pub(crate) fn ring_lon_shifts_tol(ring: &[(f64, f64)], x_span: (f64, f64), eps: f64) -> Vec<f64> {
+/// Up to three antimeridian longitude shifts (`0.0`, `+360.0`, `-360.0`) stored inline on the
+/// stack without heap allocation.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SmallShifts {
+    vals: [f64; 3],
+    len: u8,
+}
+
+impl SmallShifts {
+    /// Single zero shift `[0.0]`.
+    #[inline]
+    pub const fn zero() -> Self {
+        Self {
+            vals: [0.0, 0.0, 0.0],
+            len: 1,
+        }
+    }
+
+    /// Slice view of the active shifts (`1..=3` elements).
+    #[inline]
+    pub fn as_slice(&self) -> &[f64] {
+        &self.vals[..usize::from(self.len)]
+    }
+
+    /// Number of shifts stored (`1..=3`).
+    #[inline]
+    pub const fn len(&self) -> usize {
+        self.len as usize
+    }
+
+    /// Always `false` for outputs of [`ring_lon_shifts_tol`].
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    fn push(&mut self, v: f64) {
+        let idx = usize::from(self.len);
+        if idx < 3 {
+            self.vals[idx] = v;
+            self.len += 1;
+        }
+    }
+}
+
+impl std::ops::Deref for SmallShifts {
+    type Target = [f64];
+
+    #[inline]
+    fn deref(&self) -> &[f64] {
+        self.as_slice()
+    }
+}
+
+impl AsRef<[f64]> for SmallShifts {
+    #[inline]
+    fn as_ref(&self) -> &[f64] {
+        self.as_slice()
+    }
+}
+
+/// By-value iterator over [`SmallShifts`].
+#[derive(Debug, Clone)]
+pub struct SmallShiftsIter {
+    shifts: SmallShifts,
+    idx: u8,
+}
+
+impl Iterator for SmallShiftsIter {
+    type Item = f64;
+
+    #[inline]
+    fn next(&mut self) -> Option<f64> {
+        if self.idx < self.shifts.len {
+            let v = self.shifts.vals[usize::from(self.idx)];
+            self.idx += 1;
+            Some(v)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let rem = usize::from(self.shifts.len - self.idx);
+        (rem, Some(rem))
+    }
+}
+
+impl ExactSizeIterator for SmallShiftsIter {}
+
+impl IntoIterator for SmallShifts {
+    type Item = f64;
+    type IntoIter = SmallShiftsIter;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        SmallShiftsIter {
+            shifts: self,
+            idx: 0,
+        }
+    }
+}
+
+/// Antimeridian longitude shifts (`0°`, `+360°`, `-360°`) at which `ring` overlaps `x_span`
+/// widened by `eps` on each side. Always returns at least one shift (falling back to `[0.0]`).
+pub fn ring_lon_shifts_tol(ring: &[[f64; 2]], x_span: (f64, f64), eps: f64) -> SmallShifts {
     if ring.is_empty() {
-        return vec![0.0];
+        return SmallShifts::zero();
     }
     let (x_lo, x_hi) = if x_span.0 <= x_span.1 {
         x_span
@@ -588,16 +705,19 @@ pub(crate) fn ring_lon_shifts_tol(ring: &[(f64, f64)], x_span: (f64, f64), eps: 
         (x_span.1, x_span.0)
     };
     let (mut r_lo, mut r_hi) = (f64::INFINITY, f64::NEG_INFINITY);
-    for &(lon, _) in ring {
+    for &[lon, _] in ring {
         if lon.is_finite() {
             r_lo = r_lo.min(lon);
             r_hi = r_hi.max(lon);
         }
     }
     if !r_lo.is_finite() {
-        return vec![0.0];
+        return SmallShifts::zero();
     }
-    let mut shifts = Vec::with_capacity(2);
+    let mut shifts = SmallShifts {
+        vals: [0.0; 3],
+        len: 0,
+    };
     for shift in [0.0_f64, 360.0, -360.0] {
         let overlaps = if eps > 0.0 {
             r_hi + shift >= x_lo - eps && r_lo + shift <= x_hi + eps
@@ -615,7 +735,8 @@ pub(crate) fn ring_lon_shifts_tol(ring: &[(f64, f64)], x_span: (f64, f64), eps: 
 }
 
 /// Shift a single point's longitude by `±360°` if needed to land inside `[x_lo, x_hi]`.
-pub(crate) fn point_lon_shift(lon: f64, x_span: (f64, f64)) -> f64 {
+#[inline]
+pub fn point_lon_shift(lon: f64, x_span: (f64, f64)) -> f64 {
     if !lon.is_finite() {
         return lon;
     }
@@ -634,8 +755,8 @@ pub(crate) fn point_lon_shift(lon: f64, x_span: (f64, f64)) -> f64 {
 }
 
 /// Bounding box of the finite points, in `[min_x, min_y, max_x, max_y]` order.
-pub(crate) fn finite_points_bounds<'a>(
-    points: impl IntoIterator<Item = &'a (f64, f64)>,
+pub fn finite_points_bounds<'a>(
+    points: impl IntoIterator<Item = &'a [f64; 2]>,
 ) -> Option<[f64; 4]> {
     let mut b = [
         f64::INFINITY,
@@ -644,7 +765,7 @@ pub(crate) fn finite_points_bounds<'a>(
         f64::NEG_INFINITY,
     ];
     let mut any = false;
-    for &(x, y) in points {
+    for &[x, y] in points {
         if x.is_finite() && y.is_finite() {
             any = true;
             b[0] = b[0].min(x);
@@ -658,16 +779,16 @@ pub(crate) fn finite_points_bounds<'a>(
 
 /// Signed planar shoelace area, implicitly closing the ring. Counterclockwise rings are positive.
 #[inline]
-pub(crate) fn ring_signed_area(ring: &[(f64, f64)]) -> f64 {
+pub fn ring_signed_area(ring: &[[f64; 2]]) -> f64 {
     if ring.len() < 3 {
         return 0.0;
     }
-    let (ox, oy) = ring[0];
+    let [ox, oy] = ring[0];
     0.5 * ring[1..]
         .windows(2)
         .map(|edge| {
-            let (ax, ay) = edge[0];
-            let (bx, by) = edge[1];
+            let [ax, ay] = edge[0];
+            let [bx, by] = edge[1];
             (ax - ox) * (by - oy) - (bx - ox) * (ay - oy)
         })
         .sum::<f64>()
@@ -681,11 +802,11 @@ struct EdgeGridWindow {
     win_h: usize,
 }
 
-/// Traverse one directed edge `(x0, y0) -> (x1, y1)` across the pixel grid `[c0..c1) × [r0..r1)`
+/// Traverse one directed edge `[x0, y0] -> [x1, y1]` across the pixel grid `[c0..c1) × [r0..r1)`
 /// and accumulate exact Green's-theorem per-cell area and scanline run deltas.
 fn accumulate_edge_exact(
-    (x0, y0): (f64, f64),
-    (x1, y1): (f64, f64),
+    [x0, y0]: [f64; 2],
+    [x1, y1]: [f64; 2],
     window: EdgeGridWindow,
     scratch: &mut ZonalScratch,
 ) {
@@ -872,10 +993,10 @@ fn checked_window_cells(
 /// over window `[c0..c0+win_w) × [r0..r0+win_h)`, rejecting windows above
 /// [`MAX_COVERAGE_WINDOW_CELLS`] before allocating. See [`Coverage::rasterize`] for the
 /// semantics.
-pub(crate) fn try_rasterize_exact_coverage(
-    polygons_px: &[Vec<Vec<(f64, f64)>>],
-    lines_px: &[Vec<(f64, f64)>],
-    points_px: &[(f64, f64)],
+pub(crate) fn try_rasterize_exact_coverage<P: AsRef<[Ring]>>(
+    polygons_px: &[P],
+    lines_px: &[Ring],
+    points_px: &[[f64; 2]],
     c0: usize,
     r0: usize,
     win_w: usize,
@@ -895,10 +1016,10 @@ pub(crate) fn try_rasterize_exact_coverage(
 
 /// [`try_rasterize_exact_coverage`] with a caller-chosen cap on `win_w × win_h` cells.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn try_rasterize_exact_coverage_with_limit(
-    polygons_px: &[Vec<Vec<(f64, f64)>>],
-    lines_px: &[Vec<(f64, f64)>],
-    points_px: &[(f64, f64)],
+pub(crate) fn try_rasterize_exact_coverage_with_limit<P: AsRef<[Ring]>>(
+    polygons_px: &[P],
+    lines_px: &[Ring],
+    points_px: &[[f64; 2]],
     c0: usize,
     r0: usize,
     win_w: usize,
@@ -925,7 +1046,7 @@ pub(crate) fn try_rasterize_exact_coverage_with_limit(
 }
 
 /// Whether `poly` has at least one ring that can contribute coverage.
-fn polygon_has_area(poly: &[Vec<(f64, f64)>]) -> bool {
+fn polygon_has_area(poly: &[Ring]) -> bool {
     poly.iter().any(|ring| ring.len() >= 3)
 }
 
@@ -951,8 +1072,8 @@ const THREADED_SCAN_MIN_CELLS: usize = 65_536;
 const THREADED_SCAN_MIN_ROWS: usize = 16;
 
 /// Accumulate exact polygon coverage into `cov` (length `win_w * win_h`, already validated).
-fn rasterize_polygons_into(
-    polygons_px: &[Vec<Vec<(f64, f64)>>],
+fn rasterize_polygons_into<P: AsRef<[Ring]>>(
+    polygons_px: &[P],
     c0: usize,
     r0: usize,
     win_w: usize,
@@ -960,7 +1081,10 @@ fn rasterize_polygons_into(
     cov: &mut [f64],
 ) {
     // Skip the two scratch planes entirely when no polygon can contribute coverage.
-    if !polygons_px.iter().any(|poly| polygon_has_area(poly)) {
+    if !polygons_px
+        .iter()
+        .any(|poly| polygon_has_area(poly.as_ref()))
+    {
         return;
     }
     let n_px = cov.len();
@@ -975,6 +1099,7 @@ fn rasterize_polygons_into(
         st.run_delta.resize(n_delta, 0.0);
 
         for poly in polygons_px {
+            let poly = poly.as_ref();
             if !polygon_has_area(poly) {
                 continue;
             }
@@ -988,15 +1113,15 @@ fn rasterize_polygons_into(
                 // Filter out non-finite projected vertices (e.g. poles/far-antimeridian vertices
                 // outside a projected CRS domain) so the ring remains closed instead of leaking
                 // unmatched `run_delta` across scanlines. Zero-alloc on the all-finite hot path.
-                let finite_ring: Vec<(f64, f64)>;
-                let eff_ring: &[(f64, f64)] =
-                    if ring.iter().all(|&(x, y)| x.is_finite() && y.is_finite()) {
+                let finite_ring: Vec<[f64; 2]>;
+                let eff_ring: &[[f64; 2]] =
+                    if ring.iter().all(|&[x, y]| x.is_finite() && y.is_finite()) {
                         ring
                     } else {
                         finite_ring = ring
                             .iter()
                             .copied()
-                            .filter(|&(x, y)| x.is_finite() && y.is_finite())
+                            .filter(|&[x, y]| x.is_finite() && y.is_finite())
                             .collect();
                         if finite_ring.len() < 3 {
                             continue;
@@ -1079,7 +1204,7 @@ fn rasterize_polygons_into(
 /// burned without one huge coverage plane. `visit(tc0, tr0, tw, th, cov)` receives each tile's
 /// origin, size and coverage. Results are identical to a single whole-window rasterization.
 pub(crate) fn for_each_polygon_coverage_tile(
-    polygons_px: &[Vec<Vec<(f64, f64)>>],
+    polygons_px: &[Polygon],
     (c0, r0, win_w, win_h): (usize, usize, usize, usize),
     max_tile_cells: usize,
     mut visit: impl FnMut(usize, usize, usize, usize, &[f64]),
@@ -1117,8 +1242,8 @@ pub(crate) fn for_each_polygon_coverage_tile(
 /// present line coverage is capped at `1.0` and points set their pixel to `1.0`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn rasterize_lines_and_points_into(
-    lines_px: &[Vec<(f64, f64)>],
-    points_px: &[(f64, f64)],
+    lines_px: &[Ring],
+    points_px: &[[f64; 2]],
     has_polygons: bool,
     c0: usize,
     r0: usize,
@@ -1136,7 +1261,7 @@ pub(crate) fn rasterize_lines_and_points_into(
     let r0_i = r0 as i64;
 
     for_each_clipped_line_cell_segment(lines_px, c0, r0, win_w, win_h, |idx, a, b| {
-        let length = (b.0 - a.0).hypot(b.1 - a.1);
+        let length = (b[0] - a[0]).hypot(b[1] - a[1]);
         cov[idx] += length;
         if has_polygons {
             cov[idx] = cov[idx].min(1.0);
@@ -1152,7 +1277,7 @@ pub(crate) fn rasterize_lines_and_points_into(
     let c_max_f = (c0_i + win_w as i64) as f64;
     let r_max_f = (r0_i + win_h as i64) as f64;
     const EDGE_EPS: f64 = 1e-9;
-    for &(px, py) in points_px {
+    for &[px, py] in points_px {
         if px.is_finite() && py.is_finite() {
             if px < c_min_f - EDGE_EPS
                 || px > c_max_f + EDGE_EPS
@@ -1175,16 +1300,16 @@ pub(crate) fn rasterize_lines_and_points_into(
 
 /// Visit the positive-length spans of a polyline with their window-local cell indices.
 fn for_each_clipped_line_cell_segment(
-    lines_px: &[Vec<(f64, f64)>],
+    lines_px: &[Ring],
     c0: usize,
     r0: usize,
     win_w: usize,
     win_h: usize,
-    mut visit: impl FnMut(usize, (f64, f64), (f64, f64)),
+    mut visit: impl FnMut(usize, [f64; 2], [f64; 2]),
 ) {
     for line in lines_px {
         for seg in line.windows(2) {
-            visit_segment_cells(
+            traverse_segment(
                 (c0..c0 + win_w, r0..r0 + win_h),
                 seg[0],
                 seg[1],
@@ -1204,7 +1329,7 @@ fn for_each_clipped_line_cell_segment(
 /// [`Error::WindowTooLarge`] / [`Error::InvalidInput`] (before allocating) for a window that
 /// [`try_rasterize_exact_coverage`] would reject.
 pub(crate) fn rasterize_line_geodesic_lengths_m_with<F>(
-    lines_px: &[Vec<(f64, f64)>],
+    lines_px: &[Ring],
     c0: usize,
     r0: usize,
     win_w: usize,
@@ -1226,7 +1351,7 @@ where
         r0,
         win_w,
         win_h,
-        |idx, (ax, ay), (bx, by)| {
+        |idx, [ax, ay], [bx, by]| {
             if err.is_some() {
                 return;
             }
@@ -1247,7 +1372,7 @@ where
 /// Per-cell planar segment lengths (grid units) over `[c0..c0+win_w) × [r0..r0+win_h)`, each
 /// clipped pixel-space span mapped through `p2c`.
 pub(crate) fn rasterize_line_planar_lengths(
-    lines_px: &[Vec<(f64, f64)>],
+    lines_px: &[Ring],
     p2c: &Affine2D,
     (c0, r0, win_w, win_h): (usize, usize, usize, usize),
 ) -> Result<Vec<f64>> {
@@ -1257,26 +1382,26 @@ pub(crate) fn rasterize_line_planar_lengths(
         return Ok(len);
     }
     for_each_clipped_line_cell_segment(lines_px, c0, r0, win_w, win_h, |idx, a, b| {
-        let (ax, ay) = p2c.forward(a.0, a.1);
-        let (bx, by) = p2c.forward(b.0, b.1);
+        let (ax, ay) = p2c.forward(a[0], a[1]);
+        let (bx, by) = p2c.forward(b[0], b[1]);
         len[idx] += (bx - ax).hypot(by - ay);
     });
     Ok(len)
 }
 
 /// Exact shoelace area (in squared native pixels) of a single polygon ring.
-pub(crate) fn ring_area_px(ring: &[(f64, f64)]) -> f64 {
+pub(crate) fn ring_area_px(ring: &[[f64; 2]]) -> f64 {
     if ring.len() < 3 {
         return 0.0;
     }
-    let finite: Vec<(f64, f64)>;
-    let eff: &[(f64, f64)] = if ring.iter().all(|&(x, y)| x.is_finite() && y.is_finite()) {
+    let finite: Vec<[f64; 2]>;
+    let eff: &[[f64; 2]] = if ring.iter().all(|&[x, y]| x.is_finite() && y.is_finite()) {
         ring
     } else {
         finite = ring
             .iter()
             .copied()
-            .filter(|&(x, y)| x.is_finite() && y.is_finite())
+            .filter(|&[x, y]| x.is_finite() && y.is_finite())
             .collect();
         if finite.len() < 3 {
             return 0.0;
@@ -1293,7 +1418,7 @@ const UNION_AREA_MAX_CELLS: f64 = 4_194_304.0;
 // The extent of a multipart union can dwarf the admitted statistics window.
 // Keep each secondary burn at or below 32K cells (at most 1 MiB of raster planes),
 // visiting pixels in the same row-major order as a single full-extent burn.
-fn sum_union_coverage(polys: &[Vec<Vec<(f64, f64)>>], width: usize, height: usize) -> f64 {
+fn sum_union_coverage(polys: &[Polygon], width: usize, height: usize) -> f64 {
     const MAX_CELLS: usize = 32 * 1024;
     let cols = width.clamp(1, MAX_CELLS);
     let rows = MAX_CELLS / cols;
@@ -1339,7 +1464,7 @@ fn sum_union_coverage(polys: &[Vec<Vec<(f64, f64)>>], width: usize, height: usiz
 /// eight turns. Overlaps that only partly cover a pixel are measured at that clamped-coverage precision.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn polygon_union_area_px(
-    planar_polys_px: &[Vec<Vec<(f64, f64)>>],
+    planar_polys_px: &[Polygon],
     parts_area_px: f64,
     lon_period_px: Option<f64>,
     window_cov: Option<&[f64]>,
@@ -1444,13 +1569,13 @@ pub(crate) fn polygon_union_area_px(
                 }
                 ((w / k).ceil() as usize, (h / k).ceil() as usize, k, k)
             };
-            let mut scaled: Vec<Vec<Vec<(f64, f64)>>> = Vec::new();
+            let mut scaled: Vec<Polygon> = Vec::new();
             for poly in planar_polys_px {
                 // Each turn offset n at which the part reaches the window `[ox, ox + w)`.
                 let (lo, hi) = poly.first().map_or((0.0, 0.0), |outer| {
                     outer
                         .iter()
-                        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &(x, _)| {
+                        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &[x, _]| {
                             (lo.min(x), hi.max(x))
                         })
                 });
@@ -1468,7 +1593,7 @@ pub(crate) fn polygon_union_area_px(
                         poly.iter()
                             .map(|ring| {
                                 ring.iter()
-                                    .map(|&(x, y)| ((x - dx) / sx, (y - oy) / sy))
+                                    .map(|&[x, y]| [(x - dx) / sx, (y - oy) / sy])
                                     .collect()
                             })
                             .collect(),
@@ -1483,7 +1608,7 @@ pub(crate) fn polygon_union_area_px(
 
 /// Total unclipped area (in squared native pixels) of a polygon / MultiPolygon in pixel
 /// coordinates, including any portion extending outside the raster extent.
-pub(crate) fn polygon_total_area_px(polys_px: &[Vec<Vec<(f64, f64)>>]) -> f64 {
+pub(crate) fn polygon_total_area_px(polys_px: &[Polygon]) -> f64 {
     let mut total = 0.0_f64;
     for poly in polys_px {
         if let Some(outer) = poly.first() {
@@ -1498,7 +1623,7 @@ pub(crate) fn polygon_total_area_px(polys_px: &[Vec<Vec<(f64, f64)>>]) -> f64 {
 }
 
 /// A polygon's rings in pixel coordinates.
-pub(crate) type PolygonPx = Vec<Vec<(f64, f64)>>;
+pub(crate) type PolygonPx = Polygon;
 
 /// One unshifted copy of each polygon part, collected while a projection loop pushes every
 /// antimeridian-shifted copy of each part into its own list. Only multi-part geometries need it
@@ -1508,7 +1633,7 @@ pub(crate) struct PlanarParts {
     multi: bool,
     shifted: bool,
     /// One unshifted pixel-space copy per polygon part (empty for single-part geometries).
-    pub(crate) polys_px: Vec<Vec<Vec<(f64, f64)>>>,
+    pub(crate) polys_px: Vec<Polygon>,
     /// The grid's [`Grid::lon_period_px`], passed on to [`polygon_union_area_px`].
     pub(crate) lon_period_px: Option<f64>,
 }
@@ -1561,12 +1686,12 @@ impl PlanarParts {
 #[derive(Debug, Clone)]
 pub struct ProjectedMask {
     /// Pixel-space polygons, including antimeridian-shifted copies.
-    polys_px: Vec<Vec<Vec<(f64, f64)>>>,
+    polys_px: Vec<Polygon>,
     planar: PlanarParts,
     /// Exact total area of the polygon parts in squared pixels (one copy per part).
     poly_area_px: f64,
-    lines_px: Vec<Vec<(f64, f64)>>,
-    pts_px: Vec<(f64, f64)>,
+    lines_px: Vec<Ring>,
+    pts_px: Vec<[f64; 2]>,
     window: Option<Window>,
     clipped_outside: bool,
     kind: Option<GeomKind>,
@@ -1603,6 +1728,12 @@ impl ProjectedMask {
     /// counted once. Zero for masks without polygons.
     pub fn area_px(&self) -> f64 {
         self.union_area_px(None)
+    }
+
+    /// Like [`Self::area_px`], reusing a precomputed polygon-only [`Coverage`] when it covers the
+    /// whole geometry without antimeridian duplication (avoiding a secondary rasterization pass).
+    pub fn union_area_px_for(&self, poly_cov: &Coverage) -> f64 {
+        self.union_area_px(Some(poly_cov))
     }
 
     /// Union area; `poly_cov` is polygon-only coverage over any window, used when it holds the
@@ -1679,15 +1810,35 @@ impl ProjectedMask {
     /// [`CellAreas::geographic`] (grid coordinates are degrees) and [`CellAreas::equal_area`]
     /// (area is proportional to coverage); for other cell areas use
     /// [`Self::integrate_area_with`].
+    ///
+    /// If you already computed a polygon [`Coverage`], prefer [`Self::integrate_area_for`] to
+    /// avoid rasterizing the polygon a second time.
     pub fn integrate_area(&self, cells: &CellAreas) -> Result<CoveredAreas> {
+        if matches!(cells.source, AreaSource::Mapped) {
+            return Err(Error::invalid(
+                "cell areas built from a caller mapping need `integrate_area_with`",
+            ));
+        }
+        cells.check_window(self.window.unwrap_or_default())?;
         let poly_cov = self.polygon_coverage(Coverage::DEFAULT_MAX_CELLS)?;
+        self.integrate_area_for(cells, &poly_cov)
+    }
+
+    /// Like [`Self::integrate_area`], reusing a precomputed polygon [`Coverage`] instead of
+    /// rasterizing the polygon again.
+    pub fn integrate_area_for(
+        &self,
+        cells: &CellAreas,
+        poly_cov: &Coverage,
+    ) -> Result<CoveredAreas> {
         let t = self.grid.affine();
-        let values = match cells.source {
+        let has_non_polygons = !self.lines_px.is_empty() || !self.pts_px.is_empty();
+        let (values, has_boundary) = match cells.source {
             AreaSource::Geographic => {
-                self.covered_values(cells, &poly_cov, true, true, &|x, y| t.forward(x, y))?
+                self.covered_values(cells, poly_cov, true, true, |x, y| t.forward(x, y))?
             }
             AreaSource::EqualArea => {
-                self.covered_values(cells, &poly_cov, true, false, &|_, _| (f64::NAN, f64::NAN))?
+                self.covered_values(cells, poly_cov, true, false, |_, _| (f64::NAN, f64::NAN))?
             }
             AreaSource::Mapped => {
                 return Err(Error::invalid(
@@ -1698,53 +1849,77 @@ impl ProjectedMask {
         Ok(CoveredAreas {
             window: poly_cov.window,
             values: values.unwrap_or_default(),
+            matches_cell_product: !has_non_polygons && !has_boundary,
         })
     }
 
     /// [`Self::integrate_area`] measuring partly covered cells through `to_lonlat`, which maps
     /// grid coordinates to `(lon, lat)` degrees.
+    ///
+    /// If you already computed a polygon [`Coverage`], prefer [`Self::integrate_area_for_with`]
+    /// to avoid rasterizing the polygon a second time.
     pub fn integrate_area_with(
         &self,
         cells: &CellAreas,
         to_lonlat: impl Fn(f64, f64) -> (f64, f64),
     ) -> Result<CoveredAreas> {
+        cells.check_window(self.window.unwrap_or_default())?;
         let poly_cov = self.polygon_coverage(Coverage::DEFAULT_MAX_CELLS)?;
+        self.integrate_area_for_with(cells, &poly_cov, to_lonlat)
+    }
+
+    /// Like [`Self::integrate_area_with`], reusing a precomputed polygon [`Coverage`] instead of
+    /// rasterizing the polygon again.
+    pub fn integrate_area_for_with(
+        &self,
+        cells: &CellAreas,
+        poly_cov: &Coverage,
+        to_lonlat: impl Fn(f64, f64) -> (f64, f64),
+    ) -> Result<CoveredAreas> {
         let t = self.grid.affine();
-        let values = self.covered_values(cells, &poly_cov, true, true, &|x, y| {
+        let has_non_polygons = !self.lines_px.is_empty() || !self.pts_px.is_empty();
+        let (values, has_boundary) = self.covered_values(cells, poly_cov, true, true, |x, y| {
             let (gx, gy) = t.forward(x, y);
             to_lonlat(gx, gy)
         })?;
         Ok(CoveredAreas {
             window: poly_cov.window,
             values: values.unwrap_or_default(),
+            matches_cell_product: !has_non_polygons && !has_boundary,
         })
     }
 
-    /// Covered ground areas from polygon-only coverage. Returns `None` (full-cell areas suffice)
-    /// unless `force`, mixed geometry, or partly covered cells require them. `exact` clips
-    /// partly covered cells through `px_to_lonlat`; otherwise they take `coverage * area`.
-    pub(crate) fn covered_values(
+    /// Covered ground areas from polygon-only coverage. Returns `(None, false)` (full-cell areas
+    /// suffice) unless `force`, mixed geometry, or partly covered cells require them. `exact`
+    /// clips partly covered cells through `px_to_lonlat`; otherwise they take `coverage * area`.
+    pub(crate) fn covered_values<F>(
         &self,
         cells: &CellAreas,
         poly_cov: &Coverage,
         force: bool,
         exact: bool,
-        px_to_lonlat: &dyn Fn(f64, f64) -> (f64, f64),
-    ) -> Result<Option<Vec<f64>>> {
+        px_to_lonlat: F,
+    ) -> Result<(Option<Vec<f64>>, bool)>
+    where
+        F: Fn(f64, f64) -> (f64, f64),
+    {
         cells.check_window(poly_cov.window)?;
         let w = poly_cov.window;
         let mixed = force || !self.lines_px.is_empty() || !self.pts_px.is_empty();
         if !exact {
             // Equal-area cells: covered area is exactly coverage times cell area. It only needs
-            // materializing when lines or points will be added to the coverage.
-            return Ok(mixed.then(|| {
-                poly_cov
-                    .values
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &c)| c * cells.model().area_at(i % w.width, i / w.width))
-                    .collect()
-            }));
+            // materializing when lines or points will be added to the coverage (or forced).
+            return Ok((
+                mixed.then(|| {
+                    poly_cov
+                        .values
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &c)| c * cells.model().area_at(i % w.width, i / w.width))
+                        .collect()
+                }),
+                false,
+            ));
         }
         crate::polygon_area::covered_areas(
             cells.model(),
@@ -1882,6 +2057,29 @@ impl Coverage {
         Self::rasterize_with_limit(polygons, lines, points, window, Self::DEFAULT_MAX_CELLS)
     }
 
+    /// Convenience wrapper around [`Self::rasterize`] for a single polygon (`[outer_ring, hole1, ...]`).
+    ///
+    /// ```
+    /// use exactcover::{Coverage, Window};
+    /// let ring = vec![[0.5, 1.0], [2.5, 1.0], [2.5, 3.0], [0.5, 3.0]];
+    /// let cov = Coverage::rasterize_polygon(&[ring], Window::new(0, 0, 4, 4)).unwrap();
+    /// assert_eq!(cov.at(0, 1), 0.5);
+    /// assert_eq!(cov.sum(), 4.0);
+    /// ```
+    pub fn rasterize_polygon(rings: &[Ring], window: Window) -> Result<Self> {
+        let values = try_rasterize_exact_coverage_with_limit(
+            &[rings],
+            &[],
+            &[],
+            window.col0,
+            window.row0,
+            window.width,
+            window.height,
+            Self::DEFAULT_MAX_CELLS,
+        )?;
+        Ok(Self { window, values })
+    }
+
     /// [`Self::rasterize`] with a caller-chosen cap on the window's cell count.
     pub fn rasterize_with_limit(
         polygons: &[Polygon],
@@ -1890,25 +2088,10 @@ impl Coverage {
         window: Window,
         max_cells: usize,
     ) -> Result<Self> {
-        // Validate the window before converting any geometry.
-        checked_window_cells(
-            window.col0,
-            window.row0,
-            window.width,
-            window.height,
-            max_cells,
-        )?;
-        let path = |r: &Ring| -> Vec<(f64, f64)> { r.iter().map(|&[x, y]| (x, y)).collect() };
-        let polys: Vec<Vec<Vec<(f64, f64)>>> = polygons
-            .iter()
-            .map(|p| p.iter().map(path).collect())
-            .collect();
-        let lines: Vec<Vec<(f64, f64)>> = lines.iter().map(path).collect();
-        let points: Vec<(f64, f64)> = points.iter().map(|&[x, y]| (x, y)).collect();
         let values = try_rasterize_exact_coverage_with_limit(
-            &polys,
-            &lines,
-            &points,
+            polygons,
+            lines,
+            points,
             window.col0,
             window.row0,
             window.width,
@@ -1948,38 +2131,53 @@ impl Coverage {
     }
 
     /// Sum of all values.
+    #[inline]
     pub fn sum(&self) -> f64 {
         self.values.iter().sum()
     }
 }
 
-/// Optional source-to-grid coordinate transform; `None` return marks an unprojectable vertex.
-pub(crate) type GridFn<'a> = &'a dyn Fn(f64, f64) -> Option<(f64, f64)>;
+/// Default function-pointer type used when [`GridProjector`] has no source-to-grid transform.
+pub(crate) type IdentityGridFn = fn(f64, f64) -> Option<(f64, f64)>;
 
-/// Optional [`GridFn`].
-pub(crate) type ToGrid<'a> = Option<GridFn<'a>>;
-
-type Pt = (f64, f64);
+type Pt = [f64; 2];
 
 /// Shared source-to-pixel projector unifying mask projection, all-touched masks, burning, and
 /// zonal statistics. Source coordinates optionally pass through a caller-supplied transform
 /// into the grid's coordinate system, then through the inverse affine into pixel space.
 #[derive(Clone, Copy)]
-pub(crate) struct GridProjector<'a> {
+pub(crate) struct GridProjector<F = IdentityGridFn> {
     crs_to_pixel: Affine2D,
-    to_grid: ToGrid<'a>,
+    to_grid: Option<F>,
     lon_span: Option<(f64, f64)>,
     lon_span_eps: f64,
     pub(crate) width: usize,
     pub(crate) height: usize,
 }
 
-impl<'a> GridProjector<'a> {
-    pub(crate) fn new(grid: &Grid, to_grid: ToGrid<'a>) -> Self {
+impl GridProjector<IdentityGridFn> {
+    pub(crate) fn identity(grid: &Grid) -> Self {
         let (width, height) = grid.dims();
         Self {
             crs_to_pixel: grid.inverse(),
-            to_grid,
+            to_grid: None,
+            lon_span: grid.lon_span(),
+            lon_span_eps: grid.lon_span_eps(),
+            width,
+            height,
+        }
+    }
+}
+
+impl<F> GridProjector<F>
+where
+    F: Fn(f64, f64) -> Option<(f64, f64)>,
+{
+    pub(crate) fn with_transform(grid: &Grid, to_grid: F) -> Self {
+        let (width, height) = grid.dims();
+        Self {
+            crs_to_pixel: grid.inverse(),
+            to_grid: Some(to_grid),
             lon_span: grid.lon_span(),
             lon_span_eps: grid.lon_span_eps(),
             width,
@@ -1993,33 +2191,34 @@ impl<'a> GridProjector<'a> {
         self.to_grid.is_some()
     }
 
-    /// Map grid-CRS `(x, y)` to pixel `(col, row)`.
+    /// Map grid-CRS `(x, y)` to pixel `[col, row]`.
     #[inline]
-    pub(crate) fn target_to_pixel(&self, x: f64, y: f64) -> (f64, f64) {
-        self.crs_to_pixel.forward(x, y)
+    pub(crate) fn target_to_pixel(&self, x: f64, y: f64) -> Pt {
+        let (c, r) = self.crs_to_pixel.forward(x, y);
+        [c, r]
     }
 
     /// Source coordinate to grid-CRS coordinate; `None` if the transform fails or is non-finite.
     #[inline]
     fn map_to_target(&self, x: f64, y: f64) -> Option<Pt> {
-        let (tx, ty) = match self.to_grid {
+        let (tx, ty) = match &self.to_grid {
             Some(f) => f(x, y)?,
             None => (x, y),
         };
-        (tx.is_finite() && ty.is_finite()).then_some((tx, ty))
+        (tx.is_finite() && ty.is_finite()).then_some([tx, ty])
     }
 
     /// Antimeridian shifts for a ring or line given in **grid** coordinates.
     #[inline]
-    pub(crate) fn lon_shifts(&self, target_coords: &[Pt]) -> Vec<f64> {
+    pub(crate) fn lon_shifts(&self, target_coords: &[Pt]) -> SmallShifts {
         self.lon_span
             .map(|span| ring_lon_shifts_tol(target_coords, span, self.lon_span_eps))
-            .unwrap_or_else(|| vec![0.0])
+            .unwrap_or_else(SmallShifts::zero)
     }
 
     /// Project one point to pixel space, wrapping its longitude into the grid span when geographic.
     pub(crate) fn point_to_pixel(&self, x: f64, y: f64) -> Option<Pt> {
-        let (tx, ty) = self.map_to_target(x, y)?;
+        let [tx, ty] = self.map_to_target(x, y)?;
         let tx = self.lon_span.map_or(tx, |span| point_lon_shift(tx, span));
         Some(self.target_to_pixel(tx, ty))
     }
@@ -2031,9 +2230,9 @@ impl<'a> GridProjector<'a> {
     pub(crate) fn densify_target(&self, path: &[[f64; 2]], closed: bool) -> Vec<Pt> {
         let verts: Vec<(Pt, Pt)> = path
             .iter()
-            .filter_map(|&[x, y]| self.map_to_target(x, y).map(|t| ((x, y), t)))
+            .filter_map(|&[x, y]| self.map_to_target(x, y).map(|t| ([x, y], t)))
             .collect();
-        let Some(f) = self.to_grid else {
+        let Some(ref f) = self.to_grid else {
             return verts.into_iter().map(|(_, t)| t).collect();
         };
         let Some(&(first_src, first_t)) = verts.first() else {
@@ -2055,17 +2254,18 @@ impl<'a> GridProjector<'a> {
         (a, ta): (Pt, Pt),
         (b, tb): (Pt, Pt),
         depth: u32,
-        f: &dyn Fn(f64, f64) -> Option<Pt>,
+        f: &F,
         out: &mut Vec<Pt>,
     ) {
-        let m = (a.0.midpoint(b.0), a.1.midpoint(b.1));
-        if let Some(tm) = f(m.0, m.1).filter(|t| t.0.is_finite() && t.1.is_finite()) {
-            let pa = self.target_to_pixel(ta.0, ta.1);
-            let pb = self.target_to_pixel(tb.0, tb.1);
-            let pm = self.target_to_pixel(tm.0, tm.1);
-            let (dx, dy) = (pb.0 - pa.0, pb.1 - pa.1);
+        let m = [a[0].midpoint(b[0]), a[1].midpoint(b[1])];
+        if let Some((tmx, tmy)) = f(m[0], m[1]).filter(|t| t.0.is_finite() && t.1.is_finite()) {
+            let tm = [tmx, tmy];
+            let pa = self.target_to_pixel(ta[0], ta[1]);
+            let pb = self.target_to_pixel(tb[0], tb[1]);
+            let pm = self.target_to_pixel(tm[0], tm[1]);
+            let (dx, dy) = (pb[0] - pa[0], pb[1] - pa[1]);
             let length = dx.hypot(dy);
-            let (x, y) = (pm.0 - pa.0, pm.1 - pa.1);
+            let (x, y) = (pm[0] - pa[0], pm[1] - pa[1]);
             let error = if length > 0.0 {
                 let (ux, uy) = (dx / length, dy / length);
                 let along = (x * ux + y * uy).clamp(0.0, length);
@@ -2088,12 +2288,12 @@ impl<'a> GridProjector<'a> {
     pub(crate) fn project_to_pixels(&self, target_path: &[Pt], shift: f64, snap: bool) -> Vec<Pt> {
         target_path
             .iter()
-            .map(|&(x, y)| {
-                let (c, r) = self.target_to_pixel(x + shift, y);
+            .map(|&[x, y]| {
+                let [c, r] = self.target_to_pixel(x + shift, y);
                 if snap {
-                    (snap_near_int(c), snap_near_int(r))
+                    [snap_near_int(c), snap_near_int(r)]
                 } else {
-                    (c, r)
+                    [c, r]
                 }
             })
             .collect()
@@ -2159,7 +2359,7 @@ impl<F: FnMut(usize, usize)> TouchedRasterizer<F> {
         }
     }
 
-    pub(crate) fn polygons(&mut self, polys_px: &[Vec<Vec<(f64, f64)>>]) {
+    pub(crate) fn polygons(&mut self, polys_px: &[Polygon]) {
         if polys_px.is_empty() {
             return;
         }
@@ -2200,8 +2400,8 @@ impl<F: FnMut(usize, usize)> TouchedRasterizer<F> {
     }
 
     #[inline]
-    pub(crate) fn segment(&mut self, from: (f64, f64), to: (f64, f64)) {
-        visit_segment_cells(
+    pub(crate) fn segment(&mut self, from: [f64; 2], to: [f64; 2]) {
+        traverse_segment(
             (0..self.window.width, 0..self.window.height),
             from,
             to,
@@ -2211,14 +2411,14 @@ impl<F: FnMut(usize, usize)> TouchedRasterizer<F> {
     }
 
     #[inline]
-    pub(crate) fn line(&mut self, line_px: &[(f64, f64)]) {
+    pub(crate) fn line(&mut self, line_px: &[[f64; 2]]) {
         for seg in line_px.windows(2) {
             self.segment(seg[0], seg[1]);
         }
     }
 
     #[inline]
-    pub(crate) fn point(&mut self, (fx, fy): (f64, f64)) -> bool {
+    pub(crate) fn point(&mut self, [fx, fy]: [f64; 2]) -> bool {
         let w = self.window.width;
         let h = self.window.height;
         match self.policy {
@@ -2336,12 +2536,12 @@ pub(crate) fn collect_shifted_polygon_rings(
     shifts: &[f64],
     ring_count: usize,
     require_positive_area: bool,
-    out: &mut Vec<Vec<Vec<(f64, f64)>>>,
-    mut on_ring: impl FnMut(&[(f64, f64)]),
-    mut project_ring: impl FnMut(usize, f64) -> Vec<(f64, f64)>,
+    out: &mut Vec<Polygon>,
+    mut on_ring: impl FnMut(&[[f64; 2]]),
+    mut project_ring: impl FnMut(usize, f64) -> Ring,
 ) {
     for &shift in shifts {
-        let mut rings_px: Vec<Vec<(f64, f64)>> = Vec::with_capacity(ring_count);
+        let mut rings_px: Polygon = Vec::with_capacity(ring_count);
         let mut outer_ok = true;
         for ring_idx in 0..ring_count {
             let rpx = project_ring(ring_idx, shift);
@@ -2362,12 +2562,58 @@ pub(crate) fn collect_shifted_polygon_rings(
         }
     }
 }
+
+fn pack_bool_mask_to_u32(bools: &[bool]) -> (Vec<u32>, usize) {
+    let n = bools.len();
+    let n_words = n.div_ceil(32);
+    let mut words = vec![0u32; n_words];
+    let pack_chunk = |word_start: usize, dst: &mut [u32]| -> usize {
+        let mut covered = 0usize;
+        for (i, w_out) in dst.iter_mut().enumerate() {
+            let base = (word_start + i) * 32;
+            let end = (base + 32).min(n);
+            let mut acc = 0u32;
+            for (bit, &b) in bools[base..end].iter().enumerate() {
+                if b {
+                    acc |= 1u32 << bit;
+                }
+            }
+            *w_out = acc;
+            covered += acc.count_ones() as usize;
+        }
+        covered
+    };
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    let covered = if n_words >= 4096 {
+        let threads = std::thread::available_parallelism()
+            .map(|p| p.get().clamp(2, 8))
+            .unwrap_or(4);
+        let words_per = n_words.div_ceil(threads);
+        std::thread::scope(|s| {
+            let handles: Vec<_> = words
+                .chunks_mut(words_per)
+                .enumerate()
+                .map(|(ci, chunk)| {
+                    let w0 = ci * words_per;
+                    s.spawn(move || pack_chunk(w0, chunk))
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap_or(0)).sum()
+        })
+    } else {
+        pack_chunk(0, &mut words)
+    };
+    #[cfg(not(all(feature = "parallel", not(target_arch = "wasm32"))))]
+    let covered = pack_chunk(0, &mut words);
+    (words, covered)
+}
+
 impl PolygonMask {
     /// Project onto `grid`, whose coordinate system the mask's coordinates are already in. On a
     /// geographic grid, rings and lines crossing the antimeridian are replicated at `±360°`
     /// shifts (see [`Grid`]).
-    pub fn project(&self, grid: &Grid) -> Result<ProjectedMask> {
-        Ok(self.project_impl(grid, None))
+    pub fn project(&self, grid: &Grid) -> ProjectedMask {
+        self.project_impl(grid, GridProjector::identity(grid))
     }
 
     /// [`Self::project`] with a mask-to-grid coordinate transform. Straight mask edges are
@@ -2377,12 +2623,14 @@ impl PolygonMask {
         &self,
         grid: &Grid,
         to_grid: impl Fn(f64, f64) -> Option<(f64, f64)>,
-    ) -> Result<ProjectedMask> {
-        Ok(self.project_impl(grid, Some(&to_grid)))
+    ) -> ProjectedMask {
+        self.project_impl(grid, GridProjector::with_transform(grid, to_grid))
     }
 
-    fn project_impl(&self, grid: &Grid, to_grid: ToGrid<'_>) -> ProjectedMask {
-        let proj = GridProjector::new(grid, to_grid);
+    fn project_impl<F>(&self, grid: &Grid, proj: GridProjector<F>) -> ProjectedMask
+    where
+        F: Fn(f64, f64) -> Option<(f64, f64)>,
+    {
         let mut bounds = PixelBoundsAcc::default();
 
         let polygons = self.polygons();
@@ -2397,19 +2645,19 @@ impl PolygonMask {
             let shifts = targets
                 .first()
                 .map(|outer| proj.lon_shifts(outer))
-                .unwrap_or_else(|| vec![0.0]);
-            let project_poly = |shift: f64| -> Vec<Vec<Pt>> {
+                .unwrap_or_else(SmallShifts::zero);
+            let project_poly = |shift: f64| -> Polygon {
                 targets
                     .iter()
                     .map(|t| proj.project_to_pixels(t, shift, true))
                     .collect()
             };
-            let copies: Vec<(f64, Vec<Vec<Pt>>)> = shifts
+            let copies: Vec<(f64, Polygon)> = shifts
                 .iter()
                 .map(|&shift| (shift, project_poly(shift)))
                 .collect();
             for (_, copy) in &copies {
-                for &(c, r) in copy.iter().flatten() {
+                for &[c, r] in copy.iter().flatten() {
                     bounds.include_pt(c, r);
                 }
             }
@@ -2423,7 +2671,7 @@ impl PolygonMask {
         let mut lines_px = Vec::with_capacity(self.lines().len());
         for line in self.lines() {
             for lp in proj.project_shifted(line, false) {
-                for &(c, r) in &lp {
+                for &[c, r] in &lp {
                     bounds.include_cell_pt(c, r);
                 }
                 lines_px.push(lp);
@@ -2432,10 +2680,10 @@ impl PolygonMask {
 
         let mut pts_px = Vec::with_capacity(self.points().len());
         for &[x, y] in self.points() {
-            if let Some((c, r)) = proj.point_to_pixel(x, y)
+            if let Some([c, r]) = proj.point_to_pixel(x, y)
                 && bounds.include_padded(c, r, 1.0)
             {
-                pts_px.push((c, r));
+                pts_px.push([c, r]);
             }
         }
 
@@ -2464,7 +2712,7 @@ impl PolygonMask {
     /// Mask coordinates are taken to already be in the grid's coordinate system. Fails with
     /// [`Error::WindowTooLarge`] when the grid has more than `2^32` pixels.
     pub fn rasterize_all_touched(&self, grid: &Grid) -> Result<Vec<bool>> {
-        self.touched_impl(grid, None)
+        self.touched_impl(grid, GridProjector::identity(grid))
     }
 
     /// [`Self::rasterize_all_touched`] with a mask-to-grid coordinate transform; edges are
@@ -2474,10 +2722,13 @@ impl PolygonMask {
         grid: &Grid,
         to_grid: impl Fn(f64, f64) -> Option<(f64, f64)>,
     ) -> Result<Vec<bool>> {
-        self.touched_impl(grid, Some(&to_grid))
+        self.touched_impl(grid, GridProjector::with_transform(grid, to_grid))
     }
 
-    fn touched_impl(&self, grid: &Grid, to_grid: ToGrid<'_>) -> Result<Vec<bool>> {
+    fn touched_impl<F>(&self, grid: &Grid, proj: GridProjector<F>) -> Result<Vec<bool>>
+    where
+        F: Fn(f64, f64) -> Option<(f64, f64)>,
+    {
         let (w, h) = grid.dims();
         let too_large = || Error::WindowTooLarge {
             width: w,
@@ -2489,21 +2740,20 @@ impl PolygonMask {
             return Err(too_large());
         }
         let mut mask = vec![false; n];
-        let proj = GridProjector::new(grid, to_grid);
         let mut rast =
             TouchedRasterizer::new(RasterWindow::full(w, h), TouchedPolicy::Mask, |col, row| {
                 mask[row * w + col] = true
             });
 
         if !self.polygons().is_empty() {
-            let mut polys_px: Vec<Vec<Vec<Pt>>> = Vec::with_capacity(self.polygons().len());
+            let mut polys_px: Vec<Polygon> = Vec::with_capacity(self.polygons().len());
             for poly in self.polygons() {
                 let targets: Vec<Vec<Pt>> =
                     poly.iter().map(|r| proj.densify_target(r, true)).collect();
                 let shifts = targets
                     .first()
                     .map(|outer| proj.lon_shifts(outer))
-                    .unwrap_or_else(|| vec![0.0]);
+                    .unwrap_or_else(SmallShifts::zero);
                 collect_shifted_polygon_rings(
                     &shifts,
                     targets.len(),
@@ -2513,7 +2763,7 @@ impl PolygonMask {
                     |ring_idx, shift| {
                         proj.project_to_pixels(&targets[ring_idx], shift, true)
                             .into_iter()
-                            .filter(|&(x, y)| x.is_finite() && y.is_finite())
+                            .filter(|&[x, y]| x.is_finite() && y.is_finite())
                             .collect()
                     },
                 );
@@ -2542,57 +2792,28 @@ impl PolygonMask {
     /// word `i / 32` is row-major pixel `i`), with the number of touched pixels.
     pub fn rasterize_all_touched_bits(&self, grid: &Grid) -> Result<(Vec<u32>, usize)> {
         let bools = self.rasterize_all_touched(grid)?;
-        let n = bools.len();
-        let n_words = n.div_ceil(32);
-        let mut words = vec![0u32; n_words];
-        let pack_chunk = |word_start: usize, dst: &mut [u32]| -> usize {
-            let mut covered = 0usize;
-            for (i, w_out) in dst.iter_mut().enumerate() {
-                let base = (word_start + i) * 32;
-                let end = (base + 32).min(n);
-                let mut acc = 0u32;
-                for (bit, &b) in bools[base..end].iter().enumerate() {
-                    if b {
-                        acc |= 1u32 << bit;
-                    }
-                }
-                *w_out = acc;
-                covered += acc.count_ones() as usize;
-            }
-            covered
-        };
-        #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-        let covered = if n_words >= 4096 {
-            let threads = std::thread::available_parallelism()
-                .map(|p| p.get().clamp(2, 8))
-                .unwrap_or(4);
-            let words_per = n_words.div_ceil(threads);
-            std::thread::scope(|s| {
-                let handles: Vec<_> = words
-                    .chunks_mut(words_per)
-                    .enumerate()
-                    .map(|(ci, chunk)| {
-                        let w0 = ci * words_per;
-                        s.spawn(move || pack_chunk(w0, chunk))
-                    })
-                    .collect();
-                handles.into_iter().map(|h| h.join().unwrap_or(0)).sum()
-            })
-        } else {
-            pack_chunk(0, &mut words)
-        };
-        #[cfg(not(all(feature = "parallel", not(target_arch = "wasm32"))))]
-        let covered = pack_chunk(0, &mut words);
-        Ok((words, covered))
+        Ok(pack_bool_mask_to_u32(&bools))
+    }
+
+    /// [`Self::rasterize_all_touched_with`] packed into a 1-bit-per-pixel `Vec<u32>` (bit `i % 32`
+    /// of word `i / 32` is row-major pixel `i`), with the number of touched pixels.
+    pub fn rasterize_all_touched_bits_with(
+        &self,
+        grid: &Grid,
+        to_grid: impl Fn(f64, f64) -> Option<(f64, f64)>,
+    ) -> Result<(Vec<u32>, usize)> {
+        let bools = self.rasterize_all_touched_with(grid, to_grid)?;
+        Ok(pack_bool_mask_to_u32(&bools))
     }
 }
-/// Which cells own contacts at grid boundaries during a segment traversal.
+
+/// Which cells own contacts at grid boundaries during [`traverse_segment`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SegmentBoundary {
+pub enum SegmentBoundary {
     /// Emit only positive-length spans. Grid-aligned spans belong to their floor cell.
     PositiveLength,
-    /// Also emit the floor cells of both clipped endpoints. The zonal burner assigns
-    /// contacts along the outer right and bottom boundaries to the last column and row.
+    /// Also emit the floor cells of both clipped endpoints. Contacts along the outer right and
+    /// bottom boundaries are assigned to the last column and row.
     FloorEndpoints,
 }
 
@@ -2617,25 +2838,28 @@ fn clip_axis(
     true
 }
 
-/// Walk a segment through the given column and row ranges in input order.
-/// The callback receives absolute pixel indices and entry and exit points in the
-/// input pixel coordinate system. A point-only contact has equal entry and exit.
+/// Walk a pixel-space segment `from -> to` through the given `(cols, rows)` ranges in input order.
+///
+/// The callback receives `(col, row, entry, exit)` with absolute pixel indices and entry/exit
+/// coordinates in the input pixel coordinate system. A point-only contact has `entry == exit`.
 /// Empty windows, non-finite coordinates and segments outside the window emit nothing.
-pub(crate) fn visit_segment_cells(
+pub fn traverse_segment(
     (cols, rows): (Range<usize>, Range<usize>),
-    mut from: (f64, f64),
-    mut to: (f64, f64),
+    mut from: [f64; 2],
+    mut to: [f64; 2],
     boundary: SegmentBoundary,
-    mut emit: impl FnMut(usize, usize, (f64, f64), (f64, f64)),
+    mut emit: impl FnMut(usize, usize, [f64; 2], [f64; 2]),
 ) {
     if cols.is_empty()
         || rows.is_empty()
-        || ![from.0, from.1, to.0, to.1].into_iter().all(f64::is_finite)
+        || ![from[0], from[1], to[0], to[1]]
+            .into_iter()
+            .all(f64::is_finite)
     {
         return;
     }
-    let increasing_x = from.0 <= to.0;
-    let descending = increasing_x != (from.1 <= to.1);
+    let increasing_x = from[0] <= to[0];
+    let descending = increasing_x != (from[1] <= to[1]);
 
     // Keep the same line equation for clipping and for grid crossings. Deriving a
     // new slope from rounded clip points can move an exact corner into a side cell.
@@ -2644,11 +2868,11 @@ pub(crate) fn visit_segment_cells(
         let magnitude = a.abs().max(b.abs()).max(1.0);
         f64::from_bits(magnitude.to_bits() & f64::INFINITY.to_bits())
     };
-    let sx = axis_scale(from.0, to.0);
-    let sy = axis_scale(from.1, to.1);
-    let dx = to.0 / sx - from.0 / sx;
-    let dy = to.1 / sy - from.1 / sy;
-    let near = if from.0.abs().max(from.1.abs()) <= to.0.abs().max(to.1.abs()) {
+    let sx = axis_scale(from[0], to[0]);
+    let sy = axis_scale(from[1], to[1]);
+    let dx = to[0] / sx - from[0] / sx;
+    let dy = to[1] / sy - from[1] / sy;
+    let near = if from[0].abs().max(from[1].abs()) <= to[0].abs().max(to[1].abs()) {
         from
     } else {
         to
@@ -2662,32 +2886,27 @@ pub(crate) fn visit_segment_cells(
             0.0
         }
     };
-    let x0 = origin(near.0, &cols) / sx;
-    let y0 = origin(near.1, &rows) / sy;
+    let x0 = origin(near[0], &cols) / sx;
+    let y0 = origin(near[1], &rows) / sy;
     // Compensate the rounded product when testing which side of an exact corner we cross.
     let cross = |x: f64, y: f64| {
         let product = dy * x;
         dx.mul_add(y, -product) - dy.mul_add(x, -product)
     };
-    let offset = cross(near.0 / sx - x0, near.1 / sy - y0);
+    let offset = cross(near[0] / sx - x0, near[1] / sy - y0);
     let y_at = |x| (y0 + dy.mul_add(x / sx - x0, offset) / dx) * sy;
     let x_at = |y| (x0 + dx.mul_add(y / sy - y0, -offset) / dy) * sx;
 
-    if !clip_axis(
-        &cols,
-        (&mut from.0, &mut from.1),
-        (&mut to.0, &mut to.1),
-        y_at,
-    ) || !clip_axis(
-        &rows,
-        (&mut from.1, &mut from.0),
-        (&mut to.1, &mut to.0),
-        x_at,
-    ) {
+    let ([mut fx, mut fy], [mut tx, mut ty]) = (from, to);
+    if !clip_axis(&cols, (&mut fx, &mut fy), (&mut tx, &mut ty), y_at)
+        || !clip_axis(&rows, (&mut fy, &mut fx), (&mut ty, &mut tx), x_at)
+    {
         return;
     }
+    from = [fx, fy];
+    to = [tx, ty];
 
-    let cell = |(x, y): (f64, f64)| {
+    let cell = |[x, y]: [f64; 2]| {
         let (col, row) = (x as usize, y as usize);
         if boundary == SegmentBoundary::FloorEndpoints {
             (col.min(cols.end - 1), row.min(rows.end - 1))
@@ -2713,16 +2932,16 @@ pub(crate) fn visit_segment_cells(
             let side = if descending { -side } else { side };
             (side >= 0.0, side <= 0.0)
         };
-        let exit = if done || (step_x && x == to.0) || (step_y && y == to.1) {
+        let exit = if done || (step_x && x == to[0]) || (step_y && y == to[1]) {
             to
-        } else if (step_x && x == from.0) || (step_y && y == from.1) {
+        } else if (step_x && x == from[0]) || (step_y && y == from[1]) {
             from
         } else if step_x && step_y {
-            (x, y)
+            [x, y]
         } else if step_x {
-            (x, y_at(x))
+            [x, y_at(x)]
         } else {
-            (x_at(y), y)
+            [x_at(y), y]
         };
         let owns_contact = match boundary {
             SegmentBoundary::PositiveLength => false,

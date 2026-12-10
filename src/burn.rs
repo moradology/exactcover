@@ -3,16 +3,17 @@
 //! Burns [`ZoneFeature`] geometries onto a [`Grid`]. Features are assumed to already be in the
 //! grid's coordinate system; use [`Burner::reproject`] to supply a source-to-grid transform.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::num::NonZeroUsize;
 
 use crate::coverage::{
-    GridProjector, MAX_COVERAGE_WINDOW_CELLS, PixelBoundsAcc, RasterWindow, TouchedPolicy,
-    TouchedRasterizer, collect_shifted_polygon_rings, for_each_polygon_coverage_tile,
+    GridProjector, IdentityGridFn, MAX_COVERAGE_WINDOW_CELLS, PixelBoundsAcc, RasterWindow,
+    TouchedPolicy, TouchedRasterizer, collect_shifted_polygon_rings,
+    for_each_polygon_coverage_tile,
 };
 use crate::error::{Error, Result};
 use crate::grid::Grid;
-use crate::polygon::flatten_geometry;
+use crate::polygon::{Polygon, Ring, flatten_geometry};
 use crate::zone::{ZoneFeature, ZoneGeometry, ZoneValue};
 
 /// Overlap resolution rule when multiple features cover the same pixel in discrete burn modes.
@@ -298,15 +299,15 @@ enum DiscreteLabel<'a> {
 /// let labels = burner.finish().unwrap();
 /// assert_eq!(labels.data, LabelData::I32(vec![1, 1, 1, 1]));
 /// ```
-pub struct Burner<'a> {
+pub struct Burner<'a, F = IdentityGridFn> {
     grid: &'a Grid,
-    projector: GridProjector<'a>,
+    projector: GridProjector<F>,
     mode_name: &'static str,
     state: BurnState<'a>,
     max_bytes: usize,
 }
 
-impl std::fmt::Debug for Burner<'_> {
+impl<F> std::fmt::Debug for Burner<'_, F> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Burner")
             .field("grid", self.grid)
@@ -379,7 +380,7 @@ impl<'a> Burner<'a> {
         };
         let burner = Self {
             grid,
-            projector: GridProjector::new(grid, None),
+            projector: GridProjector::identity(grid),
             mode_name,
             state,
             max_bytes: Self::DEFAULT_MAX_BYTES,
@@ -387,8 +388,13 @@ impl<'a> Burner<'a> {
         burner.required_bytes()?;
         Ok(burner)
     }
+}
 
-    /// Builder: cap the label buffer at `n` bytes (default [`Self::DEFAULT_MAX_BYTES`]). The cap
+impl<'a, F> Burner<'a, F>
+where
+    F: Fn(f64, f64) -> Option<(f64, f64)>,
+{
+    /// Builder: cap the label buffer at `n` bytes (default [`Burner::DEFAULT_MAX_BYTES`]). The cap
     /// is checked when the buffer is allocated, on the first [`Self::push`] or [`Self::finish`].
     #[must_use]
     pub fn max_bytes(mut self, n: usize) -> Self {
@@ -400,9 +406,17 @@ impl<'a> Burner<'a> {
     /// coordinates. Straight source edges are adaptively densified so their curved images are
     /// honoured; vertices for which `to_grid` returns `None` are dropped.
     #[must_use]
-    pub fn reproject(mut self, to_grid: &'a dyn Fn(f64, f64) -> Option<(f64, f64)>) -> Self {
-        self.projector = GridProjector::new(self.grid, Some(to_grid));
-        self
+    pub fn reproject<G>(self, to_grid: G) -> Burner<'a, G>
+    where
+        G: Fn(f64, f64) -> Option<(f64, f64)>,
+    {
+        Burner {
+            grid: self.grid,
+            projector: GridProjector::with_transform(self.grid, to_grid),
+            mode_name: self.mode_name,
+            state: self.state,
+            max_bytes: self.max_bytes,
+        }
     }
 
     fn pixels(&self) -> Result<usize> {
@@ -474,13 +488,22 @@ impl<'a> Burner<'a> {
     /// Burn one feature. Null geometries and features whose label attribute is missing or null
     /// are skipped.
     pub fn push(&mut self, feature: &ZoneFeature) -> Result<()> {
+        self.push_geometry(&feature.geometry, &feature.properties)
+    }
+
+    /// Burn one geometry with borrowed properties, avoiding constructing or cloning a
+    /// [`ZoneFeature`].
+    pub fn push_geometry(
+        &mut self,
+        geometry: &ZoneGeometry,
+        props: &BTreeMap<String, ZoneValue>,
+    ) -> Result<()> {
         self.ensure_allocated()?;
-        if matches!(feature.geometry, ZoneGeometry::Null) {
+        if matches!(geometry, ZoneGeometry::Null) {
             return Ok(());
         }
         let (width, height) = (self.projector.width, self.projector.height);
         let proj = &self.projector;
-        let props = &feature.properties;
         match &mut self.state {
             BurnState::Discrete {
                 label,
@@ -500,7 +523,7 @@ impl<'a> Burner<'a> {
                         None => return Ok(()),
                     },
                 };
-                let Some(projected) = prepare(proj, &feature.geometry, None)? else {
+                let Some(projected) = prepare(proj, geometry, None)? else {
                     return Ok(());
                 };
                 if let Some(window) = projected.window(width, height) {
@@ -516,7 +539,7 @@ impl<'a> Burner<'a> {
                 bits: Some(merge),
                 ..
             } => {
-                let Some(projected) = prepare(proj, &feature.geometry, None)? else {
+                let Some(projected) = prepare(proj, geometry, None)? else {
                     return Ok(());
                 };
                 // One id per non-empty feature, shared across its parts.
@@ -545,8 +568,7 @@ impl<'a> Burner<'a> {
                         }
                     }
                 };
-                let Some(projected) = prepare(proj, &feature.geometry, Some(self.mode_name))?
-                else {
+                let Some(projected) = prepare(proj, geometry, Some(self.mode_name))? else {
                     return Ok(());
                 };
                 let Some(window) = projected.window(width, height) else {
@@ -602,13 +624,29 @@ impl<'a> Burner<'a> {
     }
 }
 
+/// Convenience one-shot helper: burn `features` onto `grid` with `mode`.
+pub fn burn_features<'a>(
+    grid: &Grid,
+    features: impl IntoIterator<Item = &'a ZoneFeature>,
+    mode: BurnMode<'_>,
+) -> Result<Labels> {
+    let mut burner = Burner::new(grid, mode)?;
+    for feature in features {
+        burner.push(feature)?;
+    }
+    burner.finish()
+}
+
 /// Flatten, validate and project one feature geometry; `None` when it has no parts.
 /// `polygons_only` names a mode that rejects features without polygons.
-fn prepare(
-    proj: &GridProjector<'_>,
+fn prepare<F>(
+    proj: &GridProjector<F>,
     geometry: &ZoneGeometry,
     polygons_only: Option<&'static str>,
-) -> Result<Option<ProjectedFeature>> {
+) -> Result<Option<ProjectedFeature>>
+where
+    F: Fn(f64, f64) -> Option<(f64, f64)>,
+{
     let leaves = flatten_geometry(geometry)?;
     if leaves.is_empty() {
         return Ok(None);
@@ -627,7 +665,10 @@ fn prepare(
     Ok(Some(project_leaves(proj, &leaves)))
 }
 
-fn project_leaves(proj: &GridProjector<'_>, leaves: &[&ZoneGeometry]) -> ProjectedFeature {
+fn project_leaves<F>(proj: &GridProjector<F>, leaves: &[&ZoneGeometry]) -> ProjectedFeature
+where
+    F: Fn(f64, f64) -> Option<(f64, f64)>,
+{
     let mut out = ProjectedFeature::default();
     for g in leaves {
         match g {
@@ -655,8 +696,11 @@ fn project_leaves(proj: &GridProjector<'_>, leaves: &[&ZoneGeometry]) -> Project
     out
 }
 
-fn project_polygon(proj: &GridProjector<'_>, rings: &[Vec<[f64; 2]>], out: &mut ProjectedFeature) {
-    let mut targets: Vec<Vec<(f64, f64)>> = Vec::with_capacity(rings.len());
+fn project_polygon<F>(proj: &GridProjector<F>, rings: &[Vec<[f64; 2]>], out: &mut ProjectedFeature)
+where
+    F: Fn(f64, f64) -> Option<(f64, f64)>,
+{
+    let mut targets: Vec<Ring> = Vec::with_capacity(rings.len());
     for (ring_idx, ring) in rings.iter().enumerate() {
         let t = proj.densify_target(ring, true);
         if t.len() < 3 {
@@ -678,20 +722,23 @@ fn project_polygon(proj: &GridProjector<'_>, rings: &[Vec<[f64; 2]>], out: &mut 
         true,
         &mut out.polys_px,
         |rpx| {
-            for &(px, py) in rpx {
+            for &[px, py] in rpx {
                 out.bounds.include_pt(px, py);
             }
         },
         |ring_idx, shift| {
             proj.project_to_pixels(&targets[ring_idx], shift, snap)
                 .into_iter()
-                .filter(|&(px, py)| px.is_finite() && py.is_finite())
+                .filter(|&[px, py]| px.is_finite() && py.is_finite())
                 .collect()
         },
     );
 }
 
-fn project_line(proj: &GridProjector<'_>, pts: &[[f64; 2]], out: &mut ProjectedFeature) {
+fn project_line<F>(proj: &GridProjector<F>, pts: &[[f64; 2]], out: &mut ProjectedFeature)
+where
+    F: Fn(f64, f64) -> Option<(f64, f64)>,
+{
     if pts.len() < 2 {
         return;
     }
@@ -701,13 +748,13 @@ fn project_line(proj: &GridProjector<'_>, pts: &[[f64; 2]], out: &mut ProjectedF
     }
     let snap = proj.has_transform();
     for shift in proj.lon_shifts(&t) {
-        let line: Vec<(f64, f64)> = proj
+        let line: Ring = proj
             .project_to_pixels(&t, shift, snap)
             .into_iter()
-            .filter(|&(px, py)| px.is_finite() && py.is_finite())
+            .filter(|&[px, py]| px.is_finite() && py.is_finite())
             .collect();
         if line.len() >= 2 {
-            for &(px, py) in &line {
+            for &[px, py] in &line {
                 out.include_cell_pt(px, py);
             }
             out.lines_px.push(line);
@@ -715,21 +762,24 @@ fn project_line(proj: &GridProjector<'_>, pts: &[[f64; 2]], out: &mut ProjectedF
     }
 }
 
-fn project_point(proj: &GridProjector<'_>, [x, y]: [f64; 2], out: &mut ProjectedFeature) {
-    if let Some((px, py)) = proj.point_to_pixel(x, y)
+fn project_point<F>(proj: &GridProjector<F>, [x, y]: [f64; 2], out: &mut ProjectedFeature)
+where
+    F: Fn(f64, f64) -> Option<(f64, f64)>,
+{
+    if let Some([px, py]) = proj.point_to_pixel(x, y)
         && px.is_finite()
         && py.is_finite()
     {
         out.include_cell_pt(px, py);
-        out.pts_px.push((px, py));
+        out.pts_px.push([px, py]);
     }
 }
 
 #[derive(Default)]
 struct ProjectedFeature {
-    polys_px: Vec<Vec<Vec<(f64, f64)>>>,
-    lines_px: Vec<Vec<(f64, f64)>>,
-    pts_px: Vec<(f64, f64)>,
+    polys_px: Vec<Polygon>,
+    lines_px: Vec<Ring>,
+    pts_px: Vec<[f64; 2]>,
     bounds: PixelBoundsAcc,
 }
 
@@ -774,7 +824,7 @@ fn rasterize_discrete(
             let mut p_min_r = f64::INFINITY;
             let mut p_max_r = f64::NEG_INFINITY;
             if let Some(outer) = poly.first() {
-                for &(_, py) in outer {
+                for &[_, py] in outer {
                     p_min_r = p_min_r.min(py);
                     p_max_r = p_max_r.max(py);
                 }
@@ -793,8 +843,8 @@ fn rasterize_discrete(
                         continue;
                     }
                     for i in 0..n {
-                        let (x0, y0) = ring[i];
-                        let (x1, y1) = ring[(i + 1) % n];
+                        let [x0, y0] = ring[i];
+                        let [x1, y1] = ring[(i + 1) % n];
                         if (y0 <= y && y1 > y) || (y1 <= y && y0 > y) {
                             let t = (y - y0) / (y1 - y0);
                             xs.push(x0 + t * (x1 - x0));

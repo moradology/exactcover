@@ -2199,7 +2199,8 @@ impl BandStatsAcc {
 /// reaches `quantile_fraction * n`. An even count's median is the lower middle value.
 ///
 /// See [`quantile_linear_type7`] for the full table of quantile rules used in this crate.
-pub(crate) fn quantile_rank(n: usize, quantile_fraction: f64) -> usize {
+#[inline]
+pub fn quantile_rank(n: usize, quantile_fraction: f64) -> usize {
     let target = quantile_fraction * n as f64;
     (target.ceil() as usize)
         .saturating_sub(1)
@@ -2220,8 +2221,7 @@ pub(crate) fn quantile_rank(n: usize, quantile_fraction: f64) -> usize {
 ///
 /// `quantile_linear_type7(&[1.0, 2.0, 3.0, 4.0], 0.5) == 2.5`.
 #[inline]
-#[cfg(test)]
-pub(crate) fn quantile_linear_type7<T: Copy + Into<f64>>(sorted: &[T], p: f64) -> f64 {
+pub fn quantile_linear_type7<T: Copy + Into<f64>>(sorted: &[T], p: f64) -> f64 {
     let n = sorted.len();
     if n == 0 {
         return f64::NAN;
@@ -2250,8 +2250,7 @@ pub(crate) fn quantile_linear_type7<T: Copy + Into<f64>>(sorted: &[T], p: f64) -
 
 /// `f32` wrapper for [`quantile_linear_type7`], promoting endpoints to `f64` before interpolating.
 #[inline]
-#[cfg(test)]
-pub(crate) fn quantile_linear_type7_f32(sorted: &[f32], p: f64) -> f64 {
+pub fn quantile_linear_type7_f32(sorted: &[f32], p: f64) -> f64 {
     quantile_linear_type7(sorted, p)
 }
 

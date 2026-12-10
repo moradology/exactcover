@@ -190,26 +190,21 @@ fn exercise_mask(pm: &PolygonMask, grid: &FuzzGrid) {
         Err(e) => check_error(&e),
     }
 
-    match pm.project(&grid) {
-        Ok(projected) => {
-            if let Some(win) = projected.window() {
-                assert!(
-                    win.col_end() <= grid.width() as usize
-                        && win.row_end() <= grid.height() as usize,
-                    "window escapes grid"
-                );
-            }
-            match projected.coverage() {
-                Ok(cov) => {
-                    let n = cov.window().cells().expect("bounded window");
-                    if pm.lines().is_empty() && pm.points().is_empty() {
-                        check_polygon_plane(cov.as_slice(), n);
-                    } else {
-                        assert_eq!(cov.as_slice().len(), n);
-                        assert!(cov.as_slice().iter().all(|v| v.is_finite() && *v >= 0.0));
-                    }
-                }
-                Err(e) => check_error(&e),
+    let projected = pm.project(&grid);
+    if let Some(win) = projected.window() {
+        assert!(
+            win.col_end() <= grid.width() as usize && win.row_end() <= grid.height() as usize,
+            "window escapes grid"
+        );
+    }
+    match projected.coverage() {
+        Ok(cov) => {
+            let n = cov.window().cells().expect("bounded window");
+            if pm.lines().is_empty() && pm.points().is_empty() {
+                check_polygon_plane(cov.as_slice(), n);
+            } else {
+                assert_eq!(cov.as_slice().len(), n);
+                assert!(cov.as_slice().iter().all(|v| v.is_finite() && *v >= 0.0));
             }
         }
         Err(e) => check_error(&e),

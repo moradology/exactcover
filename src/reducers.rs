@@ -1030,13 +1030,13 @@ fn weighted_stats_inner<P: PixelReader>(
 
 /// Snap near-integer coverage totals while preserving positive subpixel counts.
 #[inline]
-pub(crate) fn snap_count(c: f64) -> f64 {
+pub fn snap_count(c: f64) -> f64 {
     if c < 0.5 { c } else { snap_near_int(c) }
 }
 
 /// Polygon-relative `(valid_percent, masked_pixels)`. Snaps floating-point coverage sum drift
 /// (`<= 1e-6 * poly_area`) to `(100.0, 0.0)` when no pixels were masked.
-pub(crate) fn weighted_valid_percent_and_masked(
+pub fn weighted_valid_percent_and_masked(
     count_cov: f64,
     valid_pixels: usize,
     masked_pixels: usize,
@@ -1316,8 +1316,8 @@ fn zonal_reduce_with(
 ) -> Result<Vec<BandStats>> {
     let full = grid.window();
     let projected = match crs {
-        Some(m) => mask.project_with(grid, m.lonlat_to_grid)?,
-        None => mask.project(grid)?,
+        Some(m) => mask.project_with(grid, m.lonlat_to_grid),
+        None => mask.project(grid),
     };
     let mut cov = projected.polygon_coverage_in(full, Coverage::DEFAULT_MAX_CELLS)?;
     let t = grid.affine();
@@ -1337,7 +1337,9 @@ fn zonal_reduce_with(
                 let (gx, gy) = t.forward(x, y);
                 to_lonlat.map_or((gx, gy), |f| f(gx, gy))
             };
-            covered = projected.covered_values(&cells, &cov, false, !planar, &px_to_lonlat)?;
+            let (covered_vals, _) =
+                projected.covered_values(&cells, &cov, false, !planar, px_to_lonlat)?;
+            covered = covered_vals;
             let total_area_px = Some(projected.union_area_px(Some(&cov)));
             let areas = match &covered {
                 Some(values) => AreaLookup::Covered(values, full.width),

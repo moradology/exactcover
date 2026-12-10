@@ -1305,3 +1305,29 @@ fn exact_fractional_keeps_tiny_positive_coverage() {
     );
     assert_eq!(data, vec![2f32.powi(-40)]);
 }
+
+#[test]
+fn inline_reproject_push_geometry_and_burn_features_work() {
+    let grid = planar(utm_grid(0.0, 4.0, 1.0), 4, 4);
+    let square = ZoneGeometry::Polygon(vec![rect(0.0, 0.0, 2.0, 2.0)]);
+    let props = std::collections::BTreeMap::from([("cls".to_string(), ZoneValue::Int(5))]);
+
+    // Inline closure chaining with Burner::reproject (no intermediate `let` binding) + push_geometry.
+    let mut burner = Burner::new(&grid, class_id("cls", 0, BurnMerge::Last))
+        .unwrap()
+        .reproject(|x, y| Some((x + 1.0, y + 1.0)));
+    burner.push_geometry(&square, &props).unwrap();
+    let labels = unwrap_i32(burner.finish().unwrap());
+    // Shifted square covers [1..3] x [1..3] -> rows 1..3, cols 1..3.
+    assert_eq!(labels[4 + 1], 5);
+    assert_eq!(labels[2 * 4 + 2], 5);
+    assert_eq!(labels[0], 0);
+
+    // One-shot burn_features convenience helper.
+    let feats = [ZoneFeature::new(square).with_property("cls", ZoneValue::Int(9))];
+    let one_shot =
+        unwrap_i32(burn_features(&grid, &feats, class_id("cls", 0, BurnMerge::Last)).unwrap());
+    assert_eq!(one_shot[2 * 4], 9);
+    assert_eq!(one_shot[3 * 4 + 1], 9);
+    assert_eq!(one_shot[0], 0);
+}
