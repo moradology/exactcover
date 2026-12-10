@@ -140,6 +140,11 @@ impl<'a> MaskBuilder<'a> {
     }
 
     fn begin_polygon(&mut self, num_rings: usize) {
+        // A polygon without rings carries no geometry: keep it out of the mask so it cannot
+        // change `kind()` or accumulate unaccounted entries.
+        if num_rings == 0 {
+            return;
+        }
         let cap = num_rings.min(MAX_POLYGON_RINGS.saturating_sub(self.total_rings));
         self.polygons.push(Vec::with_capacity(cap));
     }

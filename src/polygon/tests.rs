@@ -883,3 +883,21 @@ mod geojson {
         );
     }
 }
+
+#[test]
+fn empty_polygons_are_not_retained() {
+    let gc = ZoneGeometry::GeometryCollection(vec![
+        ZoneGeometry::Polygon(vec![]),
+        ZoneGeometry::Point([1.0, 2.0]),
+    ]);
+    let mask = PolygonMask::from_geometry(&gc).unwrap();
+    assert!(mask.polygons().is_empty());
+    assert_eq!(mask.kind(), Some(GeomKind::Point));
+
+    let multi = ZoneGeometry::GeometryCollection(vec![
+        ZoneGeometry::MultiPolygon(vec![vec![]; 1000]),
+        ZoneGeometry::Point([1.0, 2.0]),
+    ]);
+    let mask = PolygonMask::from_geometry(&multi).unwrap();
+    assert!(mask.polygons().is_empty());
+}
