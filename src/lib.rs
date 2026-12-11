@@ -81,6 +81,7 @@ pub mod histogram;
 mod polygon;
 mod polygon_area;
 mod reducers;
+pub mod sample_grid;
 pub mod wgs84;
 mod zone;
 
