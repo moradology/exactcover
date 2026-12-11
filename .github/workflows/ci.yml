@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["thales", "ubuntu-24.04-arm"]' || '["thales"]') }}
+        os: [thales, arm64-mini]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
