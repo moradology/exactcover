@@ -12,13 +12,12 @@ env:
 
 jobs:
   ci:
-    if: matrix.os != 'ubuntu-24.04-arm' || github.event_name == 'workflow_dispatch'
     name: stable (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [thales, ubuntu-24.04-arm]
+        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["thales", "ubuntu-24.04-arm"]' || '["thales"]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
