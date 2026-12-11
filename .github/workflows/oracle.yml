@@ -16,7 +16,7 @@ env:
 jobs:
   exactextract:
     name: differential vs exactextract 0.3.0
-    runs-on: ubuntu-latest
+    runs-on: thales
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
