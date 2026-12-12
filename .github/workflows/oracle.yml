@@ -10,6 +10,7 @@ on:
   workflow_dispatch:
 
 env:
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
   CARGO_TERM_COLOR: always
   RUST_MIN_STACK: 8388608
   EXACTEXTRACT_VERSION: "0.3.0"
@@ -20,6 +21,11 @@ jobs:
     runs-on: thales
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/spatial-deps
+        with:
+          token: ${{ secrets.PRIVATE_CRATES_TOKEN }}
       - uses: astral-sh/setup-uv@v6
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
@@ -50,6 +56,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - uses: ./.github/actions/spatial-deps
+        with:
+          token: ${{ secrets.PRIVATE_CRATES_TOKEN }}
       - uses: dtolnay/rust-toolchain@stable
       - name: Verify the registry package without publishing
         run: cargo publish --dry-run

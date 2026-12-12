@@ -7,6 +7,7 @@ on:
   workflow_dispatch:
 
 env:
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
   CARGO_TERM_COLOR: always
   RUST_MIN_STACK: 8388608
 
@@ -20,6 +21,11 @@ jobs:
         os: [thales, arm64-mini]
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/spatial-deps
+        with:
+          token: ${{ secrets.PRIVATE_CRATES_TOKEN }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -36,6 +42,11 @@ jobs:
     runs-on: thales
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/spatial-deps
+        with:
+          token: ${{ secrets.PRIVATE_CRATES_TOKEN }}
       - uses: dtolnay/rust-toolchain@1.88
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --all-targets --all-features
@@ -46,6 +57,11 @@ jobs:
     runs-on: thales
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/spatial-deps
+        with:
+          token: ${{ secrets.PRIVATE_CRATES_TOKEN }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
@@ -64,6 +80,11 @@ jobs:
     runs-on: thales
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/spatial-deps
+        with:
+          token: ${{ secrets.PRIVATE_CRATES_TOKEN }}
       - uses: dtolnay/rust-toolchain@nightly
       - uses: Swatinem/rust-cache@v2
       - run: cargo doc --no-deps --all-features
@@ -75,6 +96,11 @@ jobs:
     runs-on: thales
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/spatial-deps
+        with:
+          token: ${{ secrets.PRIVATE_CRATES_TOKEN }}
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo package --list > files.txt && cat files.txt
       - name: tarball excludes fuzz/ and tests/
@@ -83,13 +109,38 @@ jobs:
             echo "unexpected files in package" >&2
             exit 1
           fi
-      - run: cargo package --all-features
+      - uses: astral-sh/setup-uv@v6
+      # Cargo removes Git sources in the normalized manifest. Only this
+      # pre-release package test uses overrides. Release checks use crates.io.
+      - name: Verify tarball with the checkout's unpublished dependencies
+        run: |
+          uv run --no-project --python 3.12 python - <<'PY'
+          import subprocess
+          import tomllib
+
+          with open("Cargo.toml", "rb") as manifest:
+              deps = tomllib.load(manifest)["dependencies"]
+          args = ["cargo", "package", "--all-features"]
+          for name in ("pure-proj", "isoline"):
+              dep = deps[name]
+              if isinstance(dep, dict) and "git" in dep:
+                  print(f"::warning::Using Git for {name} until its registry release")
+                  for key in ("git", "rev", "branch"):
+                      if key in dep:
+                          args.extend(["--config", f'patch.crates-io.{name}.{key}="{dep[key]}"'])
+          subprocess.run(args, check=True)
+          PY
 
   fuzz:
     name: fuzz smoke
     runs-on: thales
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/spatial-deps
+        with:
+          token: ${{ secrets.PRIVATE_CRATES_TOKEN }}
       - uses: dtolnay/rust-toolchain@nightly
       - uses: Swatinem/rust-cache@v2
         with:

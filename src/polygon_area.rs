@@ -1,10 +1,10 @@
 //! Physical area of polygon interiors clipped to pixel cells.
 
-use crate::clip::sutherland_hodgman_clip_ring;
 use crate::coverage::{AreaModel, COV_EPS, wgs84_authalic_q};
 use crate::error::{Error, Result};
-use crate::geodesic::WGS84_B;
 use crate::polygon::Polygon;
+use isoline::geom::sutherland_hodgman_clip_ring;
+use pure_proj::geodesic::WGS84_B;
 
 type Pt = [f64; 2];
 
@@ -177,5 +177,49 @@ fn visit_boundary(
         let mid = y + h / 2;
         visit_boundary(&clipped, [x, y, end_x, mid], needed, visit);
         visit_boundary(&clipped, [x, mid, end_x, end_y], needed, visit);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn boundary_cells_clip_open_and_closed_rings() {
+        let mut ring = vec![[-1., -1.], [1.5, -1.], [1.5, 2.], [-1., 2.]];
+        for _ in 0..2 {
+            let mut areas = [0.; 3];
+            visit_boundary(
+                &ring,
+                [0, 0, 3, 1],
+                &|_, _, _, _| true,
+                &mut |x, y, points| {
+                    assert_eq!(y, 0);
+                    areas[x] = ground_area(points, &|x, y| (x, y));
+                },
+            );
+            let full = crate::wgs84::geographic_cell_area_m2([0., 0.], [1., 1.]);
+            assert!((areas[0] / full - 1.).abs() < 1e-12);
+            assert!((areas[1] / full - 0.5).abs() < 1e-12);
+            assert_eq!(areas[2], 0.);
+            ring.push(ring[0]);
+        }
+    }
+
+    #[test]
+    fn touching_and_outside_rings_contribute_no_area() {
+        for left in [1., 5.] {
+            let ring = [[left, 0.], [left + 1., 0.], [left + 1., 1.], [left, 1.]];
+            let mut area = 0.;
+            visit_boundary(
+                &ring,
+                [0, 0, 1, 1],
+                &|_, _, _, _| true,
+                &mut |_, _, points| {
+                    area += ground_area(points, &|x, y| (x, y));
+                },
+            );
+            assert_eq!(area, 0.);
+        }
     }
 }

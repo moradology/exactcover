@@ -69,11 +69,9 @@ mod affine;
 mod band_data;
 mod band_stats;
 mod burn;
-mod clip;
 mod coverage;
 mod edge_index;
 mod error;
-mod geodesic;
 #[cfg(feature = "geojson")]
 mod geojson;
 mod grid;

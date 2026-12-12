@@ -1,0 +1,36 @@
+name: Fetch spatial dependencies
+description: Check out the two private repositories for Cargo until their first registry releases.
+inputs:
+  token:
+    description: Read-only access to pure-proj and isoline
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: actions/checkout@v4
+      with:
+        repository: moradology/pure-proj
+        ref: main
+        path: .ci-deps/pure-proj
+        token: ${{ inputs.token }}
+        persist-credentials: false
+        fetch-depth: 0
+    - uses: actions/checkout@v4
+      with:
+        repository: moradology/isoline
+        ref: main
+        path: .ci-deps/isoline
+        token: ${{ inputs.token }}
+        persist-credentials: false
+        fetch-depth: 0
+    # Resolve the unchanged Cargo source URLs from the local checkouts.
+    # Only the checkout steps above need private repository access.
+    - shell: bash
+      run: |
+        {
+          echo "GIT_CONFIG_COUNT=2"
+          echo "GIT_CONFIG_KEY_0=url.file://$GITHUB_WORKSPACE/.ci-deps/pure-proj.insteadOf"
+          echo "GIT_CONFIG_VALUE_0=ssh://git@github.com/moradology/pure-proj.git"
+          echo "GIT_CONFIG_KEY_1=url.file://$GITHUB_WORKSPACE/.ci-deps/isoline.insteadOf"
+          echo "GIT_CONFIG_VALUE_1=ssh://git@github.com/moradology/isoline.git"
+        } >> "$GITHUB_ENV"
