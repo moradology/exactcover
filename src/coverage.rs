@@ -8,9 +8,9 @@ use std::sync::{Arc, OnceLock};
 use crate::affine::Affine2D;
 use crate::edge_index::EdgeIndex;
 use crate::error::{Error, Result};
-use crate::geodesic::{WGS84_A, WGS84_E2, geodesic_inverse_distance_m};
 use crate::grid::{Grid, Window};
 use crate::polygon::{GeomKind, Polygon, PolygonMask, Ring};
+use pure_proj::geodesic::{WGS84_A, WGS84_E2, geodesic_distance_m};
 
 /// WGS84 semi-minor axis squared (m²).
 const WGS84_B2: f64 = WGS84_A * WGS84_A * (1.0 - WGS84_E2);
@@ -94,7 +94,7 @@ pub(crate) fn wgs84_lonlat_segment_length_m(lo0: f64, la0: f64, lo1: f64, la1: f
     if la0.abs() > 90.0 || la1.abs() > 90.0 {
         return Err(Error::geometry("latitude outside [-90, 90]"));
     }
-    let len = geodesic_inverse_distance_m(lo0, la0, lo1, la1);
+    let len = geodesic_distance_m(lo0, la0, lo1, la1);
     if !len.is_finite() {
         return Err(Error::geometry("non-finite physical line segment length"));
     }

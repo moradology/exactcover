@@ -3,8 +3,8 @@
 use crate::clip::sutherland_hodgman_clip_ring;
 use crate::coverage::{AreaModel, COV_EPS, wgs84_authalic_q};
 use crate::error::{Error, Result};
-use crate::geodesic::WGS84_B;
 use crate::polygon::Polygon;
+use pure_proj::geodesic::WGS84_B;
 
 type Pt = [f64; 2];
 
