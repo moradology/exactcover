@@ -1,8 +1,17 @@
 # `exactcover`
 
-**Exact sub-pixel polygon coverage rasterization, WGS84 authalic area-weighted zonal statistics, and vector-to-raster burning in pure Rust.** Similar in spirit to C++ [`exactextract`](https://github.com/isciences/exactextract), with no GEOS, no PROJ, no I/O, and `#![forbid(unsafe_code)]`. Extracted from [cogzilla](https://github.com/moradology/cogzilla).
+**Exact sub-pixel polygon coverage rasterization, WGS84 authalic area-weighted zonal statistics, and vector-to-raster burning in pure Rust.** Similar in spirit to C++ [`exactextract`](https://github.com/isciences/exactextract), with no native GEOS or PROJ, no I/O, and `#![forbid(unsafe_code)]`. Extracted from [cogzilla](https://github.com/moradology/cogzilla).
 
-Dependencies: `thiserror`, plus `serde_json` with the default `geojson` feature. Builds for `wasm32-unknown-unknown`. Not yet published to crates.io.
+WGS84 distances use `pure-proj` and rectangular ring clipping uses `isoline`.
+Both dependencies have their default features disabled, so exactcover alone
+does not enable extended EPSG tables or MVT encoding. Other dependencies
+include `thiserror` and, with the default `geojson` feature, `serde_json`.
+Builds for `wasm32-unknown-unknown`.
+
+Until the first registry releases, builds need Git access to both repositories.
+Use `CARGO_NET_GIT_FETCH_WITH_CLI=true` with your usual Git SSH setup.
+Publish compatible versions of `pure-proj` and `isoline` first, then verify
+`cargo publish --dry-run` for exactcover without local overrides.
 
 ## What it does
 
