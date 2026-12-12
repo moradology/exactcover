@@ -1,0 +1,254 @@
+[
+  {
+    "name": "sliver_2^-1",
+    "count": 0.25,
+    "sum": 1.25,
+    "mean": 5.0,
+    "stdev": 0.0,
+    "weighted_mean": 5.0,
+    "weighted_stdev": 0.0
+  },
+  {
+    "name": "sliver_2^-2",
+    "count": 0.0625,
+    "sum": 0.3125,
+    "mean": 5.0,
+    "stdev": 0.0,
+    "weighted_mean": 5.0,
+    "weighted_stdev": 0.0
+  },
+  {
+    "name": "sliver_2^-4",
+    "count": 0.00390625,
+    "sum": 0.01953125,
+    "mean": 5.0,
+    "stdev": 0.0,
+    "weighted_mean": 5.0,
+    "weighted_stdev": 0.0
+  },
+  {
+    "name": "sliver_2^-8",
+    "count": 1.52587890625e-05,
+    "sum": 7.62939453125e-05,
+    "mean": 5.0,
+    "stdev": 0.0,
+    "weighted_mean": 5.0,
+    "weighted_stdev": 0.0
+  },
+  {
+    "name": "sliver_2^-12",
+    "count": 5.960464477539063e-08,
+    "sum": 2.980232238769531e-07,
+    "mean": 5.0,
+    "stdev": 0.0,
+    "weighted_mean": 5.0,
+    "weighted_stdev": 0.0
+  },
+  {
+    "name": "sliver_2^-16",
+    "count": 2.3283064365386963e-10,
+    "sum": 1.1641532182693481e-09,
+    "mean": 5.0,
+    "stdev": 0.0,
+    "weighted_mean": 5.0,
+    "weighted_stdev": 0.0
+  },
+  {
+    "name": "sliver_2^-19",
+    "count": 3.637978807091713e-12,
+    "sum": 1.8189894035458565e-11,
+    "mean": 5.0,
+    "stdev": 0.0,
+    "weighted_mean": 5.0,
+    "weighted_stdev": 0.0
+  },
+  {
+    "name": "sliver_2^-20",
+    "count": 9.094947017729282e-13,
+    "sum": 4.547473508864641e-12,
+    "mean": 5.0,
+    "stdev": 0.0,
+    "weighted_mean": 5.0,
+    "weighted_stdev": 0.0
+  },
+  {
+    "name": "sliver_2^-24",
+    "count": 3.552713678800501e-15,
+    "sum": 1.7763568394002505e-14,
+    "mean": 5.0,
+    "stdev": 0.0,
+    "weighted_mean": 5.0,
+    "weighted_stdev": 0.0
+  },
+  {
+    "name": "sliver_2^-28",
+    "count": 1.3877787807814457e-17,
+    "sum": 6.938893903907228e-17,
+    "mean": 5.0,
+    "stdev": 0.0,
+    "weighted_mean": 5.0,
+    "weighted_stdev": 0.0
+  },
+  {
+    "name": "sliver_thin_strip",
+    "count": 2.7939677238464355e-09,
+    "sum": 2.1420419216156006e-08,
+    "mean": 7.666666666666667,
+    "stdev": 9.177266598624136,
+    "weighted_mean": 7.341894358705509,
+    "weighted_stdev": 9.573853971400515
+  },
+  {
+    "name": "hole_off_grid",
+    "count": 33.5625,
+    "sum": 291.625,
+    "mean": 8.68901303538175,
+    "stdev": 10.505391466475185,
+    "weighted_mean": 8.899990809610731,
+    "weighted_stdev": 10.556660735321577
+  },
+  {
+    "name": "hole_touching_outer_edge",
+    "count": 9.0,
+    "sum": 77.0,
+    "mean": 8.555555555555555,
+    "stdev": 9.105689443799056,
+    "weighted_mean": 8.619577587759665,
+    "weighted_stdev": 9.130182990966523
+  },
+  {
+    "name": "two_holes",
+    "count": 31.75,
+    "sum": 248.0625,
+    "mean": 7.812992125984252,
+    "stdev": 10.749220284117051,
+    "weighted_mean": 8.099214846712401,
+    "weighted_stdev": 10.821510790095168
+  },
+  {
+    "name": "island_in_hole",
+    "count": 28.0,
+    "sum": 261.75,
+    "mean": 9.348214285714286,
+    "stdev": 10.240596576361941,
+    "weighted_mean": 9.594792703876713,
+    "weighted_stdev": 10.262450822888088
+  },
+  {
+    "name": "aligned_cells",
+    "count": 5.0,
+    "sum": 45.0,
+    "mean": 9.0,
+    "stdev": 11.313708498984761,
+    "weighted_mean": 9.241518978459757,
+    "weighted_stdev": 11.068310239946257
+  },
+  {
+    "name": "ring_on_raster_border",
+    "count": 13.0,
+    "sum": 84.0,
+    "mean": 6.461538461538462,
+    "stdev": 9.912039180212071,
+    "weighted_mean": 6.81653038080862,
+    "weighted_stdev": 9.73466134390125
+  },
+  {
+    "name": "corner_touch_diamond",
+    "count": 7.0,
+    "sum": 55.5,
+    "mean": 7.928571428571429,
+    "stdev": 9.742867616249082,
+    "weighted_mean": 8.053072368245127,
+    "weighted_stdev": 9.797339967189155
+  },
+  {
+    "name": "touching_corner_only",
+    "count": 0.5,
+    "sum": 1.5,
+    "mean": 3.0,
+    "stdev": 0.0,
+    "weighted_mean": 3.0,
+    "weighted_stdev": 0.0
+  },
+  {
+    "name": "triangle",
+    "count": 10.037748145405203,
+    "sum": 47.69429359724745,
+    "mean": 4.751493353524674,
+    "stdev": 9.799108802294079,
+    "weighted_mean": 3.920170330422917,
+    "weighted_stdev": 9.862607756692912
+  },
+  {
+    "name": "concave_L",
+    "count": 24.3125,
+    "sum": 206.5,
+    "mean": 8.49357326478149,
+    "stdev": 10.75590755752486,
+    "weighted_mean": 8.782100967195626,
+    "weighted_stdev": 10.853695652657064
+  },
+  {
+    "name": "thin_diagonal",
+    "count": 0.4166666716337204,
+    "sum": 1.0681818835437298,
+    "mean": 2.563636489944023,
+    "stdev": 9.620553104936462,
+    "weighted_mean": 2.8289565192050077,
+    "weighted_stdev": 9.596093310167326
+  },
+  {
+    "name": "winding_cw",
+    "count": 12.25,
+    "sum": 88.25,
+    "mean": 7.204081632653061,
+    "stdev": 9.994854986312596,
+    "weighted_mean": 7.3490282809551255,
+    "weighted_stdev": 10.149188228068962
+  },
+  {
+    "name": "winding_ccw",
+    "count": 12.25,
+    "sum": 88.25,
+    "mean": 7.204081632653061,
+    "stdev": 9.994854986312596,
+    "weighted_mean": 7.3490282809551255,
+    "weighted_stdev": 10.149188228068962
+  },
+  {
+    "name": "winding_hole_flipped",
+    "count": 33.5625,
+    "sum": 291.625,
+    "mean": 8.68901303538175,
+    "stdev": 10.505391466475185,
+    "weighted_mean": 8.899990809610731,
+    "weighted_stdev": 10.556660735321577
+  },
+  {
+    "name": "polygon_overhangs_raster",
+    "count": 8.5,
+    "sum": 60.5,
+    "mean": 7.117647058823529,
+    "stdev": 8.777527140314744,
+    "weighted_mean": 6.888613301270206,
+    "weighted_stdev": 8.941760933796205
+  },
+  {
+    "name": "polygon_covers_raster",
+    "count": 7.0,
+    "sum": 48.0,
+    "mean": 6.857142857142857,
+    "stdev": 10.58878883440367,
+    "weighted_mean": 6.493336012139516,
+    "weighted_stdev": 11.234936796226142
+  },
+  {
+    "name": "window_inside_big_polygon_edge",
+    "count": 21.0,
+    "sum": 147.0,
+    "mean": 7.0,
+    "stdev": 10.510765456244872,
+    "weighted_mean": 7.207053378519516,
+    "weighted_stdev": 10.662718122044145
+  }
+]

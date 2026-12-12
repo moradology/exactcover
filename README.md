@@ -86,3 +86,17 @@ No GeoTIFF reader, no FlatGeobuf/GeoParquet reader, and no built-in CRS database
 ## License
 
 [MIT](LICENSE)
+
+## Release verification
+
+Run the [oracle workflow](https://github.com/moradology/exactcover/actions/workflows/oracle.yml)
+manually on the candidate revision before tagging. Require a successful
+**Verify release candidate** job on that same commit and its `v*` tag before
+publishing. The job requires the independent comparison to pass and runs
+`cargo publish --dry-run`. It does not publish.
+
+Keep reference versions pinned and inputs reproducible. When updating a
+reference, review fixture differences and document any tolerance or intentional
+deviation alongside the comparison.
+
+Run `cargo test --test exactextract_differential` to replay the committed cases. CI also regenerates weighted reductions with exactextract and independent WGS84 row areas. Count and sum use coverage. Mean and standard deviation use the selected weights. Allow 1e-6 relative plus 1e-6 absolute error for fractional coverage, with no absolute allowance on slivers. Single-cell coverage at or below 1e-12 is intentionally excluded from reductions.
