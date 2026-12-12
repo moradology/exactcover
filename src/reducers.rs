@@ -1157,6 +1157,25 @@ impl From<ValidCellWeight> for CellWeight {
     }
 }
 
+/// Smallest normal power of two `2^k` (`k in -1022..=1023`) that is `>= x.abs()`, capped at
+/// `2^1023` (the largest finite power of two in `f64`).
+///
+/// Dividing any finite value `|y| <= |x|` by this power of two is an exact exponent shift that
+/// keeps magnitudes bounded in `[0, 2)` without overflow or underflow.
+#[inline(always)]
+fn normal_pow2_scale(x: f64) -> f64 {
+    let bits = x.abs().to_bits();
+    let exp = ((bits >> 52) & 0x7ff) as i32;
+    if exp == 0 {
+        f64::MIN_POSITIVE
+    } else if exp >= 0x7fe {
+        f64::from_bits(0x7fe0_0000_0000_0000)
+    } else {
+        let ceil_exp = exp + i32::from((bits & 0x000f_ffff_ffff_ffff) != 0);
+        f64::from_bits((ceil_exp as u64) << 52)
+    }
+}
+
 /// Every statistic of one membership set: a cell either contributes to all of them or to none.
 #[derive(Debug, Clone, Default)]
 struct SetAcc {
@@ -1166,9 +1185,18 @@ struct SetAcc {
     sum_cov: f64,
     area_m2: f64,
     length_m: f64,
+    /// Power-of-two weight normalization scale (`0.0` until the first positive-weight sample).
+    w_scale: f64,
+    /// Normalized sum of `w_i / w_scale` over positive-weight samples.
     w_total: f64,
+    /// First positive-weight sample (re-centering anchor).
     w_anchor: Option<f64>,
+    /// Power-of-two value normalization scale (`0.0` while all positive-weight samples equal
+    /// `w_anchor`).
+    v_scale: f64,
+    /// Weighted mean of `(v_i - anchor) / v_scale`.
     w_mean: f64,
+    /// Weighted sum of `(w_i / w_scale) * ((v_i - anchor) / v_scale - w_mean)^2`.
     w_m2: f64,
     min: Option<f64>,
     max: Option<f64>,
@@ -1185,14 +1213,59 @@ impl SetAcc {
         self.min = Some(self.min.map_or(v, |m| m.min(v)));
         self.max = Some(self.max.map_or(v, |m| m.max(v)));
         if w.weight > 0.0 {
-            let anchor = *self.w_anchor.get_or_insert(v);
-            let u = v - anchor;
-            let new_w = self.w_total + w.weight;
-            let delta = u - self.w_mean;
-            self.w_mean += (w.weight / new_w) * delta;
-            self.w_m2 += w.weight * delta * (u - self.w_mean);
-            self.w_total = new_w;
+            self.push_weighted_moment(v, w.weight);
         }
+    }
+
+    #[inline(always)]
+    fn push_weighted_moment(&mut self, v: f64, weight: f64) {
+        if self.w_scale == 0.0 {
+            self.w_scale = normal_pow2_scale(weight);
+        } else if weight > self.w_scale || self.w_total > 1e100 {
+            let new_scale = normal_pow2_scale(weight.max(self.w_scale * 2.0));
+            if new_scale > self.w_scale {
+                let r = self.w_scale / new_scale;
+                self.w_total *= r;
+                self.w_m2 *= r;
+                self.w_scale = new_scale;
+            }
+        }
+        let wn = weight / self.w_scale;
+
+        let anchor = *self.w_anchor.get_or_insert(v);
+        if v == anchor && self.v_scale == 0.0 {
+            self.w_total += wn;
+            return;
+        }
+
+        let raw_diff = v - anchor;
+        let mag = if raw_diff.is_finite() {
+            raw_diff.abs()
+        } else {
+            f64::MAX
+        };
+        if mag > self.v_scale {
+            let new_scale = normal_pow2_scale(mag);
+            if self.v_scale > 0.0 && new_scale > self.v_scale {
+                let r = self.v_scale / new_scale;
+                self.w_mean *= r;
+                // Multiply sequentially so `r * r` cannot underflow prematurely when `r < 1e-154`.
+                self.w_m2 = (self.w_m2 * r) * r;
+            }
+            self.v_scale = new_scale;
+        }
+
+        let u = if raw_diff.is_finite() {
+            raw_diff / self.v_scale
+        } else {
+            (v / self.v_scale) - (anchor / self.v_scale)
+        };
+
+        let new_w = self.w_total + wn;
+        let delta = u - self.w_mean;
+        self.w_mean += (wn / new_w) * delta;
+        self.w_m2 += wn * delta * (u - self.w_mean);
+        self.w_total = new_w;
     }
 }
 
@@ -1340,7 +1413,7 @@ impl StreamingZonalAcc {
             measure: measure(self.kind, 0.0, 0.0),
             residual_pixel_set: residual && set.valid > 0,
         };
-        if set.valid == 0 || set.w_total <= 0.0 {
+        if set.valid == 0 {
             stats.masked_pixels = StatCount::Float(
                 total_geom_area_px
                     .filter(|&a| a > COV_EPS)
@@ -1356,10 +1429,19 @@ impl StreamingZonalAcc {
         );
         stats.min = set.min.map(StatScalar::F64);
         stats.max = set.max.map(StatScalar::F64);
-        stats.mean = Some(set.w_anchor.unwrap_or(0.0) + set.w_mean);
+        if set.w_total > 0.0 {
+            let anchor = set.w_anchor.unwrap_or(0.0);
+            let mean = if set.v_scale == 0.0 {
+                anchor
+            } else {
+                set.v_scale.mul_add(set.w_mean, anchor)
+            };
+            let std = set.v_scale * (set.w_m2 / set.w_total).max(0.0).sqrt();
+            stats.mean = Some(mean);
+            stats.std = Some(std);
+        }
         stats.count = StatCount::Float(snap_count(set.count_cov));
         stats.sum = set.sum_cov;
-        stats.std = Some((set.w_m2 / set.w_total).max(0.0).sqrt());
         stats.valid_percent = valid_percent;
         stats.masked_pixels = StatCount::Float(masked_out);
         stats.valid_pixels = StatCount::Float(set.valid as f64);
