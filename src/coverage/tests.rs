@@ -1113,6 +1113,29 @@ fn line_lengths_on_planar_and_geographic_grids() {
 }
 
 #[test]
+fn clipped_high_latitude_lengths_match_proj_across_antimeridian() {
+    // Independent references from pyproj 3.8.0, Geod(ellps="WGS84")
+    // .inv(lon0, 80.5, lon1, 80.5)[2] for each clipped span in degrees.
+    let grid = Grid::from_bbox([178., 80., 182., 81.], 4, 1, GridKind::Geographic).unwrap();
+    let line = mask(&ZoneGeometry::LineString(vec![
+        [178.25, 80.5],
+        [181.75, 80.5],
+    ]));
+    let pm = line.project(&grid);
+    let expected = [
+        13_824.752_938_507_954,
+        18_432.904_349_016_83,
+        18_432.904_349_016_83,
+        13_824.752_938_507_954,
+    ];
+    let lengths = pm.line_lengths_m().unwrap();
+    assert_eq!(lengths.len(), expected.len());
+    for (length, reference) in lengths.iter().zip(expected) {
+        assert!((length - reference).abs() < 1e-6, "{length} vs {reference}");
+    }
+}
+
+#[test]
 fn containing_cell_saturates_at_extreme_magnitudes() {
     // Regression (fuzz): `ceil(-huge) as i64` saturates to `i64::MIN`; subtracting one overflowed.
     assert_eq!(containing_cell(-1e300, -1e300), i64::MIN);

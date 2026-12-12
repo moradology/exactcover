@@ -7,10 +7,16 @@ inputs:
 runs:
   using: composite
   steps:
+    - id: projection
+      shell: bash
+      run: |
+        rev=$(sed -n 's/^pure-proj = .*rev = "\([0-9a-f]*\)".*/\1/p' Cargo.toml)
+        [[ "$rev" =~ ^[0-9a-f]{40}$ ]]
+        echo "rev=$rev" >> "$GITHUB_OUTPUT"
     - uses: actions/checkout@v4
       with:
         repository: moradology/pure-proj
-        ref: main
+        ref: ${{ steps.projection.outputs.rev }}
         path: .ci-deps/pure-proj
         token: ${{ inputs.token }}
         persist-credentials: false
