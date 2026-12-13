@@ -82,7 +82,6 @@ fn issue_61_dense_stats_subnormal_std_must_match_true_value() {
 }
 
 #[test]
-#[ignore = "tracks #62: StreamingZonalAcc weighted variance collapses to 0 on extreme weight ratios"]
 fn issue_62_streaming_zonal_acc_weighted_std_must_not_collapse_to_zero() {
     let mut acc = StreamingZonalAcc::new(GeomKind::Polygon);
     acc.push(0.0, CellWeight::new(1.0, 1e-20), true).unwrap();
@@ -96,7 +95,6 @@ fn issue_62_streaming_zonal_acc_weighted_std_must_not_collapse_to_zero() {
 }
 
 #[test]
-#[ignore = "tracks #62: ZonalWeights::Line skips length_m finite/non-negative validation"]
 fn issue_62_zonal_weights_line_must_reject_negative_or_nan_length() {
     let pixels = [10.0_f64, 20.0_f64];
     let cov = Coverage::new(Window::new(0, 0, 2, 1), vec![1.0, 1.0]).unwrap();
@@ -114,7 +112,6 @@ fn issue_62_zonal_weights_line_must_reject_negative_or_nan_length() {
 }
 
 #[test]
-#[ignore = "tracks #62: weighted 100th percentile returns 50.0 instead of 100.0 on extreme weight ratio"]
 fn issue_62_weighted_100th_percentile_must_return_max_value() {
     let pixels = [0.0_f64, 100.0_f64];
     let cov = Coverage::new(Window::new(0, 0, 2, 1), vec![1.0, 1.0]).unwrap();
