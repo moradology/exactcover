@@ -1942,6 +1942,108 @@ fn sortable_u64_to_f64(k: u64) -> f64 {
     f64::from_bits(k ^ mask)
 }
 
+/// Unbiased binary exponent `e` of a positive finite `f64` such that `x = m * 2^e` with
+/// `1.0 <= m < 2.0`, including subnormals (`-1074 <= e <= -1023`).
+#[inline]
+fn f64_ilogb_pos(x: f64) -> i32 {
+    debug_assert!(x > 0.0 && x.is_finite());
+    let bits = x.to_bits();
+    let biased_exp = ((bits >> 52) & 0x7ff) as i32;
+    if biased_exp != 0 {
+        biased_exp - 1023
+    } else {
+        let mantissa = bits & 0x000f_ffff_ffff_ffff;
+        let lz = mantissa.leading_zeros() as i32 - 12;
+        -1023 - lz
+    }
+}
+
+/// Exact normal power of two `2^exp` for `exp` in `-1022..=1022`.
+#[inline]
+fn pow2_normal(exp: i32) -> f64 {
+    debug_assert!((-1022..=1022).contains(&exp));
+    f64::from_bits(((exp + 1023) as u64) << 52)
+}
+
+/// Conditioned power-of-two scaling parameters for shifted first/second moments (`mean` and
+/// population `std`) around an anchor (the median) inside `[min, max]`.
+///
+/// Using an exact normal power of two (`mul = 2^scale_exp`, `unscale = 2^-scale_exp` with
+/// `scale_exp ∈ [-1022, 1022]`) prevents reciprocal overflow on subnormal deviations
+/// (`1.0 / subnormal = +inf`), avoids non-power-of-two scaling rounding error, and keeps
+/// shifted moments exact under large offsets (e.g. `2^53`).
+#[derive(Clone, Copy)]
+struct ShiftedMomentScale {
+    anchor: f64,
+    anchor_scaled: f64,
+    mul: f64,
+    unscale: f64,
+    pre_scale: bool,
+}
+
+impl ShiftedMomentScale {
+    /// Outside `2^-400..=2^400`, rescale deviations by an exact power of two so `d^2`
+    /// never underflows to subnormal/zero or overflows `f64::MAX` even across `2^64` samples.
+    const RESCALE_EXP_LIMIT: i32 = 400;
+
+    #[inline]
+    fn new(min: f64, max: f64, anchor: f64) -> Self {
+        let diff_hi = (max - anchor).abs();
+        let diff_lo = (min - anchor).abs();
+        let pre_scale = !diff_hi.is_finite() || !diff_lo.is_finite();
+        let scale_exp = if pre_scale {
+            let max_abs = min.abs().max(max.abs());
+            (-f64_ilogb_pos(max_abs)).clamp(-1022, 1022)
+        } else {
+            let max_diff = diff_hi.max(diff_lo);
+            if max_diff == 0.0 {
+                0
+            } else {
+                let exp = f64_ilogb_pos(max_diff);
+                if exp.abs() > Self::RESCALE_EXP_LIMIT {
+                    (-exp).clamp(-1022, 1022)
+                } else {
+                    0
+                }
+            }
+        };
+        let mul = pow2_normal(scale_exp);
+        let unscale = pow2_normal(-scale_exp);
+        Self {
+            anchor,
+            anchor_scaled: anchor * mul,
+            mul,
+            unscale,
+            pre_scale,
+        }
+    }
+
+    #[inline]
+    fn diff_scaled(self, v: f64) -> f64 {
+        if self.pre_scale {
+            v * self.mul - self.anchor_scaled
+        } else {
+            (v - self.anchor) * self.mul
+        }
+    }
+
+    #[inline]
+    fn finish(self, min: f64, max: f64, n_f: f64, sum_d: f64, sum_d2: f64) -> (f64, f64) {
+        if min == max {
+            return (min, 0.0);
+        }
+        let mean_d = sum_d / n_f;
+        let mean = if self.pre_scale {
+            ((self.anchor_scaled + mean_d) * self.unscale).clamp(min, max)
+        } else {
+            (self.anchor + mean_d * self.unscale).clamp(min, max)
+        };
+        let var_scaled = (sum_d2 / n_f - mean_d * mean_d).max(0.0);
+        let std = var_scaled.sqrt() * self.unscale;
+        (mean, std)
+    }
+}
+
 impl BandStatsAcc {
     fn finalize_hist(
         hist: &mut [u64],
@@ -2062,38 +2164,12 @@ impl BandStatsAcc {
         }
 
         let n_f = valid_px as f64;
-        let mean = if min == max {
-            min
-        } else if sum.is_finite() {
-            sum / n_f
-        } else {
-            hist.iter()
-                .enumerate()
-                .filter(|&(_, &c)| c > 0)
-                .map(|(k, &c)| to_val(k) * (c as f64 / n_f))
-                .sum::<f64>()
-                .clamp(min, max)
-        };
-        // Scale variance accumulation when values exceed ~1e140 (avoiding overflow to +inf even
-        // at large pixel counts) or when deviations are below ~1e-140 (avoiding squared-residual
-        // underflow/subnormal precision loss), matching `finalize_sorted`.
-        let max_abs = min.abs().max(max.abs());
-        let scale_overflow = max_abs > 1e140;
-        let max_diff = if scale_overflow {
-            0.0
-        } else {
-            (max - mean).abs().max((min - mean).abs())
-        };
-        let var_scale = if scale_overflow {
-            max_abs
-        } else if max_diff > 0.0 && max_diff < 1e-140 {
-            max_diff
-        } else {
-            1.0
-        };
-        let inv_var_scale = 1.0 / var_scale;
-        let mean_scaled = mean * inv_var_scale;
-        let mut var_sum = 0.0f64;
+        // Accumulate shifted, power-of-two-conditioned moments around the median (matching
+        // `finalize_sorted`) so subnormal deviations never overflow reciprocals and large
+        // offsets (e.g. `2^53`) preserve exact `std`.
+        let moment_scale = ShiftedMomentScale::new(min, max, median);
+        let mut sum_d = 0.0f64;
+        let mut sum_d2 = 0.0f64;
         // Each distinct value goes to numpy's bin with its whole count.
         let edges = opts.histogram.edges(Some((min, max)), dtype);
         let bins = edges.as_deref().unwrap_or_default();
@@ -2104,12 +2180,10 @@ impl BandStatsAcc {
                 continue;
             }
             let v = to_val(k);
-            let d = if scale_overflow {
-                v * inv_var_scale - mean_scaled
-            } else {
-                (v - mean) * inv_var_scale
-            };
-            var_sum += d * d * (c as f64);
+            let cf = c as f64;
+            let d = moment_scale.diff_scaled(v);
+            sum_d += d * cf;
+            sum_d2 += d * d * cf;
             let bin = if reverse {
                 bin_of(bins, v)
             } else {
@@ -2119,11 +2193,7 @@ impl BandStatsAcc {
                 counts[bin] += c;
             }
         }
-        let std = if min == max {
-            0.0
-        } else {
-            (var_sum / n_f).sqrt() * var_scale
-        };
+        let (mean, std) = moment_scale.finish(min, max, n_f, sum_d, sum_d2);
         let histogram = if categories.is_some() {
             Some(Histogram::Categorical(categorical_pairs(
                 &cat_observed,
@@ -2189,26 +2259,10 @@ impl BandStatsAcc {
         let min_f: f64 = min.into();
         let max_f: f64 = max.into();
         // Centering variance around the median removes DC offset in one pass (avoiding a
-        // second full DRAM scan over `vals` while preserving numerical stability).
+        // second full DRAM scan over `vals` while preserving numerical stability) and exact
+        // power-of-two scaling prevents overflow/underflow across subnormal and extreme ranges.
         let anchor_f: f64 = vals[valid_px / 2].into();
-        // Scale variance accumulation when values exceed ~1e150 (avoiding overflow to +inf)
-        // or when deviations are below ~1e-150 (avoiding squared-residual underflow to 0).
-        let max_abs = min_f.abs().max(max_f.abs());
-        let scale_overflow = max_abs > 1e150;
-        let max_diff = if scale_overflow {
-            0.0
-        } else {
-            (max_f - anchor_f).abs().max((min_f - anchor_f).abs())
-        };
-        let var_scale = if scale_overflow {
-            max_abs
-        } else if max_diff > 0.0 && max_diff < 1e-150 {
-            max_diff
-        } else {
-            1.0
-        };
-        let inv_var_scale = 1.0 / var_scale;
-        let anchor_scaled = anchor_f * inv_var_scale;
+        let moment_scale = ShiftedMomentScale::new(min_f, max_f, anchor_f);
         let mut unique = 0usize;
         let mut maj_val = min;
         let mut maj_cnt = 0usize;
@@ -2235,13 +2289,7 @@ impl BandStatsAcc {
         let mut q1 = 0.0f64;
         let mut q2 = 0.0f64;
         let mut q3 = 0.0f64;
-        let diff_scaled = |vf: f64| -> f64 {
-            if scale_overflow {
-                vf * inv_var_scale - anchor_scaled
-            } else {
-                (vf - anchor_f) * inv_var_scale
-            }
-        };
+        let diff_scaled = |vf: f64| -> f64 { moment_scale.diff_scaled(vf) };
         let mut flush_run = |val: T, cnt: usize| {
             unique += 1;
             if let Some(ref mut cats) = categories {
@@ -2318,15 +2366,8 @@ impl BandStatsAcc {
         let sum_d2 = (q0 + q1) + (q2 + q3);
         flush_run(run_val, run_cnt);
         let n_f = valid_px as f64;
-        let mean = if sum.is_finite() {
-            sum / n_f
-        } else {
-            vals.iter().map(|&v| f64::from(v) / n_f).sum::<f64>()
-        };
-        let mean_d = sum_d / n_f;
-        let var_scaled = (sum_d2 / n_f - mean_d * mean_d).max(0.0);
+        let (mean, std) = moment_scale.finish(min_f, max_f, n_f, sum_d, sum_d2);
         let edges = opts.histogram.edges(Some((min_f, max_f)), dtype);
-        let std = var_scaled.sqrt() * var_scale;
         let median = vals[quantile_rank(valid_px, 0.5)];
         let p_vals: Vec<T> = opts
             .percentiles

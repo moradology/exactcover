@@ -1204,3 +1204,157 @@ fn finalize_hist_all_post_transform_infinities_yields_empty_stats() {
     assert_eq!(st.mean, None);
     assert_eq!(st.std, None);
 }
+
+#[test]
+fn conditioned_moments_metamorphic_translation_and_pow2_scaling_parity() {
+    let opts = StatsOptions::new();
+    let raw_samples: &[&[u8]] = &[
+        &[0, 1],
+        &[0, 1, 2],
+        &[0, 0, 0, 1],
+        &[10, 20, 30, 40, 250],
+        &[0, 1, 1, 2, 3, 5, 8, 13, 21, 34, 55, 89, 144, 233],
+    ];
+
+    for &raw in raw_samples {
+        let base_phys: Vec<f64> = raw.iter().map(|&v| f64::from(v)).collect();
+        let base_sorted = BandStatsAcc::from_f64_vec(base_phys, ValueTransform::IDENTITY)
+            .finish(raw.len(), &opts)
+            .unwrap();
+        let base_mean = base_sorted.mean.unwrap();
+        let base_std = base_sorted.std.unwrap();
+
+        // 1. Translation invariance: std(2 * X + offset) == 2 * std(X) across large offsets
+        //    including 2^53 (where ULP is 2.0 so every 2 * x + offset is exact in f64).
+        let scale = 2.0_f64;
+        for offset in [
+            0.0_f64,
+            1e9,
+            -1e12,
+            (1u64 << 52) as f64,
+            (1u64 << 53) as f64,
+            -((1u64 << 53) as f64),
+        ] {
+            let vt = ValueTransform::IDENTITY
+                .with_scale_offset(scale, offset)
+                .unwrap();
+            let mut acc = BandStatsAcc::new(SampleType::Uint8, vt, raw.len());
+            acc.push_tile(
+                &BandData::U8 {
+                    data: std::borrow::Cow::Borrowed(raw),
+                    nodata: None,
+                },
+                TileRegion::dense(raw.len(), 1),
+            )
+            .unwrap();
+            let hist_st = acc.finish(raw.len(), &opts).unwrap();
+            let phys: Vec<f64> = raw.iter().map(|&v| f64::from(v) * scale + offset).collect();
+            let sorted_st = BandStatsAcc::from_f64_vec(phys, ValueTransform::IDENTITY)
+                .finish(raw.len(), &opts)
+                .unwrap();
+
+            let want_std = scale * base_std;
+            let hist_std = hist_st.std.unwrap();
+            let sorted_std = sorted_st.std.unwrap();
+            assert!(
+                ((hist_std - want_std) / want_std).abs() < 1e-12,
+                "translation hist std mismatch offset={offset:e}: got={hist_std:e}, want={want_std:e}"
+            );
+            assert!(
+                ((sorted_std - want_std) / want_std).abs() < 1e-12,
+                "translation sorted std mismatch offset={offset:e}: got={sorted_std:e}, want={want_std:e}"
+            );
+            assert!(
+                ((hist_std - sorted_std) / want_std).abs() < 1e-12,
+                "translation hist vs sorted std mismatch offset={offset:e}: hist={hist_std:e}, sorted={sorted_std:e}"
+            );
+            assert_eq!(
+                hist_st.mean, sorted_st.mean,
+                "translation hist vs sorted mean mismatch offset={offset:e}"
+            );
+        }
+
+        // 2. Power-of-two scaling equivariance across subnormal, tiny, normal, and huge regimes.
+        for exp in [-1070_i32, -1050, -1025, -600, -150, 0, 150, 600, 1000] {
+            let s = if exp < -1022 {
+                f64::from_bits(1u64 << (exp + 1074))
+            } else {
+                super::pow2_normal(exp)
+            };
+            assert!(s > 0.0 && s.is_finite());
+            for sign in [1.0_f64, -1.0] {
+                let signed_s = sign * s;
+                let vt = ValueTransform::IDENTITY
+                    .with_scale_offset(signed_s, 0.0)
+                    .unwrap();
+                let mut acc = BandStatsAcc::new(SampleType::Uint8, vt, raw.len());
+                acc.push_tile(
+                    &BandData::U8 {
+                        data: std::borrow::Cow::Borrowed(raw),
+                        nodata: None,
+                    },
+                    TileRegion::dense(raw.len(), 1),
+                )
+                .unwrap();
+                let hist_st = acc.finish(raw.len(), &opts).unwrap();
+                let phys: Vec<f64> = raw.iter().map(|&v| f64::from(v) * signed_s).collect();
+                let sorted_st = BandStatsAcc::from_f64_vec(phys, ValueTransform::IDENTITY)
+                    .finish(raw.len(), &opts)
+                    .unwrap();
+
+                let want_mean = base_mean * signed_s;
+                let want_std = base_std * s;
+                // Subnormal representability has fewer mantissa bits (down to ~4 bits at 2^-1070).
+                let tol = if exp < -1022 {
+                    2.0_f64.powi(-1074 - exp + 4).max(1e-12)
+                } else {
+                    1e-12
+                };
+                let hist_mean = hist_st.mean.unwrap();
+                let sorted_mean = sorted_st.mean.unwrap();
+                let hist_std = hist_st.std.unwrap();
+                let sorted_std = sorted_st.std.unwrap();
+
+                assert!(
+                    hist_mean.is_finite()
+                        && sorted_mean.is_finite()
+                        && ((hist_mean - want_mean) / want_mean).abs() <= tol
+                        && ((sorted_mean - want_mean) / want_mean).abs() <= tol,
+                    "pow2 mean mismatch exp={exp} sign={sign}: hist={hist_mean:e} sorted={sorted_mean:e} want={want_mean:e}"
+                );
+                assert!(
+                    hist_std.is_finite()
+                        && sorted_std.is_finite()
+                        && ((hist_std - want_std) / want_std).abs() <= tol
+                        && ((sorted_std - want_std) / want_std).abs() <= tol,
+                    "pow2 std mismatch exp={exp} sign={sign}: hist={hist_std:e} sorted={sorted_std:e} want={want_std:e}"
+                );
+                assert!(
+                    ((hist_std - sorted_std) / want_std).abs() <= tol,
+                    "pow2 hist vs sorted std mismatch exp={exp} sign={sign}: hist={hist_std:e} sorted={sorted_std:e}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn conditioned_moments_extreme_subnormal_and_max_boundaries() {
+    let opts = StatsOptions::new();
+
+    // Smallest representable subnormal pair: [0, 2^-1074] -> exact mean & std = 2^-1074 / 2 (rounds to 0 or min subnormal).
+    // With [0, 2 * 2^-1074] = [0, 2^-1073], exact mean = 2^-1074 and exact std = 2^-1074.
+    let tiny = f64::from_bits(2); // 2^-1073
+    let st_tiny = dense_stats(&[0.0, tiny], &opts).unwrap();
+    assert_eq!(st_tiny.mean, Some(f64::from_bits(1)));
+    assert_eq!(st_tiny.std, Some(f64::from_bits(1)));
+
+    // Opposing extremes: [-f64::MAX, +f64::MAX] -> exact mean = 0.0, std = f64::MAX (no overflow).
+    let st_max = dense_stats(&[-f64::MAX, f64::MAX], &opts).unwrap();
+    assert_eq!(st_max.mean, Some(0.0));
+    let std_max = st_max.std.unwrap();
+    assert!(
+        std_max.is_finite() && ((std_max - f64::MAX) / f64::MAX).abs() < 1e-12,
+        "expected finite std ~ f64::MAX, got {std_max:e}"
+    );
+}
