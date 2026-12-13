@@ -54,7 +54,6 @@ fn issue_60_mixed_line_and_point_must_accumulate_not_overwrite() {
 }
 
 #[test]
-#[ignore = "tracks #61: push_tile_unmasked fallback skips histogram nodata check"]
 fn issue_61_push_tile_unmasked_fallback_must_respect_nodata() {
     let transform = ValueTransform::default().with_nodata(-9999.0);
     let mut acc = BandStatsAcc::new(SampleType::Uint8, transform, 2);

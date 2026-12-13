@@ -724,13 +724,8 @@ fn push_hist_masked_slice<T: Copy + PartialEq + Into<usize>>(
 }
 
 #[inline(always)]
-fn push_hist_f32<const CHECK_ND_OV: bool>(
-    hist: &mut [u64],
-    max_val: f32,
-    v: f32,
-    nd_ov: Option<f64>,
-) {
-    if v.is_finite() && (!CHECK_ND_OV || nd_ov != Some(f64::from(v))) {
+fn push_hist_f32(hist: &mut [u64], max_val: f32, v: f32, nd_ov: Option<f64>) {
+    if v.is_finite() && nd_ov != Some(f64::from(v)) {
         hist[v.clamp(0.0, max_val) as usize] += 1;
     }
 }
@@ -1113,7 +1108,7 @@ impl Acc {
     }
 
     #[inline(always)]
-    fn push_from_indices<const CHECK_HIST_ND_OV: bool>(
+    fn push_from_indices(
         &mut self,
         data: &BandData<'_>,
         params: ValueTransform,
@@ -1133,10 +1128,10 @@ impl Acc {
                 }),
             },
             Self::HistU8(hist) => for_each_f32_from_band(data, indices, |v| {
-                push_hist_f32::<CHECK_HIST_ND_OV>(&mut hist[..], 255.0, v, nd_ov);
+                push_hist_f32(&mut hist[..], 255.0, v, nd_ov);
             }),
             Self::HistU16(hist) => for_each_f32_from_band(data, indices, |v| {
-                push_hist_f32::<CHECK_HIST_ND_OV>(&mut hist[..], 65535.0, v, nd_ov);
+                push_hist_f32(&mut hist[..], 65535.0, v, nd_ov);
             }),
             Self::Floats(vals) => match (nd_ov, scale_offset) {
                 (None, None) => for_each_f32_from_band(data, indices, |v| {
@@ -1311,7 +1306,7 @@ impl Acc {
             }
             // Fallback if tile storage variant differs from band sample type
             (acc, _) => {
-                acc.push_from_indices::<false>(data, transform, UnmaskedRect { tw, x_max, y_max });
+                acc.push_from_indices(data, transform, UnmaskedRect { tw, x_max, y_max });
             }
         }
         Ok(())
@@ -1388,7 +1383,7 @@ impl Acc {
                 }
             }
             (acc, _) => {
-                acc.push_from_indices::<true>(
+                acc.push_from_indices(
                     data,
                     transform,
                     MaskedRect {
@@ -1415,7 +1410,7 @@ impl Acc {
             return Ok(());
         }
         validate_tile_rect(data, window.tile_width, window.x_max, window.y_max)?;
-        self.push_from_indices::<true>(
+        self.push_from_indices(
             data,
             params,
             StridedGrid {
@@ -1450,7 +1445,7 @@ impl Acc {
                 ))
             })?;
         validate_band_len(data, required)?;
-        self.push_from_indices::<true>(data, transform, CoordGrid { tw, xs, ys });
+        self.push_from_indices(data, transform, CoordGrid { tw, xs, ys });
         Ok(())
     }
 }
@@ -1682,6 +1677,32 @@ impl BandStatsAcc {
     ) -> Result<()> {
         self.acc
             .push_tile_coords(data, row_stride, xs, ys, self.transform)
+    }
+
+    /// Finalize an 8- or 16-bit unsigned integer histogram accumulator that was accumulated with
+    /// [`ValueTransform::IDENTITY`], binding `transform` at finalization time.
+    ///
+    /// Fails if this accumulator does not use integer histogram storage (`Uint1`/`Uint4`/`Uint8`/
+    /// `Uint12`/`Uint16`), already has a non-identity [`ValueTransform`] bound, or has an invalid
+    /// histogram request.
+    pub fn finish_raw_histogram(
+        mut self,
+        transform: ValueTransform,
+        denom_pixels: usize,
+        opts: &StatsOptions,
+    ) -> Result<BandStats> {
+        if !matches!(self.acc, Acc::HistU8(_) | Acc::HistU16(_)) {
+            return Err(Error::invalid(
+                "finish_raw_histogram requires an 8- or 16-bit unsigned integer histogram accumulator",
+            ));
+        }
+        if self.transform != ValueTransform::IDENTITY {
+            return Err(Error::invalid(
+                "finish_raw_histogram requires an accumulator constructed with ValueTransform::IDENTITY",
+            ));
+        }
+        self.transform = transform;
+        self.finish(denom_pixels, opts)
     }
 
     /// The band's statistics. `denom_pixels` is the number of pixels sampled, valid or not, for
@@ -1923,13 +1944,27 @@ fn sortable_u64_to_f64(k: u64) -> f64 {
 
 impl BandStatsAcc {
     fn finalize_hist(
-        hist: &[u64],
+        hist: &mut [u64],
         denom_pixels: usize,
         transform: ValueTransform,
         opts: &StatsOptions,
         dtype: HistDtype,
     ) -> BandStats {
         let (unscale, scale, offset) = (transform.unscale(), transform.scale(), transform.offset());
+        let to_val = |k: usize| -> f64 {
+            if unscale {
+                (k as f64) * scale + offset
+            } else {
+                k as f64
+            }
+        };
+        if unscale {
+            for (k, c) in hist.iter_mut().enumerate() {
+                if *c > 0 && !to_val(k).is_finite() {
+                    *c = 0;
+                }
+            }
+        }
         let valid_px: usize = hist.iter().map(|&c| c as usize).sum();
         let masked_px = denom_pixels.saturating_sub(valid_px);
         let valid_pct = if denom_pixels > 0 {
@@ -1941,13 +1976,6 @@ impl BandStatsAcc {
             return BandStats::empty(StatCount::Int(masked_px), opts, dtype);
         }
         let reverse = unscale && scale < 0.0;
-        let to_val = |k: usize| -> f64 {
-            if unscale {
-                (k as f64) * scale + offset
-            } else {
-                k as f64
-            }
-        };
         let rank_med = quantile_rank(valid_px, 0.5);
         let p_ranks: Vec<usize> = opts
             .percentiles

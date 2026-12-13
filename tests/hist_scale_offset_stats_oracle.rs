@@ -247,7 +247,6 @@ fn u16_histogram_stats_match_exact_scaled_mean_std_and_sorted_f64_path() {
 /// Regression oracle for #80 (part 1): post-ValueTransform infinities must be filtered
 /// identically to float ingestion paths (`BandStatsAcc::from_f64_vec`).
 #[test]
-#[ignore = "tracks #80: finalize_hist retains post-transform ±inf"]
 fn hist_filters_post_transform_infinities_80() {
     let opts = StatsOptions::default();
     let vt = ValueTransform::IDENTITY
