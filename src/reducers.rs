@@ -11,7 +11,7 @@ use crate::coverage::{
     AreaModel, COV_EPS, CellAreas, Coverage, CoveredAreas, PIXEL_SET_EPS, snap_near_int,
 };
 use crate::error::{Error, Result};
-use crate::grid::Grid;
+use crate::grid::{Grid, Window};
 use crate::histogram::{HistDtype, sorted_bin_ranges};
 use crate::polygon::{GeomKind, PolygonMask};
 
@@ -161,6 +161,57 @@ impl<T: Sample> PixelReader for &[T] {
     #[inline(always)]
     fn get(&self, idx: usize) -> T {
         self[idx]
+    }
+}
+
+/// Maps dense sub-window indices (`row * win_width + col`) into a full-grid [`PixelReader`].
+struct WindowReader<P> {
+    inner: P,
+    grid_width: usize,
+    col0: usize,
+    row0: usize,
+    win_width: usize,
+}
+
+impl<P: PixelReader> PixelReader for WindowReader<P> {
+    type Sample = P::Sample;
+
+    #[inline(always)]
+    fn get(&self, idx: usize) -> Self::Sample {
+        let row = idx / self.win_width;
+        let col = idx - row * self.win_width;
+        self.inner
+            .get((self.row0 + row) * self.grid_width + (self.col0 + col))
+    }
+}
+
+fn weighted_stats_in_window<P: PixelReader>(
+    pixels: P,
+    grid_width: usize,
+    win: Window,
+    cov: &[f64],
+    geom: Geom<'_>,
+    opts: &StatsOptions,
+) -> BandStats {
+    if win.width == 0
+        || win.height == 0
+        || (win.col0 == 0 && win.row0 == 0 && win.width == grid_width)
+    {
+        weighted_stats_inner(pixels, cov, (win.width, win.height), geom, opts)
+    } else {
+        weighted_stats_inner(
+            WindowReader {
+                inner: pixels,
+                grid_width,
+                col0: win.col0,
+                row0: win.row0,
+                win_width: win.width,
+            },
+            cov,
+            (win.width, win.height),
+            geom,
+            opts,
+        )
     }
 }
 
@@ -354,26 +405,45 @@ fn weighted_band_stats_inner(
     geom: Geom<'_>,
     opts: &StatsOptions,
 ) -> BandStats {
+    let win = Window {
+        col0: 0,
+        row0: 0,
+        width: dims.0,
+        height: dims.1,
+    };
+    weighted_band_stats_in_window(data, dims.0, win, cov, geom, opts)
+}
+
+fn weighted_band_stats_in_window(
+    data: &BandData<'_>,
+    grid_width: usize,
+    win: Window,
+    cov: &[f64],
+    geom: Geom<'_>,
+    opts: &StatsOptions,
+) -> BandStats {
     match data {
-        BandData::F32(s) => weighted_stats_inner(&s[..], cov, dims, geom, opts),
-        BandData::F64(s) => weighted_stats_inner(&s[..], cov, dims, geom, opts),
-        BandData::U8 { data, nodata } => weighted_stats_inner(
+        BandData::F32(s) => weighted_stats_in_window(&s[..], grid_width, win, cov, geom, opts),
+        BandData::F64(s) => weighted_stats_in_window(&s[..], grid_width, win, cov, geom, opts),
+        BandData::U8 { data, nodata } => weighted_stats_in_window(
             U8Reader {
                 data,
                 nodata: *nodata,
             },
+            grid_width,
+            win,
             cov,
-            dims,
             geom,
             opts,
         ),
-        BandData::U16 { data, nodata } => weighted_stats_inner(
+        BandData::U16 { data, nodata } => weighted_stats_in_window(
             U16Reader {
                 data,
                 nodata: *nodata,
             },
+            grid_width,
+            win,
             cov,
-            dims,
             geom,
             opts,
         ),
@@ -381,14 +451,15 @@ fn weighted_band_stats_inner(
             rgb,
             channel,
             nodata,
-        } => weighted_stats_inner(
+        } => weighted_stats_in_window(
             RgbU8Reader {
                 rgb,
                 ch: usize::from(*channel),
                 nodata: *nodata,
             },
+            grid_width,
+            win,
             cov,
-            dims,
             geom,
             opts,
         ),
@@ -396,14 +467,15 @@ fn weighted_band_stats_inner(
             data,
             nodata,
             valid,
-        } => weighted_stats_inner(
+        } => weighted_stats_in_window(
             I64Reader {
                 data,
                 nodata: *nodata,
                 valid: valid.as_deref(),
             },
+            grid_width,
+            win,
             cov,
-            dims,
             geom,
             opts,
         ),
@@ -411,29 +483,50 @@ fn weighted_band_stats_inner(
             data,
             nodata,
             valid,
-        } => weighted_stats_inner(
+        } => weighted_stats_in_window(
             U64Reader {
                 data,
                 nodata: *nodata,
                 valid: valid.as_deref(),
             },
+            grid_width,
+            win,
             cov,
-            dims,
             geom,
             opts,
         ),
-        BandData::ComplexF32Planar { re, im } => {
-            weighted_stats_inner(ComplexF32PlanarReader { re, im }, cov, dims, geom, opts)
-        }
-        BandData::ComplexF32Interleaved(s) => {
-            weighted_stats_inner(ComplexF32InterleavedReader(s), cov, dims, geom, opts)
-        }
-        BandData::ComplexF64Planar { re, im } => {
-            weighted_stats_inner(ComplexF64PlanarReader { re, im }, cov, dims, geom, opts)
-        }
-        BandData::ComplexF64Interleaved(s) => {
-            weighted_stats_inner(ComplexF64InterleavedReader(s), cov, dims, geom, opts)
-        }
+        BandData::ComplexF32Planar { re, im } => weighted_stats_in_window(
+            ComplexF32PlanarReader { re, im },
+            grid_width,
+            win,
+            cov,
+            geom,
+            opts,
+        ),
+        BandData::ComplexF32Interleaved(s) => weighted_stats_in_window(
+            ComplexF32InterleavedReader(s),
+            grid_width,
+            win,
+            cov,
+            geom,
+            opts,
+        ),
+        BandData::ComplexF64Planar { re, im } => weighted_stats_in_window(
+            ComplexF64PlanarReader { re, im },
+            grid_width,
+            win,
+            cov,
+            geom,
+            opts,
+        ),
+        BandData::ComplexF64Interleaved(s) => weighted_stats_in_window(
+            ComplexF64InterleavedReader(s),
+            grid_width,
+            win,
+            cov,
+            geom,
+            opts,
+        ),
     }
 }
 
@@ -1470,14 +1563,25 @@ fn zonal_reduce_with(
     grid: &Grid,
     mask: &PolygonMask,
     crs: Option<CrsMapping<'_>>,
-    reduce: impl FnOnce(&[f64], (usize, usize), Geom<'_>) -> Vec<BandStats>,
+    reduce: impl FnOnce(&[f64], Window, Geom<'_>) -> Vec<BandStats>,
 ) -> Result<Vec<BandStats>> {
-    let full = grid.window();
     let projected = match crs {
         Some(m) => mask.project_with(grid, m.lonlat_to_grid),
         None => mask.project(grid),
     };
-    let mut cov = projected.polygon_coverage_in(full, Coverage::DEFAULT_MAX_CELLS)?;
+    let Some(win) = projected.window() else {
+        let empty_area = AreaModel::Constant(0.0);
+        let weights = match projected.kind() {
+            Some(GeomKind::Polygon) => Geom::Polygon {
+                areas: AreaLookup::Cells(&empty_area),
+                total_area_px: Some(projected.union_area_px(None)),
+            },
+            Some(GeomKind::Line) => Geom::Line { line_len_m: &[] },
+            Some(GeomKind::Point) | None => Geom::Point,
+        };
+        return Ok(reduce(&[], Window::default(), weights));
+    };
+    let mut cov = projected.polygon_coverage_in(win, Coverage::DEFAULT_MAX_CELLS)?;
     let t = grid.affine();
     let to_lonlat = crs.map(|m| m.grid_to_lonlat);
     let covered;
@@ -1487,9 +1591,9 @@ fn zonal_reduce_with(
         Some(GeomKind::Polygon) => {
             let planar = to_lonlat.is_none() && !grid.is_geographic();
             cells = match to_lonlat {
-                Some(f) => CellAreas::from_mapping(grid, full, f),
+                Some(f) => CellAreas::from_mapping(grid, win, f),
                 None if planar => CellAreas::equal_area(grid, 1.0)?,
-                None => CellAreas::geographic(grid, full),
+                None => CellAreas::geographic(grid, win),
             };
             let px_to_lonlat = |x: f64, y: f64| {
                 let (gx, gy) = t.forward(x, y);
@@ -1500,7 +1604,7 @@ fn zonal_reduce_with(
             covered = covered_vals;
             let total_area_px = Some(projected.union_area_px(Some(&cov)));
             let areas = match &covered {
-                Some(values) => AreaLookup::Covered(values, full.width),
+                Some(values) => AreaLookup::Covered(values, win.width),
                 None => AreaLookup::Cells(cells.model()),
             };
             Geom::Polygon {
@@ -1509,7 +1613,7 @@ fn zonal_reduce_with(
             }
         }
         Some(GeomKind::Line) => {
-            line_len_m = projected.line_lengths_in(full, to_lonlat)?;
+            line_len_m = projected.line_lengths_in(win, to_lonlat)?;
             Geom::Line {
                 line_len_m: &line_len_m,
             }
@@ -1517,7 +1621,7 @@ fn zonal_reduce_with(
         Some(GeomKind::Point) | None => Geom::Point,
     };
     projected.add_lines_and_points(&mut cov);
-    Ok(reduce(cov.as_slice(), (full.width, full.height), weights))
+    Ok(reduce(cov.as_slice(), win, weights))
 }
 
 /// Exact zonal statistics of a single band (`width * height` row-major samples covering `grid`)
@@ -1588,10 +1692,10 @@ pub fn zonal_stats<T: Sample>(
             });
         }
     }
-    zonal_reduce_with(grid, mask, crs, |cov, dims, weights| {
+    zonal_reduce_with(grid, mask, crs, |cov, win, weights| {
         bands
             .iter()
-            .map(|&band| weighted_stats_inner(band, cov, dims, weights, opts))
+            .map(|&band| weighted_stats_in_window(band, full.width, win, cov, weights, opts))
             .collect()
     })
 }
@@ -1630,10 +1734,10 @@ pub fn zonal_band_stats(
     for band in bands {
         band.validate_exact_len("band", n)?;
     }
-    zonal_reduce_with(grid, mask, crs, |cov, dims, weights| {
+    zonal_reduce_with(grid, mask, crs, |cov, win, weights| {
         bands
             .iter()
-            .map(|band| weighted_band_stats_inner(band, cov, dims, weights, opts))
+            .map(|band| weighted_band_stats_in_window(band, full.width, win, cov, weights, opts))
             .collect()
     })
 }
