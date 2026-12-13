@@ -1000,23 +1000,30 @@ fn parse_class_id_usize(
         ZoneValue::Null => Ok(None),
         ZoneValue::Bool(b) => check_bounds(usize::from(*b), b.to_string()),
         ZoneValue::Int(i) => {
-            if *i < 0 {
-                return Err(Error::InvalidClassId {
-                    value: i.to_string(),
-                    num_classes,
-                });
-            }
-            check_bounds(*i as usize, i.to_string())
+            let idx = usize::try_from(*i).map_err(|_| Error::InvalidClassId {
+                value: i.to_string(),
+                num_classes,
+            })?;
+            check_bounds(idx, i.to_string())
         }
-        ZoneValue::UInt(u) => check_bounds(*u as usize, u.to_string()),
+        ZoneValue::UInt(u) => {
+            let idx = usize::try_from(*u).map_err(|_| Error::InvalidClassId {
+                value: u.to_string(),
+                num_classes,
+            })?;
+            check_bounds(idx, u.to_string())
+        }
         ZoneValue::Float(f) => {
-            if !f.is_finite() || f.fract() != 0.0 || *f < 0.0 || *f >= num_classes as f64 {
+            if !f.is_finite() {
+                return Ok(None);
+            }
+            if f.fract() != 0.0 || *f < 0.0 || *f >= num_classes as f64 {
                 return Err(Error::InvalidClassId {
                     value: f.to_string(),
                     num_classes,
                 });
             }
-            Ok(Some(*f as usize))
+            check_bounds(*f as usize, f.to_string())
         }
         ZoneValue::String(s) | ZoneValue::Json(s) => {
             let idx = if let Some(map) = class_map {
