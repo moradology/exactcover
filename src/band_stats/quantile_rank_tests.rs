@@ -187,30 +187,85 @@ fn weighted_step_stats_edge_cases() {
     assert_eq!(single["unique"].as_f64().unwrap(), 1.0);
     assert_eq!(single["percentile_50"].as_f64().unwrap(), 42.25);
 
-    // 3. Zero-weight pixels mixed with non-uniform weights: step quantiles follow cumulative weight.
-    let weighted_opts = StatsOptions::default().with_percentiles([10.0, 50.0, 90.0]);
+    // 3. Zero-weight pixels mixed with non-uniform weights: zero-weight cells are excluded,
+    //    and step quantiles follow cumulative weight over covered cells.
+    let weighted_opts =
+        StatsOptions::default().with_percentiles([0.0, 10.0, 25.0, 50.0, 90.0, 100.0]);
     let weighted = stats_json(
         &weighted_step_stats(
             &[10.0, 20.0, 30.0, 40.0],
-            &[0.0, 0.25, 0.75, 0.0],
+            &[-0.0, 0.25, 0.75, 0.0],
             &weighted_opts,
         )
         .unwrap(),
     );
     // count = 1.0, sum = 0.25*20 + 0.75*30 = 27.5, mean = 27.5
+    assert_eq!(weighted["min"].as_f64().unwrap(), 20.0);
+    assert_eq!(weighted["max"].as_f64().unwrap(), 30.0);
+    assert_eq!(weighted["unique"].as_f64().unwrap(), 2.0);
+    assert_eq!(weighted["valid_pixels"].as_f64().unwrap(), 2.0);
+    assert_eq!(weighted["masked_pixels"].as_f64().unwrap(), 0.0);
+    assert_eq!(weighted["valid_percent"].as_f64().unwrap(), 100.0);
     assert!((weighted["count"].as_f64().unwrap() - 1.0).abs() < 1e-6);
     assert!((weighted["mean"].as_f64().unwrap() - 27.5).abs() < 1e-6);
+    assert_eq!(weighted["percentile_0"].as_f64().unwrap(), 20.0);
     assert_eq!(weighted["percentile_10"].as_f64().unwrap(), 20.0);
+    assert_eq!(weighted["percentile_25"].as_f64().unwrap(), 20.0);
     assert_eq!(weighted["percentile_50"].as_f64().unwrap(), 30.0);
     assert_eq!(weighted["percentile_90"].as_f64().unwrap(), 30.0);
+    assert_eq!(weighted["percentile_100"].as_f64().unwrap(), 30.0);
 
-    // 4. Categorical mode with explicit categories (including unseen category 99).
+    // 3b. All-zero coverage weights -> empty stats (no NaN mean/std), 0 masked/valid.
+    let all_zero = weighted_step_stats(&[10.0, 20.0], &[0.0, 0.0], &weighted_opts).unwrap();
+    assert!(all_zero.min.is_none());
+    assert!(all_zero.max.is_none());
+    assert!(all_zero.mean.is_none());
+    assert!(all_zero.std.is_none());
+    assert!(all_zero.median.is_none());
+    assert!(all_zero.majority.is_none());
+    assert!(all_zero.minority.is_none());
+    assert_eq!(all_zero.count, StatCount::Float(0.0));
+    assert_eq!(all_zero.valid_pixels, StatCount::Float(0.0));
+    assert_eq!(all_zero.masked_pixels, StatCount::Float(0.0));
+    assert_eq!(all_zero.valid_percent, 0.0);
+    assert!(all_zero.percentiles.iter().all(|(_, v)| v.is_none()));
+
+    // 3c. Masked/valid counts are computed over covered cells only.
+    let partial = weighted_step_stats(
+        &[10.0, 20.0, f64::NAN, 40.0],
+        &[0.0, 0.5, 0.5, 0.0],
+        &weighted_opts,
+    )
+    .unwrap();
+    assert_eq!(partial.min, Some(StatScalar::F64(20.0)));
+    assert_eq!(partial.max, Some(StatScalar::F64(20.0)));
+    assert_eq!(partial.valid_pixels, StatCount::Float(1.0));
+    assert_eq!(partial.masked_pixels, StatCount::Float(1.0));
+    assert_eq!(partial.valid_percent, 50.0);
+
+    // 3d. Negative or non-finite coverage weights return Error::InvalidMeasure
+    //     (even when paired with a NaN value).
+    for bad_w in [-0.1_f32, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let err = weighted_step_stats(&[1.0, f64::NAN], &[1.0, bad_w], &opts).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                crate::Error::InvalidMeasure {
+                    what: "coverage",
+                    ..
+                }
+            ),
+            "expected InvalidMeasure for weight {bad_w}, got {err:?}"
+        );
+    }
+
+    // 4. Categorical mode with explicit categories (including unseen category 99 and zero-weight cells).
     let cat_opts = StatsOptions::default().with_histogram(HistogramSpec::Categorical {
         categories: Some(vec![1.0, 2.0, 99.0]),
     });
     let cat = weighted_step_stats(
-        &[2.0, 1.0, 2.0, 2.0, 3.0],
-        &[1.0, 1.0, 1.0, 1.0, 1.0],
+        &[2.0, 1.0, 2.0, 2.0, 3.0, 99.0],
+        &[1.0, 1.0, 1.0, 1.0, 1.0, 0.0],
         &cat_opts,
     )
     .unwrap();
