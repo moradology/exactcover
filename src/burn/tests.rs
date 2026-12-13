@@ -1048,15 +1048,50 @@ fn exact_fractional_same_class_overlap_clamps_to_one() {
 #[test]
 fn exact_fractional_rejects_out_of_range_class_index() {
     let grid = planar(utm_grid(0.0, 4.0, 1.0), 4, 4);
-    let f = feat(
-        ZoneGeometry::Polygon(vec![rect(0.0, 0.0, 2.0, 2.0)]),
-        vec![("cls", ZoneValue::Int(3))],
-    );
-    let res = burn(&grid, &[f], fractional_classes("cls", 3, None));
-    assert!(matches!(
-        res,
-        Err(Error::InvalidClassId { num_classes: 3, .. })
-    ));
+    for bad in [
+        ZoneValue::Int(-1),
+        ZoneValue::Int(3),
+        ZoneValue::Int(1_i64 << 32),
+        ZoneValue::UInt(1_u64 << 32),
+        ZoneValue::UInt(u64::MAX),
+        ZoneValue::Float(-1.0),
+        ZoneValue::Float(1.5),
+        ZoneValue::Float(3.0),
+        ZoneValue::Float((1_u64 << 32) as f64),
+        ZoneValue::Float(f64::MAX),
+        ZoneValue::String("18446744073709551616".into()),
+    ] {
+        let f = feat(
+            ZoneGeometry::Polygon(vec![rect(0.0, 0.0, 2.0, 2.0)]),
+            vec![("cls", bad.clone())],
+        );
+        let res = burn(&grid, &[f], fractional_classes("cls", 3, None));
+        assert!(
+            matches!(res, Err(Error::InvalidClassId { num_classes: 3, .. })),
+            "expected InvalidClassId for {bad:?}, got {res:?}"
+        );
+    }
+
+    // Non-finite Float attributes are skipped cleanly in both ClassId and FractionalClasses.
+    for non_finite in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let f = feat(
+            ZoneGeometry::Polygon(vec![rect(0.0, 0.0, 4.0, 4.0)]),
+            vec![("cls", ZoneValue::Float(non_finite))],
+        );
+        let cls_out = unwrap_i32(
+            burn(
+                &grid,
+                std::slice::from_ref(&f),
+                class_id("cls", 7, BurnMerge::Last),
+            )
+            .unwrap(),
+        );
+        assert!(cls_out.iter().all(|&v| v == 7));
+        let (frac_out, classes) =
+            unwrap_fractions(burn(&grid, &[f], fractional_classes("cls", 3, None)).unwrap());
+        assert_eq!(classes, 3);
+        assert!(frac_out.iter().all(|&v| v == 0.0));
+    }
 }
 
 #[test]

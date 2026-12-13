@@ -1600,13 +1600,13 @@ pub(crate) fn rasterize_lines_and_points_into(
     let r_min_f = r0_i as f64;
     let c_max_f = (c0_i + win_w as i64) as f64;
     let r_max_f = (r0_i + win_h as i64) as f64;
-    const EDGE_EPS: f64 = 1e-9;
+    const POINT_EDGE_EPS: f64 = 1e-9;
     for &[px, py] in points_px {
         if px.is_finite() && py.is_finite() {
-            if px < c_min_f - EDGE_EPS
-                || px > c_max_f + EDGE_EPS
-                || py < r_min_f - EDGE_EPS
-                || py > r_max_f + EDGE_EPS
+            if px < c_min_f - POINT_EDGE_EPS
+                || px > c_max_f + POINT_EDGE_EPS
+                || py < r_min_f - POINT_EDGE_EPS
+                || py > r_max_f + POINT_EDGE_EPS
             {
                 continue;
             }
@@ -3391,11 +3391,31 @@ impl PolygonMask {
             }
         }
 
+        const POINT_EDGE_EPS: f64 = 1e-9;
+        let wf = proj.width as f64;
+        let hf = proj.height as f64;
         let mut pts_px = Vec::with_capacity(self.points().len());
         for &[x, y] in self.points() {
             if let Some([c, r]) = proj.point_to_pixel(x, y)
-                && bounds.include_padded(c, r, 1.0)
+                && c.is_finite()
+                && r.is_finite()
             {
+                // Match `rasterize_lines_and_points_into`'s boundary semantics: a point within
+                // `POINT_EDGE_EPS` of the grid boundary lands in the edge pixel rather than
+                // collapsing `projected.window()` to empty on the right/bottom grid border.
+                if proj.width > 0
+                    && proj.height > 0
+                    && c >= -POINT_EDGE_EPS
+                    && c <= wf + POINT_EDGE_EPS
+                    && r >= -POINT_EDGE_EPS
+                    && r <= hf + POINT_EDGE_EPS
+                {
+                    let bc = c.clamp(0.0, (proj.width - 1) as f64);
+                    let br = r.clamp(0.0, (proj.height - 1) as f64);
+                    bounds.include_padded(bc, br, 1.0);
+                } else {
+                    bounds.include_padded(c, r, 1.0);
+                }
                 pts_px.push([c, r]);
             }
         }
