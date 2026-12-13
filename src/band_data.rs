@@ -62,19 +62,26 @@ impl SampleType {
     }
 }
 
-/// Complex magnitude `hypot(re, im)` in `f32`, yielding `NaN` if either component is non-finite.
+/// Complex magnitude `hypot(re, im)` of `f32` components computed directly in `f64`
+/// without narrowing through `f32`, yielding `NaN` if either component is non-finite.
 ///
-/// Widens to `f64` so intermediate `re^2 + im^2` can never overflow or underflow for any finite
-/// `f32` inputs (even `f32::MAX` or smallest subnormals) while compiling to hardware `sqrt`
-/// without a `libm` call.
+/// Intermediate `re^2 + im^2` can never overflow or underflow for any finite `f32` inputs
+/// (even `f32::MAX` or smallest subnormals) while compiling to hardware `sqrt` without a
+/// `libm` call.
 #[inline(always)]
-pub(crate) fn complex_mag_f32(re: f32, im: f32) -> f32 {
+pub(crate) fn complex_mag_f32_as_f64(re: f32, im: f32) -> f64 {
     if !(re.is_finite() && im.is_finite()) {
-        return f32::NAN;
+        return f64::NAN;
     }
     let r = f64::from(re);
     let i = f64::from(im);
-    (r * r + i * i).sqrt() as f32
+    (r * r + i * i).sqrt()
+}
+
+/// Complex magnitude `hypot(re, im)` in `f32`, yielding `NaN` if either component is non-finite.
+#[inline(always)]
+pub(crate) fn complex_mag_f32(re: f32, im: f32) -> f32 {
+    complex_mag_f32_as_f64(re, im) as f32
 }
 
 /// Complex magnitude `hypot(re, im)` in `f64`, yielding `NaN` if either component is non-finite.
@@ -363,7 +370,8 @@ impl BandData<'_> {
                 channel,
                 nodata,
             } => {
-                let v = rgb[idx * 3 + usize::from(*channel)];
+                let pos = idx.saturating_mul(3).saturating_add(usize::from(*channel));
+                let v = rgb[pos];
                 if *nodata == Some(v) {
                     f32::NAN
                 } else {
@@ -372,12 +380,12 @@ impl BandData<'_> {
             }
             Self::ComplexF32Planar { re, im } => complex_mag_f32(re[idx], im[idx]),
             Self::ComplexF32Interleaved(s) => {
-                let base = idx * 2;
+                let base = idx.saturating_mul(2);
                 complex_mag_f32(s[base], s[base + 1])
             }
             Self::ComplexF64Planar { re, im } => complex_mag_f64(re[idx], im[idx]) as f32,
             Self::ComplexF64Interleaved(s) => {
-                let base = idx * 2;
+                let base = idx.saturating_mul(2);
                 complex_mag_f64(s[base], s[base + 1]) as f32
             }
         }
@@ -440,21 +448,22 @@ impl BandData<'_> {
                 channel,
                 nodata,
             } => {
-                let v = rgb[idx * 3 + usize::from(*channel)];
+                let pos = idx.saturating_mul(3).saturating_add(usize::from(*channel));
+                let v = rgb[pos];
                 if *nodata == Some(v) {
                     f64::NAN
                 } else {
                     f64::from(v)
                 }
             }
-            Self::ComplexF32Planar { re, im } => f64::from(complex_mag_f32(re[idx], im[idx])),
+            Self::ComplexF32Planar { re, im } => complex_mag_f32_as_f64(re[idx], im[idx]),
             Self::ComplexF32Interleaved(s) => {
-                let base = idx * 2;
-                f64::from(complex_mag_f32(s[base], s[base + 1]))
+                let base = idx.saturating_mul(2);
+                complex_mag_f32_as_f64(s[base], s[base + 1])
             }
             Self::ComplexF64Planar { re, im } => complex_mag_f64(re[idx], im[idx]),
             Self::ComplexF64Interleaved(s) => {
-                let base = idx * 2;
+                let base = idx.saturating_mul(2);
                 complex_mag_f64(s[base], s[base + 1])
             }
         }
@@ -726,5 +735,53 @@ mod tests {
         let u16s = [1000_u16];
         assert_eq!(BandData::from(u16s.as_slice()).get_f64(0), 1000.0);
         assert_eq!(BandData::from(vec![2000_u16]).get_f64(0), 2000.0);
+    }
+
+    #[test]
+    fn get_f64_complex_f32_preserves_f64_range_and_precision() {
+        let inter = BandData::complex_f32_interleaved(&[f32::MAX, f32::MAX, 1.0, 1.0][..]);
+        let planar = BandData::complex_f32_planar(&[f32::MAX, 1.0][..], &[f32::MAX, 1.0][..]);
+        let expected_max = f64::from(f32::MAX).hypot(f64::from(f32::MAX));
+        for band in [&inter, &planar] {
+            let max_mag = band.get_f64(0);
+            assert!(
+                max_mag.is_finite(),
+                "expected finite f64 magnitude, got {max_mag}"
+            );
+            assert!(
+                (max_mag - expected_max).abs() <= expected_max * 1e-15,
+                "got {max_mag}, expected {expected_max}"
+            );
+            let unit_mag = band.get_f64(1);
+            assert!(
+                (unit_mag - std::f64::consts::SQRT_2).abs() <= 1e-15,
+                "expected full f64 SQRT_2 precision, got {unit_mag}"
+            );
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "index out of bounds")]
+    fn get_f64_complex_interleaved_panics_on_wrapping_index() {
+        let band = BandData::complex_f32_interleaved(&[3.0_f32, 4.0][..]);
+        let _ = band.get_f64(usize::MAX / 2 + 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "index out of bounds")]
+    fn get_f32_complex_f64_interleaved_panics_on_wrapping_index() {
+        let band = BandData::complex_f64_interleaved(&[3.0_f64, 4.0][..]);
+        let _ = band.get_f32(usize::MAX / 2 + 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "index out of bounds")]
+    fn get_f64_rgb_interleaved_panics_on_wrapping_index() {
+        let band = BandData::RgbU8Channel {
+            rgb: Cow::Borrowed(&[10u8, 20, 30]),
+            channel: 1,
+            nodata: None,
+        };
+        let _ = band.get_f64(usize::MAX / 3 + 1);
     }
 }
