@@ -375,6 +375,12 @@ fn burn_discrete_asymmetric_long_edge_orientation_invariant_79() {
     let cw = burn_constant_mask(&grid, vec![vec![a, c, b, a]]);
 
     // Exact crossing at y = 0.5 is x = 1/12 < 0.5, so cell (0, 0) center (0.5, 0.5) is outside.
-    assert_eq!(ccw, cw, "reversed ring orientation flipped pixel classification");
-    assert_eq!(ccw[0], 0, "cell (0, 0) center (0.5, 0.5) is strictly outside x = 1/12");
+    assert_eq!(
+        ccw, cw,
+        "reversed ring orientation flipped pixel classification"
+    );
+    assert_eq!(
+        ccw[0], 0,
+        "cell (0, 0) center (0.5, 0.5) is strictly outside x = 1/12"
+    );
 }
