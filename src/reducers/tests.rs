@@ -917,3 +917,139 @@ fn streaming_zonal_acc_push_coverage_and_push_slice_fast_path() {
         })
     ));
 }
+
+#[test]
+fn zonal_stats_restricts_work_to_projected_window_and_short_circuits_off_grid() {
+    use std::cell::Cell;
+
+    // 1000 x 1000 grid over [0..10, 0..10] deg (0.01 deg/px).
+    let (w, h) = (1000usize, 1000usize);
+    let grid =
+        Grid::from_bbox([0.0, 0.0, 10.0, 10.0], w as u32, h as u32, GridKind::Planar).unwrap();
+    let band_u8: Vec<u8> = (0..w * h).map(|i| ((i % 251) + 1) as u8).collect();
+    let band_f32: Vec<f32> = band_u8.iter().map(|&v| f32::from(v)).collect();
+
+    // Small 4x4-pixel polygon near the middle of the 1000x1000 grid: [5.00..5.04, 5.00..5.04].
+    let small_poly = ZoneGeometry::Polygon(vec![vec![
+        [5.00, 5.00],
+        [5.04, 5.00],
+        [5.04, 5.04],
+        [5.00, 5.04],
+    ]]);
+    let mask = PolygonMask::from_geometry(&small_poly).unwrap();
+
+    let calls = Cell::new(0usize);
+    let lonlat_to_grid = |x: f64, y: f64| Some((x, y));
+    let grid_to_lonlat = |x: f64, y: f64| {
+        calls.set(calls.get() + 1);
+        (x, y)
+    };
+    let crs = CrsMapping {
+        lonlat_to_grid: &lonlat_to_grid,
+        grid_to_lonlat: &grid_to_lonlat,
+    };
+
+    let opts = StatsOptions::default();
+    let stats_f32 = zonal_stats_band(&grid, &mask, &band_f32, &opts, Some(crs)).unwrap();
+    let poly_calls = calls.get();
+    // 4x4 window has (4+1)*(4+1) = 25 lattice nodes (plus any fractional boundary points);
+    // full-grid evaluation would call grid_to_lonlat > 1,000,000 times.
+    assert!(
+        poly_calls > 0 && poly_calls < 200,
+        "expected grid_to_lonlat calls bounded by projected.window(), got {poly_calls}"
+    );
+    assert_eq!(stats_f32.count.as_f64(), 16.0);
+
+    // Independently verify exact sample values at the nonzero-offset window (rows 496..500, cols 500..504).
+    // Grid origin is top-left (x=0..10 -> col=0..1000, y=10..0 -> row=0..1000), so y in [5.00, 5.04]
+    // maps to rows [496, 500) and x in [5.00, 5.04] maps to cols [500, 504).
+    let mut expected_vals = Vec::with_capacity(16);
+    for row in 496..500 {
+        for col in 500..504 {
+            expected_vals.push(f64::from(band_u8[row * w + col]));
+        }
+    }
+    let expected_sum: f64 = expected_vals.iter().sum();
+    let expected_min = expected_vals.iter().copied().fold(f64::INFINITY, f64::min);
+    let expected_max = expected_vals
+        .iter()
+        .copied()
+        .fold(f64::NEG_INFINITY, f64::max);
+    assert!((stats_f32.sum - expected_sum).abs() < 1e-6);
+    assert_eq!(stats_f32.min.unwrap().as_f64(), expected_min);
+    assert_eq!(stats_f32.max.unwrap().as_f64(), expected_max);
+
+    let cov_opts = StatsOptions {
+        weighting: Weighting::Coverage,
+        ..StatsOptions::default()
+    };
+    let stats_cov = zonal_stats_band(&grid, &mask, &band_f32, &cov_opts, Some(crs)).unwrap();
+    assert!((stats_cov.mean.unwrap() - expected_sum / 16.0).abs() < 1e-6);
+
+    // Typed BandData path must agree exactly on the sub-window.
+    let stats_u8 = zonal_band_stats(
+        &grid,
+        &mask,
+        &[BandData::U8 {
+            data: std::borrow::Cow::Borrowed(&band_u8),
+            nodata: None,
+        }],
+        &opts,
+        Some(crs),
+    )
+    .unwrap();
+    assert_eq!(stats_u8[0], stats_f32);
+
+    // Off-grid polygon: projected.window() is None -> zero grid_to_lonlat calls, empty stats
+    // with off-grid masked_pixels preserved.
+    let off_grid = ZoneGeometry::Polygon(vec![vec![
+        [20.0, 20.0],
+        [20.02, 20.0],
+        [20.02, 20.02],
+        [20.0, 20.02],
+    ]]);
+    let off_mask = PolygonMask::from_geometry(&off_grid).unwrap();
+    calls.set(0);
+    let off_stats = zonal_stats_band(&grid, &off_mask, &band_f32, &opts, Some(crs)).unwrap();
+    assert_eq!(calls.get(), 0, "off-grid mask must not call grid_to_lonlat");
+    assert!(off_stats.mean.is_none());
+    assert_eq!(off_stats.count.as_f64(), 0.0);
+    assert!((off_stats.masked_pixels.as_f64() - 4.0).abs() < 1e-6);
+}
+
+#[test]
+fn zonal_stats_preserves_points_on_right_and_bottom_grid_boundaries() {
+    // 10x10 planar grid over [0..10, 0..10]; pixel (col, row) has unique value row * 10 + col.
+    let grid = Grid::from_bbox([0.0, 0.0, 10.0, 10.0], 10, 10, GridKind::Planar).unwrap();
+    let band: Vec<f32> = (0..100).map(|i| i as f32).collect();
+    let opts = StatsOptions::default();
+
+    // Right edge: x = 10.0, y = 5.5 -> col = 9 (clamped from 10), row = 4 -> value 49.
+    let right_mask = PolygonMask::from_geometry(&ZoneGeometry::Point([10.0, 5.5])).unwrap();
+    let right_stats = zonal_stats_band(&grid, &right_mask, &band, &opts, None).unwrap();
+    assert_eq!(right_stats.count.as_f64(), 1.0);
+    assert_eq!(right_stats.mean, Some(49.0));
+
+    // Bottom edge: x = 5.5, y = 0.0 -> col = 5, row = 9 (clamped from 10) -> value 95.
+    let bottom_mask = PolygonMask::from_geometry(&ZoneGeometry::Point([5.5, 0.0])).unwrap();
+    let bottom_stats = zonal_stats_band(&grid, &bottom_mask, &band, &opts, None).unwrap();
+    assert_eq!(bottom_stats.count.as_f64(), 1.0);
+    assert_eq!(bottom_stats.mean, Some(95.0));
+
+    // Bottom-right corner: x = 10.0, y = 0.0 -> col = 9, row = 9 -> value 99.
+    let corner_mask = PolygonMask::from_geometry(&ZoneGeometry::Point([10.0, 0.0])).unwrap();
+    let corner_stats = zonal_stats_band(&grid, &corner_mask, &band, &opts, None).unwrap();
+    assert_eq!(corner_stats.count.as_f64(), 1.0);
+    assert_eq!(corner_stats.mean, Some(99.0));
+
+    // MultiPoint combining interior + right/bottom boundary points.
+    let multi_mask = PolygonMask::from_geometry(&ZoneGeometry::MultiPoint(vec![
+        [1.5, 8.5],  // col=1, row=1 -> 11
+        [10.0, 5.5], // col=9, row=4 -> 49
+        [10.0, 0.0], // col=9, row=9 -> 99
+    ]))
+    .unwrap();
+    let multi_stats = zonal_stats_band(&grid, &multi_mask, &band, &opts, None).unwrap();
+    assert_eq!(multi_stats.count.as_f64(), 3.0);
+    assert!((multi_stats.sum - (11.0 + 49.0 + 99.0)).abs() < 1e-6);
+}
