@@ -1083,3 +1083,124 @@ fn hist_stats_preserve_mean_and_std_under_extreme_scale_and_offset() {
     assert_eq!(st.mean, Some(1e308));
     assert_eq!(st.std, Some(0.0));
 }
+
+#[test]
+fn finish_raw_histogram_matches_bound_transform_for_u8_and_u16() {
+    let opts = StatsOptions::new();
+
+    // U8 with scale, offset, and raw-space nodata override (including transformed HistDtype::Float32).
+    let vt_u8 = ValueTransform::IDENTITY
+        .with_scale_offset(0.5, -10.0)
+        .unwrap()
+        .with_nodata(255.0);
+    let raw_u8 = [0u8, 10, 20, 255, 40, 255];
+    let tile_u8 = BandData::U8 {
+        data: std::borrow::Cow::Borrowed(&raw_u8),
+        nodata: None,
+    };
+
+    let mut bound = BandStatsAcc::new(SampleType::Uint8, vt_u8, raw_u8.len());
+    bound
+        .push_tile(&tile_u8, TileRegion::dense(raw_u8.len(), 1))
+        .unwrap();
+    let expected = bound.finish(raw_u8.len(), &opts).unwrap();
+
+    let mut deferred = BandStatsAcc::new(SampleType::Uint8, ValueTransform::IDENTITY, raw_u8.len());
+    deferred
+        .push_tile(&tile_u8, TileRegion::dense(raw_u8.len(), 1))
+        .unwrap();
+    let got = deferred
+        .finish_raw_histogram(vt_u8, raw_u8.len(), &opts)
+        .unwrap();
+    assert_eq!(got, expected);
+
+    // U16 with scale/offset overflowing a subset of buckets to +inf and raw-space nodata.
+    let vt_u16 = ValueTransform::IDENTITY
+        .with_scale_offset(1e308, 0.0)
+        .unwrap()
+        .with_nodata(1.0);
+    let raw_u16 = [0u16, 1, 2, 1000];
+    let tile_u16 = BandData::U16 {
+        data: std::borrow::Cow::Borrowed(&raw_u16),
+        nodata: None,
+    };
+
+    let mut bound_u16 = BandStatsAcc::new(SampleType::Uint16, vt_u16, raw_u16.len());
+    bound_u16
+        .push_tile(&tile_u16, TileRegion::dense(raw_u16.len(), 1))
+        .unwrap();
+    let expected_u16 = bound_u16.finish(raw_u16.len(), &opts).unwrap();
+
+    let mut deferred_u16 =
+        BandStatsAcc::new(SampleType::Uint16, ValueTransform::IDENTITY, raw_u16.len());
+    deferred_u16
+        .push_tile(&tile_u16, TileRegion::dense(raw_u16.len(), 1))
+        .unwrap();
+    let got_u16 = deferred_u16
+        .finish_raw_histogram(vt_u16, raw_u16.len(), &opts)
+        .unwrap();
+    assert_eq!(got_u16, expected_u16);
+    assert_eq!(got_u16.valid_pixels, StatCount::Int(1));
+    assert_eq!(got_u16.mean, Some(0.0));
+}
+
+#[test]
+fn finish_raw_histogram_rejects_float_storage_and_non_identity_transforms() {
+    let opts = StatsOptions::new();
+    let vt = ValueTransform::IDENTITY
+        .with_scale_offset(2.0, 1.0)
+        .unwrap();
+
+    // Float32 and Float64 storage must be rejected.
+    let f32_acc = BandStatsAcc::new(SampleType::Float32, ValueTransform::IDENTITY, 4);
+    assert!(f32_acc.finish_raw_histogram(vt, 0, &opts).is_err());
+
+    let f64_acc = BandStatsAcc::new(SampleType::Float64, ValueTransform::IDENTITY, 4);
+    assert!(f64_acc.finish_raw_histogram(vt, 0, &opts).is_err());
+
+    let i16_acc = BandStatsAcc::new(SampleType::Int16, ValueTransform::IDENTITY, 4);
+    assert!(i16_acc.finish_raw_histogram(vt, 0, &opts).is_err());
+
+    // Already-bound scale_offset (even 1.0, 0.0) must be rejected.
+    let scaled_acc = BandStatsAcc::new(
+        SampleType::Uint8,
+        ValueTransform::IDENTITY
+            .with_scale_offset(1.0, 0.0)
+            .unwrap(),
+        4,
+    );
+    assert!(scaled_acc.finish_raw_histogram(vt, 0, &opts).is_err());
+
+    // Already-bound nodata must be rejected.
+    let nodata_acc = BandStatsAcc::new(
+        SampleType::Uint16,
+        ValueTransform::IDENTITY.with_nodata(0.0),
+        4,
+    );
+    assert!(nodata_acc.finish_raw_histogram(vt, 0, &opts).is_err());
+}
+
+#[test]
+fn finalize_hist_all_post_transform_infinities_yields_empty_stats() {
+    let opts = StatsOptions::new();
+    let vt = ValueTransform::IDENTITY
+        .with_scale_offset(1e308, 0.0)
+        .unwrap();
+    let raw = [2u8, 3u8, 4u8];
+    let mut acc = BandStatsAcc::new(SampleType::Uint8, vt, raw.len());
+    acc.push_tile(
+        &BandData::U8 {
+            data: std::borrow::Cow::Borrowed(&raw),
+            nodata: None,
+        },
+        TileRegion::dense(raw.len(), 1),
+    )
+    .unwrap();
+    let st = acc.finish(raw.len(), &opts).unwrap();
+    assert_eq!(st.valid_pixels, StatCount::Int(0));
+    assert_eq!(st.masked_pixels, StatCount::Int(3));
+    assert_eq!(st.min, None);
+    assert_eq!(st.max, None);
+    assert_eq!(st.mean, None);
+    assert_eq!(st.std, None);
+}

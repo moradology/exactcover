@@ -54,7 +54,6 @@ fn issue_60_mixed_line_and_point_must_accumulate_not_overwrite() {
 }
 
 #[test]
-#[ignore = "tracks #61: push_tile_unmasked fallback skips histogram nodata check"]
 fn issue_61_push_tile_unmasked_fallback_must_respect_nodata() {
     let transform = ValueTransform::default().with_nodata(-9999.0);
     let mut acc = BandStatsAcc::new(SampleType::Uint8, transform, 2);
@@ -195,7 +194,6 @@ fn issue_63_cell_areas_equal_area_must_not_overflow_intermediate_det() {
 }
 
 #[test]
-#[ignore = "tracks #64: sorted_bin_ranges drops all values after -NaN"]
 fn issue_64_sorted_bin_ranges_must_not_drop_finite_values_after_neg_nan() {
     let mut vals = vec![-f64::NAN, 0.5_f64, 1.5_f64];
     vals.sort_by(f64::total_cmp);
@@ -209,7 +207,6 @@ fn issue_64_sorted_bin_ranges_must_not_drop_finite_values_after_neg_nan() {
 }
 
 #[test]
-#[ignore = "tracks #64: unsorted_counts counts +/-Inf on infinite custom edges"]
 fn issue_64_unsorted_counts_must_skip_non_finite_values_with_inf_edges() {
     let vals = [f32::NEG_INFINITY, 0.5_f32, f32::INFINITY];
     let edges = [f64::NEG_INFINITY, 0.0, f64::INFINITY];
