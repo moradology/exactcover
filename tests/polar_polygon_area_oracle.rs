@@ -45,7 +45,9 @@ fn integrate_ring(epsg: u32, px_scale: f64, open_ring: &[[f64; 2]]) -> f64 {
     let mask = PolygonMask::from_geometry(&geom).unwrap();
     let zone = mask.project(&grid);
     let win = zone.window().unwrap();
-    let to_ll = |x: f64, y: f64| inv.point(x, y).unwrap();
+    // Follow exactcover's crs_to_lonlat contract: return NaN for out-of-domain points
+    // (e.g., half-pixel polar stencil points beyond the LAEA antipodal disk).
+    let to_ll = |x: f64, y: f64| inv.point(x, y).unwrap_or((f64::NAN, f64::NAN));
     let cells = CellAreas::from_mapping(&grid, win, to_ll);
     zone.integrate_area_with(&cells, to_ll).unwrap().total()
 }
