@@ -662,7 +662,11 @@ where
             mode,
         });
     }
-    Ok(Some(project_leaves(proj, &leaves)))
+    let projected = project_leaves(proj, &leaves);
+    if projected.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(projected))
 }
 
 fn project_leaves<F>(proj: &GridProjector<F>, leaves: &[&ZoneGeometry]) -> ProjectedFeature
@@ -784,6 +788,11 @@ struct ProjectedFeature {
 }
 
 impl ProjectedFeature {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.polys_px.is_empty() && self.lines_px.is_empty() && self.pts_px.is_empty()
+    }
+
     #[inline]
     fn include_cell_pt(&mut self, px: f64, py: f64) {
         self.bounds.include_cell_pt(px, py);
@@ -989,13 +998,9 @@ fn parse_class_id_i32(
         }
         ZoneValue::String(s) | ZoneValue::Json(s) => {
             if let Some(map) = class_map {
-                map.get(s)
-                    .copied()
-                    .map(Some)
-                    .ok_or_else(|| Error::InvalidClassId {
-                        value: s.clone(),
-                        num_classes: map.len(),
-                    })
+                map.get(s).copied().map(Some).ok_or_else(|| {
+                    Error::invalid(format!("unknown class label '{s}' (not in class_map)"))
+                })
             } else {
                 s.trim()
                     .parse::<i32>()

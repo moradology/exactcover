@@ -327,7 +327,6 @@ fn issue_70_grid_from_bbox_must_agree_with_grid_new_on_boundary_point() {
 }
 
 #[test]
-#[ignore = "tracks #73: empty geometries consume InstanceId counters"]
 fn issue_73_burn_instance_id_must_not_increment_for_empty_geometry() {
     let grid = Grid::from_bbox([0.0, 0.0, 2.0, 2.0], 2, 2, GridKind::Planar).unwrap();
     let features = vec![
@@ -362,7 +361,6 @@ fn issue_73_burn_instance_id_must_not_increment_for_empty_geometry() {
 }
 
 #[test]
-#[ignore = "tracks #73: missing class-map labels report bogus 0..len range"]
 fn issue_73_burn_missing_class_map_label_must_not_report_bogus_range() {
     let grid = Grid::from_bbox([0.0, 0.0, 2.0, 2.0], 2, 2, GridKind::Planar).unwrap();
     let mut class_map = HashMap::new();
