@@ -991,3 +991,41 @@ fn finish_rejects_invalid_histogram_request() {
     let opts = StatsOptions::default().with_histogram(HistogramSpec::Edges(Vec::new()));
     assert!(acc.finish(0, &opts).is_err());
 }
+
+#[test]
+fn scale_offset_evaluates_in_f64_and_discards_post_scale_overflow() {
+    let opts = StatsOptions::default();
+
+    // f64 scale exceeding f32::MAX (2^130 > f32::MAX) must not turn 0.0 * scale + 5.0 into NaN.
+    let big_scale = ValueTransform::IDENTITY
+        .with_scale_offset(2.0f64.powi(130), 5.0)
+        .unwrap();
+    let unit = (2.0f64.powi(-130)) as f32;
+    let s32 = BandStatsAcc::from_f32_vec(vec![0.0, unit, 2.0 * unit], big_scale)
+        .finish(3, &opts)
+        .unwrap();
+    assert_eq!(s32.count, StatCount::Int(3));
+    assert_eq!(s32.min, Some(StatScalar::F32(5.0)));
+    assert_eq!(s32.max, Some(StatScalar::F32(7.0)));
+    assert_eq!(s32.mean, Some(6.0));
+
+    // Finite samples that overflow after scaling must be excluded rather than corrupting stats.
+    let overflow_scale = ValueTransform::IDENTITY
+        .with_scale_offset(100.0, 0.0)
+        .unwrap();
+    let s32_ov = BandStatsAcc::from_f32_vec(vec![1.0, 1e38, -1e38, 3.0], overflow_scale)
+        .finish(4, &opts)
+        .unwrap();
+    assert_eq!(s32_ov.count, StatCount::Int(2));
+    assert_eq!(s32_ov.min, Some(StatScalar::F32(100.0)));
+    assert_eq!(s32_ov.max, Some(StatScalar::F32(300.0)));
+    assert_eq!(s32_ov.mean, Some(200.0));
+
+    let s64_ov = BandStatsAcc::from_f64_vec(vec![1.0, 1e308, -1e308, 3.0], overflow_scale)
+        .finish(4, &opts)
+        .unwrap();
+    assert_eq!(s64_ov.count, StatCount::Int(2));
+    assert_eq!(s64_ov.min, Some(StatScalar::F64(100.0)));
+    assert_eq!(s64_ov.max, Some(StatScalar::F64(300.0)));
+    assert_eq!(s64_ov.mean, Some(200.0));
+}
