@@ -879,17 +879,24 @@ fn rasterize_discrete(
     }
 }
 
-/// Scale-invariant, cancellation-free scanline intersection `x(y)` for a non-horizontal
-/// polygon edge `[x0, y0] -> [x1, y1]` crossing `y`.
+/// Scale-invariant, orientation-invariant, cancellation-free scanline intersection `x(y)` for a
+/// non-horizontal polygon edge `[x0, y0] -> [x1, y1]` crossing `y`.
 ///
-/// Mirrors the power-of-two axis scaling and FMA-compensated 2×2 determinant used in
-/// `coverage::accumulate_edge_exact` so long edges extending far outside the rasterization
-/// window neither lose precision to global-`t` cancellation nor overflow `y1 - y0`.
+/// Canonicalizes endpoint ordering (`y0 <= y1`) so reversing an edge executes the exact same
+/// arithmetic, then evaluates the scanline-relative barycentric numerator
+/// `x0 * (y1 - y) + x1 * (y - y0)` over power-of-two scaled coordinates using error-free
+/// transformations (`two_diff`, `two_prod`, `two_sum`). This avoids both `x1 - x0` bit loss on
+/// asymmetric long edges and `y1 - y0` overflow at extreme scales.
 #[inline]
 fn edge_x_at_y(x0: f64, y0: f64, x1: f64, y1: f64, y: f64) -> f64 {
     if x0 == x1 {
         return x0;
     }
+    let (x0, y0, x1, y1) = if y0 <= y1 {
+        (x0, y0, x1, y1)
+    } else {
+        (x1, y1, x0, y0)
+    };
     let axis_scale = |a: f64, b: f64| {
         let magnitude = a.abs().max(b.abs()).max(1.0);
         f64::from_bits(magnitude.to_bits() & f64::INFINITY.to_bits())
@@ -900,12 +907,42 @@ fn edge_x_at_y(x0: f64, y0: f64, x1: f64, y1: f64, y: f64) -> f64 {
     let x1s = x1 / sx;
     let y0s = y0 / sy;
     let y1s = y1 / sy;
-    let dxs = x1s - x0s;
+    let ys = y / sy;
+
+    let (dy1_hi, dy1_lo) = two_diff(y1s, ys);
+    let (dy0_hi, dy0_lo) = two_diff(ys, y0s);
+    let (p0_hi, p0_lo) = two_prod(x0s, dy1_hi);
+    let (p1_hi, p1_lo) = two_prod(x1s, dy0_hi);
+    let (s_hi, s_lo) = two_sum(p0_hi, p1_hi);
+    let err_prod = p0_lo + p1_lo;
+    let err_dy = x0s.mul_add(dy1_lo, x1s * dy0_lo);
+    let num = s_hi + (s_lo + (err_prod + err_dy));
     let dys = y1s - y0s;
-    let prod = x1s * y0s;
-    let cross = x0s.mul_add(y1s, -prod) - x1s.mul_add(y0s, -prod);
     let (x_lo, x_hi) = if x0 <= x1 { (x0, x1) } else { (x1, x0) };
-    (sx * ((y / sy).mul_add(dxs, cross) / dys)).clamp(x_lo, x_hi)
+    (sx * (num / dys)).clamp(x_lo, x_hi)
+}
+
+#[inline]
+fn two_sum(a: f64, b: f64) -> (f64, f64) {
+    let s = a + b;
+    let v = s - a;
+    let err = (a - (s - v)) + (b - v);
+    (s, err)
+}
+
+#[inline]
+fn two_diff(a: f64, b: f64) -> (f64, f64) {
+    let s = a - b;
+    let v = s - a;
+    let err = (a - (s - v)) - (b + v);
+    (s, err)
+}
+
+#[inline]
+fn two_prod(a: f64, b: f64) -> (f64, f64) {
+    let p = a * b;
+    let err = a.mul_add(b, -p);
+    (p, err)
 }
 
 fn validate_finite_leaves(leaves: &[&ZoneGeometry]) -> Result<()> {

@@ -364,7 +364,6 @@ fn burn_discrete_long_edge_matches_shapely_2_2_0_reference() {
 /// loses low-order bits before the FMA determinant and produces orientation-dependent
 /// intersections (`A->B = 0.0` vs `B->A = 0.6667`, exact `x = 1/12 = 0.08333...`).
 #[test]
-#[ignore = "tracks #79: edge_x_at_y orientation-dependent precision loss"]
 fn burn_discrete_asymmetric_long_edge_orientation_invariant_79() {
     let grid = identity_grid(2, 2);
     let a = [-10_000_000_000_000_000.0_f64, -0.375];
