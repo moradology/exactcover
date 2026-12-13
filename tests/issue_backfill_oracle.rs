@@ -135,7 +135,6 @@ fn issue_62_weighted_100th_percentile_must_return_max_value() {
 }
 
 #[test]
-#[ignore = "tracks #63: antimeridian wrap missing in AreaModel::axis_aligned"]
 fn issue_63_cell_areas_axis_aligned_must_wrap_antimeridian() {
     let affine = Affine2D {
         a: 1.0,
@@ -163,7 +162,6 @@ fn issue_63_cell_areas_axis_aligned_must_wrap_antimeridian() {
 }
 
 #[test]
-#[ignore = "tracks #63: polar authalic cancellation returns 0.0 near 90 deg"]
 fn issue_63_geographic_cell_area_near_pole_must_be_positive() {
     let area = geographic_cell_area_m2([0.0, 89.9999999], [1.0, 90.0]);
     assert!(
@@ -173,7 +171,6 @@ fn issue_63_geographic_cell_area_near_pole_must_be_positive() {
 }
 
 #[test]
-#[ignore = "tracks #63: CellAreas::equal_area intermediate overflow on extreme scale/unit_m"]
 fn issue_63_cell_areas_equal_area_must_not_overflow_intermediate_det() {
     let affine = Affine2D {
         a: 1e200,
