@@ -244,7 +244,6 @@ fn issue_65_from_geojson_complexity_limit_must_return_geometry_too_complex() {
 }
 
 #[test]
-#[ignore = "tracks #66: PolygonMask::bbox_in_grid returns None for single-point and axis-aligned LineString masks"]
 fn issue_66_bbox_in_grid_must_support_point_and_axis_aligned_line() {
     let pt_mask = PolygonMask::from_planar_geometry(&ZoneGeometry::Point([1.0, 2.0])).unwrap();
     let pt_bbox = pt_mask.bbox_in_grid(|x, y| Some((x, y)));
@@ -266,7 +265,6 @@ fn issue_66_bbox_in_grid_must_support_point_and_axis_aligned_line() {
 }
 
 #[test]
-#[ignore = "tracks #67: Coverage::new omits Window origin+extent overflow checks"]
 fn issue_67_coverage_new_must_reject_window_origin_plus_extent_overflow() {
     let win = Window::new(usize::MAX, 0, 1, 1);
     let res = Coverage::new(win, vec![0.5]);
@@ -277,7 +275,6 @@ fn issue_67_coverage_new_must_reject_window_origin_plus_extent_overflow() {
 }
 
 #[test]
-#[ignore = "tracks #70: Affine2D::invert accepts singular matrices due to non-pow2 normalization"]
 fn issue_70_affine_invert_must_reject_exact_singular_matrix() {
     let singular = Affine2D {
         a: 1.0,
@@ -294,7 +291,6 @@ fn issue_70_affine_invert_must_reject_exact_singular_matrix() {
 }
 
 #[test]
-#[ignore = "tracks #70: Grid::from_bbox disagrees with Grid::new on boundary rounding"]
 fn issue_70_grid_from_bbox_must_agree_with_grid_new_on_boundary_point() {
     let g1 = Grid::from_bbox([3.0, 0.0, 20.0, 2.0], 2, 2, GridKind::Planar).unwrap();
     let g2 = Grid::new(g1.affine(), 2, 2, GridKind::Planar).unwrap();

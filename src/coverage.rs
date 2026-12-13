@@ -2605,14 +2605,17 @@ impl Coverage {
     /// processed as stitched subwindows, which produce bit-identical results.
     pub const DEFAULT_MAX_CELLS: usize = MAX_COVERAGE_WINDOW_CELLS;
 
-    /// Wrap externally computed coverage (e.g. from a GPU). Fails unless `values` has one finite,
-    /// non-negative value per cell of `window`.
+    /// Wrap externally computed coverage (e.g. from a GPU). Fails unless `window` has valid
+    /// bounds (origin + extent within `2^53`) and `values` has one finite, non-negative value per
+    /// cell of `window`.
     pub fn new(window: Window, values: Vec<f64>) -> Result<Self> {
-        let cells = window.cells().ok_or(Error::WindowTooLarge {
-            width: window.width,
-            height: window.height,
-            max_cells: usize::MAX,
-        })?;
+        let cells = checked_window_cells(
+            window.col0,
+            window.row0,
+            window.width,
+            window.height,
+            usize::MAX,
+        )?;
         if values.len() != cells {
             return Err(Error::LengthMismatch {
                 what: "coverage",
