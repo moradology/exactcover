@@ -866,107 +866,133 @@ fn accumulate_edge_exact(
         win_w,
         win_h,
     } = window;
-    let dy_total = y1 - y0;
-    if dy_total == 0.0 || !x0.is_finite() || !y0.is_finite() || !x1.is_finite() || !y1.is_finite() {
+    if y0 == y1 || !x0.is_finite() || !y0.is_finite() || !x1.is_finite() || !y1.is_finite() {
         return;
     }
     let r1 = r0 + win_h as i64;
     let c1 = c0 + win_w as i64;
+    let r0_f = r0 as f64;
+    let r1_f = r1 as f64;
 
     // Quick vertical reject if edge is completely outside [r0, r1].
     let y_min = y0.min(y1);
     let y_max = y0.max(y1);
-    if y_max <= r0 as f64 || y_min >= r1 as f64 {
+    if y_max <= r0_f || y_min >= r1_f {
         return;
     }
 
-    // Clip segment to y ∈ [r0, r1].
-    let mut t_start = 0.0_f64;
-    let mut t_end = 1.0_f64;
-    if dy_total > 0.0 {
-        if y0 < r0 as f64 {
-            t_start = t_start.max((r0 as f64 - y0) / dy_total);
+    // Scale coordinates by exact powers of two so differences and the 2x2 line determinant
+    // never overflow even for extreme far-outside vertices (up to f64::MAX), and evaluate
+    // crossings directly in window y-coordinates to avoid global-t cancellation.
+    let axis_scale = |a: f64, b: f64| {
+        let magnitude = a.abs().max(b.abs()).max(1.0);
+        f64::from_bits(magnitude.to_bits() & f64::INFINITY.to_bits())
+    };
+    let sx = axis_scale(x0, x1);
+    let sy = axis_scale(y0, y1);
+    let x0s = x0 / sx;
+    let x1s = x1 / sx;
+    let y0s = y0 / sy;
+    let y1s = y1 / sy;
+    let dxs = x1s - x0s;
+    let dys = y1s - y0s;
+    if dys == 0.0 {
+        return;
+    }
+    let prod = x1s * y0s;
+    let cross = x0s.mul_add(y1s, -prod) - x1s.mul_add(y0s, -prod);
+    let (x_lo, x_hi) = if x0 <= x1 { (x0, x1) } else { (x1, x0) };
+    let x_at = |y: f64| -> f64 {
+        if dxs == 0.0 {
+            x0
+        } else {
+            (sx * ((y / sy).mul_add(dxs, cross) / dys)).clamp(x_lo, x_hi)
         }
-        if y1 > r1 as f64 {
-            t_end = t_end.min((r1 as f64 - y0) / dy_total);
-        }
+    };
+
+    // Clip segment directly to y ∈ [r0, r1].
+    let ascending_y = y1 > y0;
+    let (sy0, sx0, sy1, sx1) = if ascending_y {
+        let sy0 = if y0 < r0_f { r0_f } else { y0 };
+        let sx0 = if y0 < r0_f { x_at(r0_f) } else { x0 };
+        let sy1 = if y1 > r1_f { r1_f } else { y1 };
+        let sx1 = if y1 > r1_f { x_at(r1_f) } else { x1 };
+        (sy0, sx0, sy1, sx1)
     } else {
-        if y0 > r1 as f64 {
-            t_start = t_start.max((r1 as f64 - y0) / dy_total);
-        }
-        if y1 < r0 as f64 {
-            t_end = t_end.min((r0 as f64 - y0) / dy_total);
-        }
-    }
-    if t_end <= t_start {
+        let sy0 = if y0 > r1_f { r1_f } else { y0 };
+        let sx0 = if y0 > r1_f { x_at(r1_f) } else { x0 };
+        let sy1 = if y1 < r0_f { r0_f } else { y1 };
+        let sx1 = if y1 < r0_f { x_at(r0_f) } else { x1 };
+        (sy0, sx0, sy1, sx1)
+    };
+    let (sy_lo, sy_hi) = if ascending_y { (sy0, sy1) } else { (sy1, sy0) };
+    if sy_hi <= sy_lo || !sx0.is_finite() || !sx1.is_finite() {
         return;
     }
-
-    let dx_total = x1 - x0;
-    let sx0 = x0 + t_start * dx_total;
-    let sy0 = y0 + t_start * dy_total;
-    let sx1 = x0 + t_end * dx_total;
-    let sy1 = y0 + t_end * dy_total;
 
     t_breaks.clear();
-    t_breaks.push(t_start);
-    t_breaks.push(t_end);
+    t_breaks.push(sy0);
+    t_breaks.push(sy1);
 
-    // Collect all horizontal grid-line crossings y = k strictly inside (t_start, t_end).
-    let ry_lo = sy0.min(sy1).ceil() as i64;
-    let ry_hi = sy0.max(sy1).floor() as i64;
+    // Collect all horizontal grid-line crossings y = ry strictly inside (sy_lo, sy_hi).
+    let ry_lo = sy_lo.ceil() as i64;
+    let ry_hi = sy_hi.floor() as i64;
     for ry in ry_lo.max(r0)..=ry_hi.min(r1) {
-        let t = (ry as f64 - y0) / dy_total;
-        if t > t_start && t < t_end {
-            t_breaks.push(t);
+        let yf = ry as f64;
+        if yf > sy_lo && yf < sy_hi {
+            t_breaks.push(yf);
         }
     }
 
-    // Collect all vertical grid-line crossings x = k strictly inside (t_start, t_end) and within [c0, c1].
-    if dx_total != 0.0 {
-        let cx_lo = sx0.min(sx1).ceil() as i64;
-        let cx_hi = sx0.max(sx1).floor() as i64;
+    // Collect all vertical grid-line crossings x = cx within [c0, c1] strictly inside (sy_lo, sy_hi).
+    if dxs != 0.0 {
+        let sx_lo = sx0.min(sx1);
+        let sx_hi = sx0.max(sx1);
+        let cx_lo = sx_lo.ceil() as i64;
+        let cx_hi = sx_hi.floor() as i64;
         for cx in cx_lo.max(c0)..=cx_hi.min(c1) {
-            let t = (cx as f64 - x0) / dx_total;
-            if t > t_start && t < t_end {
-                t_breaks.push(t);
+            let yf = sy * ((cx as f64 / sx).mul_add(dys, -cross) / dxs);
+            if yf > sy_lo && yf < sy_hi {
+                t_breaks.push(yf);
             }
         }
     }
 
-    t_breaks.sort_unstable_by(|a, b| a.total_cmp(b));
+    if ascending_y {
+        t_breaks.sort_unstable_by(f64::total_cmp);
+    } else {
+        t_breaks.sort_unstable_by(|a, b| b.total_cmp(a));
+    }
 
     let stride_delta = win_w + 1;
+    let mut ax = sx0;
     for k in 0..t_breaks.len() - 1 {
-        let ta = t_breaks[k];
-        let tb = t_breaks[k + 1];
-        if tb <= ta {
-            continue;
-        }
-        let ax = x0 + ta * dx_total;
-        let ay = y0 + ta * dy_total;
-        let bx = x0 + tb * dx_total;
-        let by = y0 + tb * dy_total;
+        let ay = t_breaks[k];
+        let by = t_breaks[k + 1];
         let seg_dy = by - ay;
         if seg_dy == 0.0 {
             continue;
         }
+        let bx = if k + 2 == t_breaks.len() {
+            sx1
+        } else {
+            x_at(by)
+        };
         let r = containing_cell(ay, by);
-        if r < r0 || r >= r1 {
-            continue;
+        if r >= r0 && r < r1 {
+            let row_idx = (r - r0) as usize;
+            let mid_x = 0.5 * (ax + bx);
+            let c = containing_cell(ax, bx);
+            if c < c0 {
+                // Segment lies strictly to the left of the window: contributes -seg_dy to every cell in this row.
+                run_delta[row_idx * stride_delta] += -seg_dy;
+            } else if c < c1 {
+                let col_idx = (c - c0) as usize;
+                area[row_idx * win_w + col_idx] += (mid_x - (c as f64 + 1.0)) * seg_dy;
+                run_delta[row_idx * stride_delta + col_idx + 1] += -seg_dy;
+            }
         }
-        let row_idx = (r - r0) as usize;
-        let mid_x = 0.5 * (ax + bx);
-        let c = containing_cell(ax, bx);
-        if c < c0 {
-            // Segment lies strictly to the left of the window: contributes -seg_dy to every cell in this row.
-            run_delta[row_idx * stride_delta] += -seg_dy;
-        } else if c < c1 {
-            let col_idx = (c - c0) as usize;
-            area[row_idx * win_w + col_idx] += (mid_x - (c as f64 + 1.0)) * seg_dy;
-            run_delta[row_idx * stride_delta + col_idx + 1] += -seg_dy;
-        }
-        // If c >= c1, segment lies strictly to the right of the window: zero contribution to [c0, c1).
+        ax = bx;
     }
 }
 
