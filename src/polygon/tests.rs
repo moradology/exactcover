@@ -379,13 +379,43 @@ mod geojson {
             json!({"type": "Point", "coordinates": [1.0, 2.0]})
         );
         let gc = ZoneGeometry::GeometryCollection(vec![
+            ZoneGeometry::Null,
             ZoneGeometry::LineString(vec![[0.0, 0.0], [1.0, 1.0]]),
-            ZoneGeometry::MultiPoint(vec![[2.0, 3.0]]),
+            ZoneGeometry::GeometryCollection(vec![
+                ZoneGeometry::Null,
+                ZoneGeometry::MultiPoint(vec![[2.0, 3.0]]),
+            ]),
+            ZoneGeometry::Null,
         ]);
         let gc_json = gc.to_geojson();
         assert_eq!(gc_json["type"], "GeometryCollection");
-        assert_eq!(gc_json["geometries"][0]["type"], "LineString");
-        assert_eq!(gc_json["geometries"][1]["type"], "MultiPoint");
+        let members = gc_json["geometries"].as_array().unwrap();
+        assert_eq!(members.len(), 2, "Null members must be omitted: {gc_json}");
+        assert_eq!(members[0]["type"], "LineString");
+        assert_eq!(members[1]["type"], "GeometryCollection");
+        assert_eq!(members[1]["geometries"].as_array().unwrap().len(), 1);
+        assert_eq!(members[1]["geometries"][0]["type"], "MultiPoint");
+
+        // All-Null GeometryCollection serializes as an empty valid GeometryCollection, and
+        // a collection containing a polygon + Null round-trips through PolygonMask::from_geojson.
+        assert_eq!(
+            ZoneGeometry::GeometryCollection(vec![ZoneGeometry::Null]).to_geojson(),
+            json!({"type": "GeometryCollection", "geometries": []})
+        );
+        let poly_gc = ZoneGeometry::GeometryCollection(vec![
+            ZoneGeometry::Null,
+            ZoneGeometry::Polygon(vec![vec![
+                [0.0, 0.0],
+                [2.0, 0.0],
+                [2.0, 2.0],
+                [0.0, 2.0],
+                [0.0, 0.0],
+            ]]),
+        ]);
+        let poly_gc_json = poly_gc.to_geojson();
+        let mask = PolygonMask::from_geojson(&poly_gc_json)
+            .expect("GeometryCollection::to_geojson must produce valid GeoJSON");
+        assert!(mask.contains(1.0, 1.0));
     }
 
     #[test]

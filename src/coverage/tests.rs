@@ -1386,6 +1386,33 @@ fn rasterize_polygon_long_edge_avoids_global_t_cancellation() {
 }
 
 #[test]
+fn cell_areas_from_mapping_handles_polar_singularity() {
+    // EPSG:3413 (NSIDC Polar Stereographic North) and EPSG:3031 (Antarctic Polar Stereographic)
+    // 10 km x 10 km pixel centered directly on each pole.
+    for (epsg, expected_m2) in [
+        (3413u32, 106_312_302.605_158_f64),
+        (3031u32, 105_677_016.627_591_f64),
+    ] {
+        let model = pure_proj::CrsModel::from_epsg(epsg).unwrap();
+        let grid = Grid::new(
+            Affine2D::from_matrix([10_000.0, 0.0, -5_000.0, 0.0, -10_000.0, 5_000.0]),
+            1,
+            1,
+            GridKind::Planar,
+        )
+        .unwrap();
+        let areas = CellAreas::from_mapping(&grid, Window::new(0, 0, 1, 1), |x, y| {
+            model.to_lonlat_deg(x, y)
+        });
+        let got = areas.at(0, 0);
+        assert!(
+            (got - expected_m2).abs() / expected_m2 < 1e-5,
+            "EPSG:{epsg} pole cell area: got={got}, expected={expected_m2}"
+        );
+    }
+}
+
+#[test]
 fn cell_areas_axis_aligned_handles_rotation_and_antimeridian_wrap() {
     let win = Window::new(0, 0, 4, 4);
     // 90°-rotated grid must fall back to from_mapping instead of returning 0.0 m².

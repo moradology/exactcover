@@ -3,7 +3,9 @@
 
 use std::num::NonZeroUsize;
 
-use crate::band_data::{BandData, SampleType, complex_mag_f32, complex_mag_f64};
+use crate::band_data::{
+    BandData, SampleType, complex_mag_f32, complex_mag_f32_as_f64, complex_mag_f64,
+};
 use crate::error::{Error, Result};
 use crate::histogram::{AscendingBins, HistDtype, bin_of, sorted_bin_ranges};
 
@@ -1039,13 +1041,13 @@ fn for_each_f64_from_band(
         }
         BandData::ComplexF32Planar { re, im } => {
             let (re, im) = (&re[..], &im[..]);
-            indices.for_each_idx(|idx| emit(f64::from(complex_mag_f32(re[idx], im[idx]))));
+            indices.for_each_idx(|idx| emit(complex_mag_f32_as_f64(re[idx], im[idx])));
         }
         BandData::ComplexF32Interleaved(s) => {
             let s = &s[..];
             indices.for_each_idx(|idx| {
                 let base = idx * 2;
-                emit(f64::from(complex_mag_f32(s[base], s[base + 1])));
+                emit(complex_mag_f32_as_f64(s[base], s[base + 1]));
             });
         }
         BandData::ComplexF64Planar { re, im } => {
@@ -2409,8 +2411,9 @@ pub fn quantile_linear_type7_f32(sorted: &[f32], p: f64) -> f64 {
 /// (`numpy.searchsorted(cumsum(weights), q * total)`).
 ///
 /// Provides rio-tiler parity over a polygon's sub-pixel coverage grid: `values[i]` has weight
-/// `coverage[i]`, non-finite values are masked. Fails when the slices differ in length or the
-/// histogram request is invalid.
+/// `coverage[i]`, zero-coverage cells (`coverage[i] == 0.0`) are excluded, and non-finite values
+/// in covered cells are masked. Fails when the slices differ in length, any coverage weight is
+/// negative or non-finite ([`Error::InvalidMeasure`]), or the histogram request is invalid.
 pub fn weighted_step_stats(
     values: &[f64],
     coverage: &[f32],
@@ -2424,19 +2427,25 @@ pub fn weighted_step_stats(
         });
     }
     opts.histogram.validate()?;
+    if let Some(&w) = coverage.iter().find(|&&w| !(w.is_finite() && w >= 0.0)) {
+        return Err(Error::InvalidMeasure {
+            what: "coverage",
+            value: f64::from(w),
+        });
+    }
     let mut pairs: Vec<(f64, f32)> = values
         .iter()
         .zip(coverage)
-        .filter(|(v, _)| v.is_finite())
+        .filter(|&(v, &w)| w > 0.0 && v.is_finite())
         .map(|(&v, &w)| (if v == 0.0 { 0.0 } else { v }, w))
         .collect();
     pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
     let valid = pairs.len();
-    let covered = coverage.iter().filter(|&&c| c != 0.0).count();
+    let covered = coverage.iter().filter(|&&c| c > 0.0).count();
     let valid_percent = if covered == 0 {
         0.0
     } else {
-        ((valid as f64 / covered as f64).min(1.0) * 100.0 * 100.0).round() / 100.0
+        ((valid as f64 / covered as f64) * 100.0 * 100.0).round() / 100.0
     };
 
     let mut keys: Vec<f64> = Vec::new();
@@ -2490,7 +2499,7 @@ pub fn weighted_step_stats(
         minority: None,
         unique: Some(StatCount::Float(0.0)),
         valid_percent,
-        masked_pixels: StatCount::Float((values.len() - valid) as f64),
+        masked_pixels: StatCount::Float((covered - valid) as f64),
         valid_pixels: StatCount::Float(valid as f64),
         percentiles: opts.percentiles.iter().map(|&p| (p, None)).collect(),
         histogram,
@@ -2503,6 +2512,9 @@ pub fn weighted_step_stats(
     }
 
     let count: f64 = pairs.iter().map(|p| f64::from(p.1)).sum();
+    if count <= 0.0 {
+        return Ok(stats);
+    }
     let sum: f64 = pairs.iter().map(|p| p.0 * f64::from(p.1)).sum();
     let mean = sum / count;
     let variance = pairs
@@ -2520,10 +2532,7 @@ pub fn weighted_step_stats(
     let total = acc;
     let quantile = |q: f64| -> f64 {
         if q >= 1.0 {
-            return pairs
-                .iter()
-                .rposition(|p| p.1 > 0.0)
-                .map_or(pairs[valid - 1].0, |i| pairs[i].0);
+            return pairs[valid - 1].0;
         }
         let target = q * total;
         let at = running.partition_point(|c| *c < target).min(valid - 1);

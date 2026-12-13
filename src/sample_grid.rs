@@ -58,25 +58,22 @@ pub struct SampleCoverage {
 }
 
 impl SampleCoverage {
-    /// `None` when the area holds no sample: it is empty, or thinner than the grid.
+    /// `None` when the area holds no sample: it is empty, contains non-finite coordinates, or is
+    /// thinner than the grid.
     pub fn new(area: &[Polygon], grid: SampleGrid) -> Option<Self> {
-        let points = || area.iter().flatten().flatten();
-        let fold = |f: fn(f64, f64) -> f64, pick: fn(&[f64; 2]) -> f64, start: f64| {
-            points().map(pick).fold(start, f)
-        };
-        let west = fold(f64::min, |p| p[0], f64::INFINITY);
-        let east = fold(f64::max, |p| p[0], f64::NEG_INFINITY);
-        let south = fold(f64::min, |p| p[1], f64::INFINITY);
-        let north = fold(f64::max, |p| p[1], f64::NEG_INFINITY);
+        let [west, south, east, north] = finite_bounds(area.iter().flatten().flatten())?;
         let (cols, rows) = (grid.cols as usize, grid.rows as usize);
         let sized = cols > 0
             && rows > 0
             && grid.cols <= SampleGrid::MAX_SIDE
             && grid.rows <= SampleGrid::MAX_SIDE;
-        // An empty area leaves the bounds infinite, and the comparisons false.
+        let dx = (east - west) / cols as f64;
         let bounded = east > west
             && north > south
-            && [west, east, south, north].iter().all(|v| v.is_finite());
+            && (east - west).is_finite()
+            && (north - south).is_finite()
+            && dx.is_finite()
+            && dx > 0.0;
         if !(sized && bounded) {
             return None;
         }
@@ -89,13 +86,17 @@ impl SampleCoverage {
         let row_lat: Vec<f64> = if grid.mercator_rows && top.is_finite() && bottom.is_finite() {
             (0..rows)
                 .map(|r| {
-                    let y = top - (r as f64 + 0.5) * (top - bottom) / rows as f64;
+                    let frac = (r as f64 + 0.5) / rows as f64;
+                    let y = top - frac * (top - bottom);
                     (2.0 * y.exp().atan() - std::f64::consts::FRAC_PI_2).to_degrees()
                 })
                 .collect()
         } else {
             (0..rows)
-                .map(|r| north - (r as f64 + 0.5) * (north - south) / rows as f64)
+                .map(|r| {
+                    let frac = (r as f64 + 0.5) / rows as f64;
+                    north - frac * (north - south)
+                })
                 .collect()
         };
         let words_per_row = cols.div_ceil(64);
@@ -103,7 +104,7 @@ impl SampleCoverage {
             cols,
             words_per_row,
             west,
-            dx: (east - west) / cols as f64,
+            dx,
             row_lat,
             open: vec![0; words_per_row * rows],
             scratch: vec![0; words_per_row * rows],
@@ -153,13 +154,10 @@ impl SampleCoverage {
         let rows = self.row_lat.len();
         let mut touched: Option<(usize, usize)> = None;
         for polygon in polygons {
-            let lats = || polygon.iter().flatten().map(|p| p[1]);
-            let lons = || polygon.iter().flatten().map(|p| p[0]);
-            let top = lats().fold(f64::NEG_INFINITY, f64::max);
-            let bottom = lats().fold(f64::INFINITY, f64::min);
-            let left = lons().fold(f64::INFINITY, f64::min);
-            let right = lons().fold(f64::NEG_INFINITY, f64::max);
-            if top.is_nan() || bottom.is_nan() || top < bottom || left.is_nan() || right.is_nan() {
+            let Some([left, bottom, right, top]) = finite_bounds(polygon.iter().flatten()) else {
+                continue;
+            };
+            if top <= bottom || right <= left {
                 continue;
             }
             let first = self.row_lat.partition_point(|lat| *lat >= top);
@@ -188,8 +186,7 @@ impl SampleCoverage {
                 for ring in polygon {
                     for (a, b) in ring.iter().zip(ring.iter().cycle().skip(1)) {
                         if (a[1] <= lat) != (b[1] <= lat) {
-                            self.crossings
-                                .push(a[0] + (lat - a[1]) * (b[0] - a[0]) / (b[1] - a[1]));
+                            self.crossings.push(interp_crossing(*a, *b, lat));
                         }
                     }
                 }
@@ -216,6 +213,106 @@ impl SampleCoverage {
         }
         touched
     }
+}
+
+/// Compute `[west, south, east, north]` over `points`, returning `None` if `points` is empty or
+/// contains any non-finite (`NaN` or `±Inf`) coordinate.
+fn finite_bounds<'a>(points: impl IntoIterator<Item = &'a [f64; 2]>) -> Option<[f64; 4]> {
+    let mut west = f64::INFINITY;
+    let mut south = f64::INFINITY;
+    let mut east = f64::NEG_INFINITY;
+    let mut north = f64::NEG_INFINITY;
+    let mut any = false;
+    for &[x, y] in points {
+        if !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+        any = true;
+        if x < west {
+            west = x;
+        }
+        if x > east {
+            east = x;
+        }
+        if y < south {
+            south = y;
+        }
+        if y > north {
+            north = y;
+        }
+    }
+    any.then_some([west, south, east, north])
+}
+
+/// Overflow- and underflow-safe scanline crossing x-coordinate for an edge `(a, b)` straddling `lat`.
+fn interp_crossing(mut a: [f64; 2], mut b: [f64; 2], lat: f64) -> f64 {
+    if lat == a[1] {
+        return a[0];
+    }
+    if lat == b[1] {
+        return b[0];
+    }
+    // Anchor from the closer endpoint in `y` (breaking exact midpoint ties by lower `y`) to avoid
+    // catastrophic cancellation near either end and keep crossing math symmetric in `(a, b)`.
+    let da = (lat - a[1]).abs();
+    let db = (b[1] - lat).abs();
+    let (da, db) = if da.is_finite() && db.is_finite() {
+        (da, db)
+    } else {
+        (
+            (0.5 * lat - 0.5 * a[1]).abs(),
+            (0.5 * b[1] - 0.5 * lat).abs(),
+        )
+    };
+    if db < da || (db == da && b[1] < a[1]) {
+        std::mem::swap(&mut a, &mut b);
+    }
+    let (lo, hi) = if a[0] <= b[0] {
+        (a[0], b[0])
+    } else {
+        (b[0], a[0])
+    };
+    let dy = b[1] - a[1];
+    let num = lat - a[1];
+    let dx = b[0] - a[0];
+    let x = if dy.is_finite() && num.is_finite() && dx.is_finite() {
+        let prod = num * dx;
+        if prod.is_normal() || num == 0.0 || dx == 0.0 {
+            a[0] + prod / dy
+        } else {
+            let t = (num / dy).clamp(0.0, 1.0);
+            if t.is_normal() {
+                a[0] + t * dx
+            } else {
+                // Both `num * dx` and `num / dy` hit subnormal/zero; rescale `num` by an exact
+                // power of two (`2^54`) to lift subnormal operands without rounding loss.
+                const SCALE: f64 = 18014398509481984.0; // 2^54
+                let scaled_prod = (num * SCALE) * dx;
+                if scaled_prod.is_normal() {
+                    a[0] + (scaled_prod / dy) / SCALE
+                } else {
+                    a[0] + t * dx
+                }
+            }
+        }
+    } else {
+        let t = if dy.is_finite() {
+            if num.is_finite() {
+                num / dy
+            } else {
+                (0.5 * lat - 0.5 * a[1]) / (0.5 * dy)
+            }
+        } else {
+            (0.5 * lat - 0.5 * a[1]) / (0.5 * b[1] - 0.5 * a[1])
+        }
+        .clamp(0.0, 1.0);
+        if dx.is_finite() {
+            a[0] + t * dx
+        } else {
+            2.0 * (0.5 * a[0] + t * (0.5 * b[0] - 0.5 * a[0]))
+        }
+    };
+    x.clamp(lo, hi)
 }
 
 /// Set bits `from..to` of a row.
@@ -292,5 +389,129 @@ mod tests {
         let g2 = cov.add(&[rect(5.0, 0.0, 10.0, 10.0)]);
         assert_eq!(g2, 50);
         assert!(cov.is_full());
+    }
+
+    #[test]
+    fn sample_coverage_rejects_non_finite_coordinates() {
+        let grid = SampleGrid {
+            cols: 10,
+            rows: 10,
+            mercator_rows: false,
+        };
+        let valid = rect(0.0, 0.0, 10.0, 10.0);
+        let bad_polys = [
+            vec![vec![[0.0, 0.0], [10.0, 0.0], [f64::NAN, 10.0], [0.0, 10.0]]],
+            vec![vec![
+                [0.0, 0.0],
+                [10.0, f64::NAN],
+                [10.0, 10.0],
+                [0.0, 10.0],
+            ]],
+            vec![vec![
+                [0.0, 0.0],
+                [10.0, 0.0],
+                [f64::INFINITY, 10.0],
+                [0.0, 10.0],
+            ]],
+            vec![vec![
+                [0.0, 0.0],
+                [10.0, 0.0],
+                [10.0, f64::NEG_INFINITY],
+                [0.0, 10.0],
+            ]],
+        ];
+
+        for bad in &bad_polys {
+            assert!(SampleCoverage::new(std::slice::from_ref(bad), grid).is_none());
+            assert!(SampleCoverage::new(&[valid.clone(), bad.clone()], grid).is_none());
+        }
+
+        // In `add`, polygons containing non-finite vertices are skipped without corrupting
+        // scanline crossings or blocking valid sibling polygons.
+        let mut cov = SampleCoverage::new(&[valid], grid).unwrap();
+        assert_eq!(cov.remaining(), 100);
+        for bad in &bad_polys {
+            assert_eq!(cov.add(std::slice::from_ref(bad)), 0);
+            assert_eq!(cov.remaining(), 100);
+        }
+
+        // Mixed footprint: invalid polygon is skipped while valid half is still rasterized.
+        let gained = cov.add(&[bad_polys[0].clone(), rect(0.0, 0.0, 5.0, 10.0)]);
+        assert_eq!(gained, 50);
+        assert_eq!(cov.remaining(), 50);
+
+        // A polygon with a valid exterior ring and a NaN hole ring is also rejected.
+        let bad_hole: Polygon = vec![
+            vec![
+                [0.0, 0.0],
+                [10.0, 0.0],
+                [10.0, 10.0],
+                [0.0, 10.0],
+                [0.0, 0.0],
+            ],
+            vec![
+                [2.0, 2.0],
+                [8.0, f64::NAN],
+                [8.0, 8.0],
+                [2.0, 8.0],
+                [2.0, 2.0],
+            ],
+        ];
+        assert!(SampleCoverage::new(std::slice::from_ref(&bad_hole), grid).is_none());
+        assert_eq!(cov.add(&[bad_hole]), 0);
+        assert_eq!(cov.remaining(), 50);
+
+        // Degenerate zero-height / zero-width polygons add nothing.
+        let flat_h = vec![vec![[0.0, 5.0], [10.0, 5.0], [5.0, 5.0]]];
+        let flat_v = vec![vec![[5.0, 0.0], [5.0, 10.0], [5.0, 5.0]]];
+        assert_eq!(cov.add(&[flat_h, flat_v]), 0);
+        assert_eq!(cov.remaining(), 50);
+
+        // Overflowing constructor spans are rejected cleanly.
+        assert!(SampleCoverage::new(&[rect(-1e308, 0.0, 1e308, 10.0)], grid).is_none());
+        assert!(SampleCoverage::new(&[rect(0.0, -1e308, 10.0, 1e308)], grid).is_none());
+    }
+
+    #[test]
+    fn sample_coverage_handles_extreme_finite_interpolation_without_overflow() {
+        // Row interpolation with north = 1e308, south = 0.0, rows = 3 must stay finite.
+        let huge = SampleGrid {
+            cols: 3,
+            rows: 3,
+            mercator_rows: false,
+        };
+        let cov = SampleCoverage::new(&[rect(0.0, 0.0, 1e308, 1e308)], huge).unwrap();
+        assert_eq!(cov.remaining(), 9);
+        assert!(cov.row_lat.iter().all(|lat| lat.is_finite()));
+
+        // Diagonal crossing interpolation at 1e200, ±1e308, and tiny/subnormal-ratio scales
+        // must not overflow to Inf/NaN or underflow a representable crossing to 0.
+        let x1 = interp_crossing([0.0, 0.0], [1e200, 1e200], 5e199);
+        assert!((x1 - 5e199).abs() <= 1e185, "got {x1}");
+        let x2 = interp_crossing([-1e308, -1e308], [1e308, 1e308], 0.0);
+        assert!(x2.is_finite() && x2.abs() <= 1e293, "got {x2}");
+        let x3 = interp_crossing([0.0, 0.0], [1e308, 1e308], 1e-20);
+        assert!((x3 - 1e-20).abs() <= 1e-34, "got {x3}");
+        let x3_rev = interp_crossing([1e308, 1e308], [0.0, 0.0], 1e-20);
+        assert_eq!(x3_rev, x3);
+        let x4 = interp_crossing([0.0, 0.0], [1e-200, 1e-200], 5e-201);
+        assert!((x4 - 5e-201).abs() <= 1e-215, "got {x4}");
+        let x5 = interp_crossing([0.0, 0.0], [3e-162, 3e-162], 1.5e-162);
+        assert!((x5 - 1.5e-162).abs() <= 1e-176, "got {x5}");
+        let x6 = interp_crossing(
+            [0.0, 0.0],
+            [2.0_f64.powi(40), 2.0_f64.powi(10)],
+            2.0_f64.powi(-1070),
+        );
+        assert_eq!(x6, 2.0_f64.powi(-1040));
+        let x7 = interp_crossing([0.0, 0.0], [1.25, 2.0], f64::from_bits(1));
+        assert_eq!(x7, f64::from_bits(1));
+        let x8 = interp_crossing([3.595_386_269_724_631e306, 0.01], [f64::MAX, 0.0], 0.0);
+        assert_eq!(x8, f64::MAX);
+        // Exact midpoint ties must be symmetric regardless of edge orientation.
+        assert_eq!(
+            interp_crossing([0.1, 0.0], [0.7, 2.0], 1.0),
+            interp_crossing([0.7, 2.0], [0.1, 0.0], 1.0)
+        );
     }
 }
