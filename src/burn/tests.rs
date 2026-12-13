@@ -1336,3 +1336,38 @@ fn inline_reproject_push_geometry_and_burn_features_work() {
     assert_eq!(one_shot[3 * 4 + 1], 9);
     assert_eq!(one_shot[0], 0);
 }
+
+#[test]
+fn discrete_burn_long_edge_avoids_global_t_cancellation_and_overflow() {
+    let grid = planar(
+        Affine2D {
+            a: 1.0,
+            b: 0.0,
+            c: 0.0,
+            d: 0.0,
+            e: 1.0,
+            f: 0.0,
+        },
+        4,
+        4,
+    );
+    // Half-plane x <= y / 2: at y = 0.5, 1.5, 2.5, 3.5 -> x = 0.25, 0.75, 1.25, 1.75.
+    let expected = vec![0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 1, 0, 0];
+    for l in [1e16_f64, 1e20, 1e150] {
+        let poly = ZoneGeometry::Polygon(vec![vec![
+            [-l, -2.0 * l],
+            [l, 2.0 * l],
+            [-l, 2.0 * l],
+            [-l, -2.0 * l],
+        ]]);
+        let got = unwrap_i32(burn(&grid, &[feat(poly, vec![])], constant(1, 0, false)).unwrap());
+        assert_eq!(got, expected, "mismatch at L={l:e}");
+    }
+    // Extreme scale where y1 - y0 overflows f64::MAX.
+    let l = 1e308_f64;
+    let diag = ZoneGeometry::Polygon(vec![vec![[-l, -l], [l, l], [-l, l], [-l, -l]]]);
+    let got = unwrap_i32(burn(&grid, &[feat(diag, vec![])], constant(1, 0, false)).unwrap());
+    assert_eq!(got[4], 1);
+    assert_eq!(got[12], 1);
+    assert_eq!(got[3], 0);
+}

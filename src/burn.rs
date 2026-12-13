@@ -846,8 +846,7 @@ fn rasterize_discrete(
                         let [x0, y0] = ring[i];
                         let [x1, y1] = ring[(i + 1) % n];
                         if (y0 <= y && y1 > y) || (y1 <= y && y0 > y) {
-                            let t = (y - y0) / (y1 - y0);
-                            xs.push(x0 + t * (x1 - x0));
+                            xs.push(edge_x_at_y(x0, y0, x1, y1, y));
                         }
                     }
                 }
@@ -878,6 +877,35 @@ fn rasterize_discrete(
     for &pt in &projected.pts_px {
         rast.point(pt);
     }
+}
+
+/// Scale-invariant, cancellation-free scanline intersection `x(y)` for a non-horizontal
+/// polygon edge `[x0, y0] -> [x1, y1]` crossing `y`.
+///
+/// Mirrors the power-of-two axis scaling and FMA-compensated 2×2 determinant used in
+/// `coverage::accumulate_edge_exact` so long edges extending far outside the rasterization
+/// window neither lose precision to global-`t` cancellation nor overflow `y1 - y0`.
+#[inline]
+fn edge_x_at_y(x0: f64, y0: f64, x1: f64, y1: f64, y: f64) -> f64 {
+    if x0 == x1 {
+        return x0;
+    }
+    let axis_scale = |a: f64, b: f64| {
+        let magnitude = a.abs().max(b.abs()).max(1.0);
+        f64::from_bits(magnitude.to_bits() & f64::INFINITY.to_bits())
+    };
+    let sx = axis_scale(x0, x1);
+    let sy = axis_scale(y0, y1);
+    let x0s = x0 / sx;
+    let x1s = x1 / sx;
+    let y0s = y0 / sy;
+    let y1s = y1 / sy;
+    let dxs = x1s - x0s;
+    let dys = y1s - y0s;
+    let prod = x1s * y0s;
+    let cross = x0s.mul_add(y1s, -prod) - x1s.mul_add(y0s, -prod);
+    let (x_lo, x_hi) = if x0 <= x1 { (x0, x1) } else { (x1, x0) };
+    (sx * ((y / sy).mul_add(dxs, cross) / dys)).clamp(x_lo, x_hi)
 }
 
 fn validate_finite_leaves(leaves: &[&ZoneGeometry]) -> Result<()> {
