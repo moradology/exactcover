@@ -1029,3 +1029,57 @@ fn scale_offset_evaluates_in_f64_and_discards_post_scale_overflow() {
     assert_eq!(s64_ov.max, Some(StatScalar::F64(300.0)));
     assert_eq!(s64_ov.mean, Some(200.0));
 }
+
+#[test]
+fn hist_stats_preserve_mean_and_std_under_extreme_scale_and_offset() {
+    let opts = StatsOptions::new();
+
+    // Tiny scale: unscaled `(v - mean)^2` underflows to 0.0; exact std is `0.5e-160`.
+    let tiny = ValueTransform::IDENTITY
+        .with_scale_offset(1e-160, 0.0)
+        .unwrap();
+    let mut acc = BandStatsAcc::new(SampleType::Uint8, tiny, 2);
+    acc.push_tile(
+        &BandData::U8 {
+            data: std::borrow::Cow::Borrowed(&[0, 1]),
+            nodata: None,
+        },
+        TileRegion::dense(2, 1),
+    )
+    .unwrap();
+    let st = acc.finish(2, &opts).unwrap();
+    assert!(((st.std.unwrap() - 0.5e-160) / 0.5e-160).abs() < 1e-12);
+
+    // Large scale: unscaled `(v - mean)^2` overflows to +inf; exact std is `0.5e160`.
+    let huge = ValueTransform::IDENTITY
+        .with_scale_offset(1e160, 0.0)
+        .unwrap();
+    let mut acc = BandStatsAcc::new(SampleType::Uint8, huge, 2);
+    acc.push_tile(
+        &BandData::U8 {
+            data: std::borrow::Cow::Borrowed(&[0, 1]),
+            nodata: None,
+        },
+        TileRegion::dense(2, 1),
+    )
+    .unwrap();
+    let st = acc.finish(2, &opts).unwrap();
+    assert!(((st.std.unwrap() - 0.5e160) / 0.5e160).abs() < 1e-12);
+
+    // Huge offset: `sum` overflows to +inf, yet constant band has exact mean `1e308` and std `0.0`.
+    let big_off = ValueTransform::IDENTITY
+        .with_scale_offset(1.0, 1e308)
+        .unwrap();
+    let mut acc = BandStatsAcc::new(SampleType::Uint8, big_off, 3);
+    acc.push_tile(
+        &BandData::U8 {
+            data: std::borrow::Cow::Borrowed(&[0, 0, 0]),
+            nodata: None,
+        },
+        TileRegion::dense(3, 1),
+    )
+    .unwrap();
+    let st = acc.finish(3, &opts).unwrap();
+    assert_eq!(st.mean, Some(1e308));
+    assert_eq!(st.std, Some(0.0));
+}
