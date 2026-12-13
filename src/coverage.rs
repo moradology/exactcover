@@ -142,6 +142,70 @@ fn wgs84_projected_pixel_area_m2(
     {
         return 0.0;
     }
+    let inv_2eps = 0.5 / EPS;
+    // Near either pole, `(lon, lat)` has a coordinate singularity (and `wgs84_radii_and_cos`
+    // clamps latitude away from ±90°). Evaluate the surface area element directly in 3D WGS84
+    // ECEF coordinates, `||∂P/∂c × ∂P/∂r||`, which is smooth across both poles and ±180°,
+    // using a wider quarter-pixel stencil (`EPS_POLE = 0.25`, still strictly inside the cell)
+    // so inverse projections that recover latitude via `asin(1 - O(r²))` (e.g. polar LAEA)
+    // do not underflow to ±90° on metre-scale pixels.
+    if lac.abs() >= 89.0
+        || lam.abs() >= 89.0
+        || lap.abs() >= 89.0
+        || lan.abs() >= 89.0
+        || las.abs() >= 89.0
+    {
+        const EPS_POLE: f64 = 0.5;
+        let inv_2eps_pole = 0.5 / EPS_POLE;
+        let (sxm, sym) = p2c.forward(cx - EPS_POLE, cy);
+        let (sxp, syp) = p2c.forward(cx + EPS_POLE, cy);
+        let (sxn, syn) = p2c.forward(cx, cy - EPS_POLE);
+        let (sxs, sys) = p2c.forward(cx, cy + EPS_POLE);
+        let (lom, lam) = crs_to_lonlat(sxm, sym);
+        let (lop, lap) = crs_to_lonlat(sxp, syp);
+        let (lon, lan) = crs_to_lonlat(sxn, syn);
+        let (los, las) = crs_to_lonlat(sxs, sys);
+        if !(lom.is_finite()
+            && lam.is_finite()
+            && lop.is_finite()
+            && lap.is_finite()
+            && lon.is_finite()
+            && lan.is_finite()
+            && los.is_finite()
+            && las.is_finite())
+        {
+            return 0.0;
+        }
+        let ecef = |lon_deg: f64, lat_deg: f64| -> [f64; 3] {
+            let (sin_phi, cos_phi) = lat_deg.clamp(-90.0, 90.0).to_radians().sin_cos();
+            let (sin_lam, cos_lam) = lon_deg.to_radians().sin_cos();
+            let rn = WGS84_A / (1.0 - WGS84_E2 * sin_phi * sin_phi).sqrt();
+            let r_xy = rn * cos_phi;
+            [
+                r_xy * cos_lam,
+                r_xy * sin_lam,
+                rn * (1.0 - WGS84_E2) * sin_phi,
+            ]
+        };
+        let pm = ecef(lom, lam);
+        let pp = ecef(lop, lap);
+        let pn = ecef(lon, lan);
+        let ps = ecef(los, las);
+        let dc = [
+            (pp[0] - pm[0]) * inv_2eps_pole,
+            (pp[1] - pm[1]) * inv_2eps_pole,
+            (pp[2] - pm[2]) * inv_2eps_pole,
+        ];
+        let dr = [
+            (ps[0] - pn[0]) * inv_2eps_pole,
+            (ps[1] - pn[1]) * inv_2eps_pole,
+            (ps[2] - pn[2]) * inv_2eps_pole,
+        ];
+        let cx_v = dc[1] * dr[2] - dc[2] * dr[1];
+        let cy_v = dc[2] * dr[0] - dc[0] * dr[2];
+        let cz_v = dc[0] * dr[1] - dc[1] * dr[0];
+        return (cx_v * cx_v + cy_v * cy_v + cz_v * cz_v).sqrt();
+    }
     let wrap_dlon = |d: f64| -> f64 {
         if d > 180.0 {
             d - 360.0
@@ -151,7 +215,6 @@ fn wgs84_projected_pixel_area_m2(
             d
         }
     };
-    let inv_2eps = 0.5 / EPS;
     let dlo_dc = wrap_dlon(lop - lom).to_radians() * inv_2eps;
     let dla_dc = (lap - lam).to_radians() * inv_2eps;
     let dlo_dr = wrap_dlon(los - lon).to_radians() * inv_2eps;
