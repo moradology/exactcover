@@ -1406,3 +1406,16 @@ fn discrete_burn_long_edge_avoids_global_t_cancellation_and_overflow() {
     assert_eq!(got[12], 1);
     assert_eq!(got[3], 0);
 }
+
+#[test]
+fn edge_x_at_y_is_orientation_invariant_and_accurate_on_asymmetric_long_edge() {
+    let a = [-10_000_000_000_000_000.0_f64, -0.375];
+    let b = [7_142_857_142_857_143.0_f64, 1.125];
+    let x_ab = super::edge_x_at_y(a[0], a[1], b[0], b[1], 0.5);
+    let x_ba = super::edge_x_at_y(b[0], b[1], a[0], a[1], 0.5);
+    assert_eq!(x_ab.to_bits(), x_ba.to_bits());
+    assert!(
+        (x_ab - (1.0 / 12.0)).abs() < 1e-15,
+        "expected 1/12, got {x_ab:?}"
+    );
+}

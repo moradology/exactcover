@@ -17,7 +17,6 @@ use exactcover::{
 };
 
 #[test]
-#[ignore = "tracks #60: tiled point rasterization double-counts internal tile boundaries"]
 fn issue_60_tiled_point_rasterization_must_match_whole_window() {
     let grid = Grid::from_bbox([0.0, 0.0, 2.0, 1.0], 2, 1, GridKind::Planar).unwrap();
     let mask = PolygonMask::from_planar_geometry(&ZoneGeometry::Point([1.0, 0.5])).unwrap();
@@ -36,7 +35,6 @@ fn issue_60_tiled_point_rasterization_must_match_whole_window() {
 }
 
 #[test]
-#[ignore = "tracks #60: mixing lines and points overwrites line coverage"]
 fn issue_60_mixed_line_and_point_must_accumulate_not_overwrite() {
     let grid = Grid::from_bbox([0.0, 0.0, 1.0, 1.0], 1, 1, GridKind::Planar).unwrap();
     let geom = ZoneGeometry::GeometryCollection(vec![
