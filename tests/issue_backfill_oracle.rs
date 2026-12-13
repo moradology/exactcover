@@ -216,7 +216,6 @@ fn issue_64_unsorted_counts_must_skip_non_finite_values_with_inf_edges() {
 
 #[cfg(feature = "geojson")]
 #[test]
-#[ignore = "tracks #65: ZoneGeometry::to_geojson emits invalid unclosed polygon rings"]
 fn issue_65_to_geojson_must_close_polygon_rings() {
     let geom = ZoneGeometry::Polygon(vec![vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]]]);
     let json = geom.to_geojson();
@@ -230,7 +229,6 @@ fn issue_65_to_geojson_must_close_polygon_rings() {
 
 #[cfg(feature = "geojson")]
 #[test]
-#[ignore = "tracks #65: walk_geojson maps depth/leaf limits to InvalidInput instead of GeometryTooComplex"]
 fn issue_65_from_geojson_complexity_limit_must_return_geometry_too_complex() {
     let mut val = serde_json::json!({"type": "Point", "coordinates": [0.0, 0.0]});
     for _ in 0..40 {

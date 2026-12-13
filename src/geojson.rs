@@ -31,11 +31,21 @@ pub(crate) struct GeoJsonLimits {
 
 /// Structured error returned by [`walk_geojson`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct GeoJsonError(pub(crate) String);
+pub(crate) enum GeoJsonError {
+    /// Malformed or unsupported GeoJSON input.
+    Invalid(String),
+    /// A nesting-depth or geometry-count complexity cap was exceeded.
+    LimitExceeded { what: &'static str, limit: usize },
+}
 
 impl fmt::Display for GeoJsonError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        match self {
+            Self::Invalid(msg) => f.write_str(msg),
+            Self::LimitExceeded { what, limit } => {
+                write!(f, "{what} exceeds the limit of {limit}")
+            }
+        }
     }
 }
 
@@ -80,7 +90,11 @@ pub(crate) fn walk_geojson<'a, V: GeoJsonVisitor>(
     if let Some(max_leaves) = limits.max_leaves
         && roots.len() > max_leaves
     {
-        return Err(GeoJsonError(format!("GeoJSON exceeds max {max_leaves} geometries")).into());
+        return Err(GeoJsonError::LimitExceeded {
+            what: "GeoJSON geometry count",
+            limit: max_leaves,
+        }
+        .into());
     }
 
     let mut stack: Vec<(std::slice::Iter<'a, Value>, usize)> = Vec::new();
@@ -91,9 +105,11 @@ pub(crate) fn walk_geojson<'a, V: GeoJsonVisitor>(
         if let Some(max_leaves) = limits.max_leaves
             && *seen > max_leaves
         {
-            return Err(
-                GeoJsonError(format!("GeoJSON exceeds max {max_leaves} geometries")).into(),
-            );
+            return Err(GeoJsonError::LimitExceeded {
+                what: "GeoJSON geometry count",
+                limit: max_leaves,
+            }
+            .into());
         }
         Ok(())
     };
@@ -116,10 +132,10 @@ pub(crate) fn walk_geojson<'a, V: GeoJsonVisitor>(
         };
 
         if depth > limits.max_node_depth {
-            return Err(GeoJsonError(format!(
-                "GeoJSON GeometryCollection exceeds max nesting depth {}",
-                limits.max_node_depth
-            ))
+            return Err(GeoJsonError::LimitExceeded {
+                what: "GeoJSON GeometryCollection nesting depth",
+                limit: limits.max_node_depth,
+            }
             .into());
         }
 
@@ -128,20 +144,21 @@ pub(crate) fn walk_geojson<'a, V: GeoJsonVisitor>(
             .and_then(|obj| obj.get("type"))
             .and_then(Value::as_str)
         else {
-            return Err(GeoJsonError("GeoJSON missing geometry.type".into()).into());
+            return Err(GeoJsonError::Invalid("GeoJSON missing geometry.type".into()).into());
         };
 
         if gtype == "GeometryCollection" {
             if let Some(max_levels) = limits.max_collection_levels
                 && depth >= max_levels
             {
-                return Err(GeoJsonError(format!(
-                    "GeoJSON GeometryCollection exceeds max nesting depth {max_levels}"
-                ))
+                return Err(GeoJsonError::LimitExceeded {
+                    what: "GeoJSON GeometryCollection nesting depth",
+                    limit: max_levels,
+                }
                 .into());
             }
             let Some(children) = val.get("geometries").and_then(Value::as_array) else {
-                return Err(GeoJsonError(
+                return Err(GeoJsonError::Invalid(
                     "GeoJSON GeometryCollection missing geometries array".into(),
                 )
                 .into());
@@ -152,9 +169,11 @@ pub(crate) fn walk_geojson<'a, V: GeoJsonVisitor>(
                     .saturating_add(children.len())
                     > max_leaves
             {
-                return Err(
-                    GeoJsonError(format!("GeoJSON exceeds max {max_leaves} geometries")).into(),
-                );
+                return Err(GeoJsonError::LimitExceeded {
+                    what: "GeoJSON geometry count",
+                    limit: max_leaves,
+                }
+                .into());
             }
             visitor.begin_geometry(GeoJsonKind::GeometryCollection, children.len())?;
             stack.push((children.iter(), depth + 1));
@@ -165,7 +184,7 @@ pub(crate) fn walk_geojson<'a, V: GeoJsonVisitor>(
         charge_leaf(&mut seen_leaves)?;
 
         let Some(coords) = val.get("coordinates") else {
-            return Err(GeoJsonError("GeoJSON missing coordinates".into()).into());
+            return Err(GeoJsonError::Invalid("GeoJSON missing coordinates".into()).into());
         };
 
         walk_leaf(gtype, coords, visitor)?;
@@ -177,15 +196,19 @@ pub(crate) fn walk_geojson<'a, V: GeoJsonVisitor>(
 fn parse_xy(pt: &Value) -> Result<[f64; 2], GeoJsonError> {
     let p = pt
         .as_array()
-        .ok_or_else(|| GeoJsonError("invalid GeoJSON coord".into()))?;
+        .ok_or_else(|| GeoJsonError::Invalid("invalid GeoJSON coord".into()))?;
     if p.len() < 2 {
-        return Err(GeoJsonError("coord needs [lon, lat]".into()));
+        return Err(GeoJsonError::Invalid("coord needs [lon, lat]".into()));
     }
     let (Some(x), Some(y)) = (p[0].as_f64(), p[1].as_f64()) else {
-        return Err(GeoJsonError("GeoJSON coordinates must be numeric".into()));
+        return Err(GeoJsonError::Invalid(
+            "GeoJSON coordinates must be numeric".into(),
+        ));
     };
     if !x.is_finite() || !y.is_finite() {
-        return Err(GeoJsonError("GeoJSON coordinates must be finite".into()));
+        return Err(GeoJsonError::Invalid(
+            "GeoJSON coordinates must be finite".into(),
+        ));
     }
     Ok([x, y])
 }
@@ -201,7 +224,7 @@ fn require_array<'a>(value: &'a Value, msg: &'static str) -> Result<&'a [Value],
     value
         .as_array()
         .map(Vec::as_slice)
-        .ok_or_else(|| GeoJsonError(msg.into()))
+        .ok_or_else(|| GeoJsonError::Invalid(msg.into()))
 }
 
 fn walk_rings<V: GeoJsonVisitor>(rings: &[Value], visitor: &mut V) -> Result<(), V::Error> {
@@ -262,6 +285,8 @@ fn walk_leaf<V: GeoJsonVisitor>(
             }
             visitor.end_geometry(GeoJsonKind::MultiPolygon)
         }
-        other => Err(GeoJsonError(format!("unsupported GeoJSON geometry type '{other}'")).into()),
+        other => Err(
+            GeoJsonError::Invalid(format!("unsupported GeoJSON geometry type '{other}'")).into(),
+        ),
     }
 }

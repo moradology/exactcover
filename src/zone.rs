@@ -288,8 +288,20 @@ fn geojson_impl(
         json!([lon, lat])
     };
     let map_seq = |pts: &[[f64; 2]]| -> Value { Value::Array(pts.iter().map(map_xy).collect()) };
+    let map_lines = |lines: &[Vec<[f64; 2]>]| -> Value {
+        Value::Array(lines.iter().map(|l| map_seq(l)).collect())
+    };
+    let map_ring = |pts: &[[f64; 2]]| -> Value {
+        let mut coords: Vec<Value> = pts.iter().map(map_xy).collect();
+        if let (Some(first), Some(last)) = (coords.first(), coords.last())
+            && first != last
+        {
+            coords.push(first.clone());
+        }
+        Value::Array(coords)
+    };
     let map_rings = |rings: &[Vec<[f64; 2]>]| -> Value {
-        Value::Array(rings.iter().map(|r| map_seq(r)).collect())
+        Value::Array(rings.iter().map(|r| map_ring(r)).collect())
     };
     match geom {
         ZoneGeometry::Null => Value::Null,
@@ -297,7 +309,7 @@ fn geojson_impl(
         ZoneGeometry::MultiPoint(pts) => json!({"type": "MultiPoint", "coordinates": map_seq(pts)}),
         ZoneGeometry::LineString(pts) => json!({"type": "LineString", "coordinates": map_seq(pts)}),
         ZoneGeometry::MultiLineString(ls) => {
-            json!({"type": "MultiLineString", "coordinates": map_rings(ls)})
+            json!({"type": "MultiLineString", "coordinates": map_lines(ls)})
         }
         ZoneGeometry::Polygon(rings) => json!({"type": "Polygon", "coordinates": map_rings(rings)}),
         ZoneGeometry::MultiPolygon(polys) => json!({
