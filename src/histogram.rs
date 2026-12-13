@@ -232,11 +232,12 @@ pub fn bin_edges(
     }
 }
 
-/// The bin of `v` among `edges` (two or more, increasing), or `None` when `v` is outside them.
+/// The bin of `v` among `edges` (two or more, increasing), or `None` when `v` is non-finite or
+/// outside them.
 #[inline]
 pub fn bin_of(edges: &[f64], v: f64) -> Option<usize> {
     let n = edges.len().checked_sub(1).filter(|&n| n > 0)?;
-    if !(v >= edges[0] && v <= edges[n]) {
+    if !(v.is_finite() && v >= edges[0] && v <= edges[n]) {
         return None;
     }
     Some(edges[1..n].partition_point(|&e| e <= v))
@@ -260,7 +261,7 @@ impl<'a> AscendingBins<'a> {
     #[inline]
     pub fn bin_of(&mut self, v: f64) -> Option<usize> {
         let n = self.edges.len().checked_sub(1).filter(|&n| n > 0)?;
-        if !(v >= self.edges[0] && v <= self.edges[n]) {
+        if !(v.is_finite() && v >= self.edges[0] && v <= self.edges[n]) {
             return None;
         }
         while self.bin + 1 < n && v >= self.edges[self.bin + 1] {
@@ -291,11 +292,12 @@ impl<'a> Binner<'a> {
         Self { edges, n, scale }
     }
 
-    /// The bin of `v` with numpy semantics (last bin closed), or `None` outside the edges.
+    /// The bin of `v` with numpy semantics (last bin closed), or `None` when `v` is non-finite or
+    /// outside the edges.
     #[inline]
     pub fn bin_of(&self, v: f64) -> Option<usize> {
         let (e, n) = (self.edges, self.n);
-        if n == 0 || !(v >= e[0] && v <= e[n]) {
+        if n == 0 || !(v.is_finite() && v >= e[0] && v <= e[n]) {
             return None;
         }
         let i = (((v - e[0]) * self.scale) as usize).min(n - 1);
@@ -362,7 +364,8 @@ pub fn unsorted_weighted_counts(
     counts
 }
 
-/// For values sorted ascending, the index range of the values in each bin of `edges`.
+/// For values sorted ascending (in `f64::total_cmp` order), the index range of the finite values
+/// in each bin of `edges`.
 pub fn sorted_bin_ranges<T>(
     sorted: &[T],
     edges: &[f64],
@@ -373,17 +376,23 @@ pub fn sorted_bin_ranges<T>(
     if n == 0 {
         return out;
     }
-    let mut start = sorted.partition_point(|t| value(t) < edges[0]);
+    // Restrict binary searches to the contiguous finite subslice, skipping any leading
+    // `-NaN` / `-Inf` and trailing `+Inf` / `+NaN` under `f64::total_cmp` ordering.
+    let lo_finite = sorted.partition_point(|t| value(t).total_cmp(&f64::NEG_INFINITY).is_le());
+    let hi_finite = lo_finite
+        + sorted[lo_finite..].partition_point(|t| value(t).total_cmp(&f64::INFINITY).is_lt());
+    let finite = &sorted[lo_finite..hi_finite];
+    let mut start = finite.partition_point(|t| value(t) < edges[0]);
     for bin in 0..n {
         let hi = edges[bin + 1];
-        let rest = &sorted[start..];
+        let rest = &finite[start..];
         let end = start
             + if bin + 1 < n {
                 rest.partition_point(|t| value(t) < hi)
             } else {
                 rest.partition_point(|t| value(t) <= hi)
             };
-        out.push(start..end);
+        out.push((lo_finite + start)..(lo_finite + end));
         start = end;
     }
     out

@@ -251,3 +251,43 @@ fn hist_dtype_and_burn_enums_display_from_str() {
     };
     assert_eq!(mode.to_string(), "constant");
 }
+
+#[test]
+fn all_binners_skip_non_finite_values_even_with_infinite_edges() {
+    let edges = [f64::NEG_INFINITY, 0.0, f64::INFINITY];
+    let mut vals = vec![
+        -f64::NAN,
+        f64::NEG_INFINITY,
+        -1.5,
+        0.5,
+        f64::INFINITY,
+        f64::NAN,
+    ];
+    vals.sort_by(f64::total_cmp);
+
+    let binner = Binner::new(&edges);
+    let mut asc = AscendingBins::new(&edges);
+    for &v in &vals {
+        let expected = if !v.is_finite() {
+            None
+        } else if v < 0.0 {
+            Some(0)
+        } else {
+            Some(1)
+        };
+        assert_eq!(bin_of(&edges, v), expected);
+        assert_eq!(binner.bin_of(v), expected);
+        assert_eq!(asc.bin_of(v), expected);
+    }
+
+    let ranges = sorted_bin_ranges(&vals, &edges, |v| *v);
+    assert_eq!(ranges, vec![2..3, 3..4]);
+
+    let vals_f32: Vec<f32> = vals.iter().map(|&v| v as f32).collect();
+    assert_eq!(unsorted_counts(&vals_f32, &edges), vec![1, 1]);
+    let weights = vec![2.0; vals_f32.len()];
+    assert_eq!(
+        unsorted_weighted_counts(&vals_f32, &weights, 0.0, &edges),
+        vec![2.0, 2.0]
+    );
+}
