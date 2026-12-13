@@ -1371,3 +1371,16 @@ fn coverage_scratch_and_view_api_and_limits() {
     pre_win.shrink_to_fit();
     assert_eq!(pre_win.capacity(), 0);
 }
+
+#[test]
+fn rasterize_polygon_long_edge_avoids_global_t_cancellation() {
+    let win = Window::new(0, 0, 4, 4);
+    for l in [1e8_f64, 1e15, 1e20, 1e100] {
+        let diag = vec![vec![[-l, -l], [l, l], [-l, l]]];
+        let cov = Coverage::rasterize_polygon(&diag, win).unwrap();
+        assert!((cov.at(0, 0) - 0.5).abs() < 1e-12, "L={l}");
+        assert!((cov.at(0, 1) - 1.0).abs() < 1e-12, "L={l}");
+        assert!((cov.at(1, 0) - 0.0).abs() < 1e-12, "L={l}");
+        assert!((cov.sum() - 8.0).abs() < 1e-12, "L={l}");
+    }
+}
