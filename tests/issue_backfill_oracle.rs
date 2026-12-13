@@ -132,7 +132,6 @@ fn issue_62_weighted_100th_percentile_must_return_max_value() {
 }
 
 #[test]
-#[ignore = "tracks #63: antimeridian wrap missing in AreaModel::axis_aligned"]
 fn issue_63_cell_areas_axis_aligned_must_wrap_antimeridian() {
     let affine = Affine2D {
         a: 1.0,
@@ -160,7 +159,6 @@ fn issue_63_cell_areas_axis_aligned_must_wrap_antimeridian() {
 }
 
 #[test]
-#[ignore = "tracks #63: polar authalic cancellation returns 0.0 near 90 deg"]
 fn issue_63_geographic_cell_area_near_pole_must_be_positive() {
     let area = geographic_cell_area_m2([0.0, 89.9999999], [1.0, 90.0]);
     assert!(
@@ -170,7 +168,6 @@ fn issue_63_geographic_cell_area_near_pole_must_be_positive() {
 }
 
 #[test]
-#[ignore = "tracks #63: CellAreas::equal_area intermediate overflow on extreme scale/unit_m"]
 fn issue_63_cell_areas_equal_area_must_not_overflow_intermediate_det() {
     let affine = Affine2D {
         a: 1e200,
@@ -244,7 +241,6 @@ fn issue_65_from_geojson_complexity_limit_must_return_geometry_too_complex() {
 }
 
 #[test]
-#[ignore = "tracks #66: PolygonMask::bbox_in_grid returns None for single-point and axis-aligned LineString masks"]
 fn issue_66_bbox_in_grid_must_support_point_and_axis_aligned_line() {
     let pt_mask = PolygonMask::from_planar_geometry(&ZoneGeometry::Point([1.0, 2.0])).unwrap();
     let pt_bbox = pt_mask.bbox_in_grid(|x, y| Some((x, y)));
@@ -266,7 +262,6 @@ fn issue_66_bbox_in_grid_must_support_point_and_axis_aligned_line() {
 }
 
 #[test]
-#[ignore = "tracks #67: Coverage::new omits Window origin+extent overflow checks"]
 fn issue_67_coverage_new_must_reject_window_origin_plus_extent_overflow() {
     let win = Window::new(usize::MAX, 0, 1, 1);
     let res = Coverage::new(win, vec![0.5]);
@@ -277,7 +272,6 @@ fn issue_67_coverage_new_must_reject_window_origin_plus_extent_overflow() {
 }
 
 #[test]
-#[ignore = "tracks #70: Affine2D::invert accepts singular matrices due to non-pow2 normalization"]
 fn issue_70_affine_invert_must_reject_exact_singular_matrix() {
     let singular = Affine2D {
         a: 1.0,
@@ -294,7 +288,6 @@ fn issue_70_affine_invert_must_reject_exact_singular_matrix() {
 }
 
 #[test]
-#[ignore = "tracks #70: Grid::from_bbox disagrees with Grid::new on boundary rounding"]
 fn issue_70_grid_from_bbox_must_agree_with_grid_new_on_boundary_point() {
     let g1 = Grid::from_bbox([3.0, 0.0, 20.0, 2.0], 2, 2, GridKind::Planar).unwrap();
     let g2 = Grid::new(g1.affine(), 2, 2, GridKind::Planar).unwrap();

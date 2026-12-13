@@ -204,12 +204,22 @@ fn bbox_in_grid_projects_wgs84_polygon_to_web_mercator() {
 }
 
 #[test]
-fn bbox_in_grid_returns_none_for_single_point() {
+fn bbox_in_grid_supports_single_point_and_rejects_collapsed_polygon() {
     let mask = PolygonMask::from_geometry(&ZoneGeometry::Point([5.0, 10.0])).unwrap();
-    assert!(
-        mask.bbox_in_grid(|lo, la| Some(web_mercator_xy(lo, la)))
-            .is_none()
+    let (x, y) = web_mercator_xy(5.0, 10.0);
+    assert_eq!(
+        mask.bbox_in_grid(|lo, la| Some(web_mercator_xy(lo, la))),
+        Some([x, y, x, y])
     );
+
+    let poly = PolygonMask::from_geometry(&ZoneGeometry::Polygon(vec![vec![
+        [0.0, 0.0],
+        [1.0, 0.0],
+        [1.0, 1.0],
+        [0.0, 1.0],
+    ]]))
+    .unwrap();
+    assert!(poly.bbox_in_grid(|_, _| Some((0.0, 0.0))).is_none());
 }
 
 #[test]
