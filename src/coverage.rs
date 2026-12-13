@@ -1170,6 +1170,7 @@ pub(crate) fn try_rasterize_exact_coverage_with_limit<P: AsRef<[Ring]>>(
         lines_px,
         points_px,
         !polygons_px.is_empty(),
+        None,
         c0,
         r0,
         win_w,
@@ -1624,14 +1625,19 @@ pub(crate) fn for_each_polygon_coverage_tile(
 /// Rasterize pixel-space polylines and points into an existing `cov` buffer over
 /// `[c0..c0+win_w) × [r0..r0+win_h)`.
 ///
-/// `has_polygons` controls mixed-geometry accumulation semantics: pure lines accumulate
-/// unconstrained pixel-unit length and pure points accumulate counts, whereas when polygons are
-/// present line coverage is capped at `1.0` and points set their pixel to `1.0`.
+/// `has_polygons` controls mixed-geometry accumulation semantics: without polygons, lines
+/// accumulate unconstrained pixel-unit length and points accumulate counts; when polygons are
+/// present, line coverage is capped at `1.0` and points set their pixel to `1.0`.
+///
+/// `grid_dims`, when `Some((grid_w, grid_h))`, enables outer-edge epsilon clamping solely at the
+/// enclosing raster boundaries `[0, grid_w] × [0, grid_h]` while keeping internal tile boundaries
+/// strictly half-open `[c0, c0 + win_w) × [r0, r0 + win_h)`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn rasterize_lines_and_points_into(
     lines_px: &[Ring],
     points_px: &[[f64; 2]],
     has_polygons: bool,
+    grid_dims: Option<(usize, usize)>,
     c0: usize,
     r0: usize,
     win_w: usize,
@@ -1656,31 +1662,47 @@ pub(crate) fn rasterize_lines_and_points_into(
     });
 
     // Point / MultiPoint: weight 1.0 per point at its containing pixel.
-    // A point lying directly on the right (`px == c0 + win_w`) or bottom (`py == r0 + win_h`)
-    // boundary of its own bounding window (e.g. MultiPoint extrema on a `max_size`-capped grid)
-    // belongs to the last column/row of the window rather than being dropped.
-    let c_min_f = c0_i as f64;
-    let r_min_f = r0_i as f64;
-    let c_max_f = (c0_i + win_w as i64) as f64;
-    let r_max_f = (r0_i + win_h as i64) as f64;
+    // Outer-edge epsilon clamping applies only at the full raster extent `[0, grid_w] × [0, grid_h]`
+    // when a grid is known (or the requested window itself for gridless `Coverage::rasterize`).
+    // Internal tile seams use strict half-open `[c0, c0 + win_w) × [r0, r0 + win_h)` ownership so
+    // tiled rasterization matches whole-window rasterization without double-counting.
+    let c_end_i = c0_i + win_w as i64;
+    let r_end_i = r0_i + win_h as i64;
+    let (ext_c0, ext_r0, ext_c1, ext_r1) = match grid_dims {
+        Some((grid_w, grid_h)) => {
+            if grid_w == 0 || grid_h == 0 {
+                return;
+            }
+            (0_i64, 0_i64, grid_w as i64, grid_h as i64)
+        }
+        None => (c0_i, r0_i, c_end_i, r_end_i),
+    };
+    let ext_c0_f = ext_c0 as f64;
+    let ext_r0_f = ext_r0 as f64;
+    let ext_c1_f = ext_c1 as f64;
+    let ext_r1_f = ext_r1 as f64;
     const POINT_EDGE_EPS: f64 = 1e-9;
     for &[px, py] in points_px {
-        if px.is_finite() && py.is_finite() {
-            if px < c_min_f - POINT_EDGE_EPS
-                || px > c_max_f + POINT_EDGE_EPS
-                || py < r_min_f - POINT_EDGE_EPS
-                || py > r_max_f + POINT_EDGE_EPS
-            {
-                continue;
-            }
-            let c = (px.floor() as i64).clamp(c0_i, c0_i + win_w as i64 - 1);
-            let r = (py.floor() as i64).clamp(r0_i, r0_i + win_h as i64 - 1);
-            let idx = (r - r0_i) as usize * win_w + (c - c0_i) as usize;
-            if !has_polygons && lines_px.is_empty() {
-                cov[idx] += 1.0;
-            } else {
-                cov[idx] = 1.0;
-            }
+        if !px.is_finite() || !py.is_finite() {
+            continue;
+        }
+        if px < ext_c0_f - POINT_EDGE_EPS
+            || px > ext_c1_f + POINT_EDGE_EPS
+            || py < ext_r0_f - POINT_EDGE_EPS
+            || py > ext_r1_f + POINT_EDGE_EPS
+        {
+            continue;
+        }
+        let c = (px.floor() as i64).clamp(ext_c0, ext_c1 - 1);
+        let r = (py.floor() as i64).clamp(ext_r0, ext_r1 - 1);
+        if c < c0_i || c >= c_end_i || r < r0_i || r >= r_end_i {
+            continue;
+        }
+        let idx = (r - r0_i) as usize * win_w + (c - c0_i) as usize;
+        if !has_polygons {
+            cov[idx] += 1.0;
+        } else {
+            cov[idx] = 1.0;
         }
     }
 }
@@ -2243,6 +2265,7 @@ impl ProjectedMask {
             &self.lines_px,
             &self.pts_px,
             !self.polys_px.is_empty(),
+            Some((self.grid.width() as usize, self.grid.height() as usize)),
             window.col0,
             window.row0,
             window.width,
@@ -2291,6 +2314,7 @@ impl ProjectedMask {
             &self.lines_px,
             &self.pts_px,
             !self.polys_px.is_empty(),
+            Some((self.grid.width() as usize, self.grid.height() as usize)),
             w.col0,
             w.row0,
             w.width,
