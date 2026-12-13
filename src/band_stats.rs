@@ -3,7 +3,9 @@
 
 use std::num::NonZeroUsize;
 
-use crate::band_data::{BandData, SampleType, complex_mag_f32, complex_mag_f64};
+use crate::band_data::{
+    BandData, SampleType, complex_mag_f32, complex_mag_f32_as_f64, complex_mag_f64,
+};
 use crate::error::{Error, Result};
 use crate::histogram::{AscendingBins, HistDtype, bin_of, sorted_bin_ranges};
 
@@ -1039,13 +1041,13 @@ fn for_each_f64_from_band(
         }
         BandData::ComplexF32Planar { re, im } => {
             let (re, im) = (&re[..], &im[..]);
-            indices.for_each_idx(|idx| emit(f64::from(complex_mag_f32(re[idx], im[idx]))));
+            indices.for_each_idx(|idx| emit(complex_mag_f32_as_f64(re[idx], im[idx])));
         }
         BandData::ComplexF32Interleaved(s) => {
             let s = &s[..];
             indices.for_each_idx(|idx| {
                 let base = idx * 2;
-                emit(f64::from(complex_mag_f32(s[base], s[base + 1])));
+                emit(complex_mag_f32_as_f64(s[base], s[base + 1]));
             });
         }
         BandData::ComplexF64Planar { re, im } => {
