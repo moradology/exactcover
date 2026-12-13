@@ -243,3 +243,106 @@ fn u16_histogram_stats_match_exact_scaled_mean_std_and_sorted_f64_path() {
         failures.join("\n")
     );
 }
+
+/// Regression oracle for #80 (part 1): post-ValueTransform infinities must be filtered
+/// identically to float ingestion paths (`BandStatsAcc::from_f64_vec`).
+#[test]
+#[ignore = "tracks #80: finalize_hist retains post-transform ±inf"]
+fn hist_filters_post_transform_infinities_80() {
+    let opts = StatsOptions::default();
+    let vt = ValueTransform::IDENTITY
+        .with_scale_offset(1e308, 0.0)
+        .unwrap();
+    let raw = [0u8, 2u8];
+
+    let mut acc = BandStatsAcc::new(SampleType::Uint8, vt, 2);
+    acc.push_tile(
+        &BandData::U8 {
+            data: std::borrow::Cow::Borrowed(&raw),
+            nodata: None,
+        },
+        TileRegion::dense(2, 1),
+    )
+    .unwrap();
+    let hist = acc.finish(2, &opts).unwrap();
+    let sorted = BandStatsAcc::from_f64_vec(vec![0.0, 2.0 * 1e308], ValueTransform::IDENTITY)
+        .finish(2, &opts)
+        .unwrap();
+
+    assert_eq!(hist.valid_pixels, sorted.valid_pixels);
+    assert_eq!(hist.max, sorted.max);
+    assert_eq!(hist.mean, Some(0.0));
+    assert_eq!(hist.std, Some(0.0));
+}
+
+/// Regression oracle for #80 (part 2): subnormal `max_diff < 5.56e-309` must not overflow
+/// `inv_var_scale = 1.0 / var_scale` to `+inf` (producing `std = NaN` or `+inf`).
+#[test]
+#[ignore = "tracks #80: subnormal inv_var_scale overflows to +inf/NaN"]
+fn hist_and_sorted_subnormal_std_no_reciprocal_overflow_80() {
+    let opts = StatsOptions::default();
+    for scale in [1e-309_f64, 1e-310, 1e-315] {
+        let vt = ValueTransform::IDENTITY
+            .with_scale_offset(scale, 0.0)
+            .unwrap();
+        let raw = [0u8, 1u8, 2u8];
+        let mut acc = BandStatsAcc::new(SampleType::Uint8, vt, 3);
+        acc.push_tile(
+            &BandData::U8 {
+                data: std::borrow::Cow::Borrowed(&raw),
+                nodata: None,
+            },
+            TileRegion::dense(3, 1),
+        )
+        .unwrap();
+        let hist = acc.finish(3, &opts).unwrap();
+        let phys: Vec<f64> = raw.iter().map(|&v| f64::from(v) * scale).collect();
+        let sorted = BandStatsAcc::from_f64_vec(phys, ValueTransform::IDENTITY)
+            .finish(3, &opts)
+            .unwrap();
+
+        let expected_std = (2.0_f64 / 3.0).sqrt() * scale;
+        assert!(
+            hist.std
+                .is_some_and(|s| s.is_finite() && ((s - expected_std) / expected_std).abs() < 1e-6),
+            "scale={scale:e}: hist.std={:?}, expected={expected_std:e}",
+            hist.std
+        );
+        assert!(
+            sorted
+                .std
+                .is_some_and(|s| s.is_finite() && ((s - expected_std) / expected_std).abs() < 1e-6),
+            "scale={scale:e}: sorted.std={:?}, expected={expected_std:e}",
+            sorted.std
+        );
+    }
+}
+
+/// Regression oracle for #80 (part 3): exact two-point analytical `std = |b - a| / 2`
+/// under a large offset (`2^53`) where rounding the physical mean causes 41.4% std error.
+#[test]
+#[ignore = "tracks #80: large offset 2^53 causes 41.4% std error"]
+fn hist_large_offset_two_point_exact_std_80() {
+    let opts = StatsOptions::default();
+    let offset = (1u64 << 53) as f64;
+    let vt = ValueTransform::IDENTITY
+        .with_scale_offset(2.0, offset)
+        .unwrap();
+    let raw = [0u8, 1u8];
+
+    let mut acc = BandStatsAcc::new(SampleType::Uint8, vt, 2);
+    acc.push_tile(
+        &BandData::U8 {
+            data: std::borrow::Cow::Borrowed(&raw),
+            nodata: None,
+        },
+        TileRegion::dense(2, 1),
+    )
+    .unwrap();
+    let hist = acc.finish(2, &opts).unwrap();
+    let got_std = hist.std.unwrap();
+    assert!(
+        (got_std - 1.0).abs() < 1e-12,
+        "expected exact population std 1.0, got {got_std}"
+    );
+}
