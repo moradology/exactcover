@@ -2031,7 +2031,38 @@ impl BandStatsAcc {
             flush_run(pv, pc);
         }
 
-        let mean = sum / (valid_px as f64);
+        let n_f = valid_px as f64;
+        let mean = if min == max {
+            min
+        } else if sum.is_finite() {
+            sum / n_f
+        } else {
+            hist.iter()
+                .enumerate()
+                .filter(|&(_, &c)| c > 0)
+                .map(|(k, &c)| to_val(k) * (c as f64 / n_f))
+                .sum::<f64>()
+                .clamp(min, max)
+        };
+        // Scale variance accumulation when values exceed ~1e140 (avoiding overflow to +inf even
+        // at large pixel counts) or when deviations are below ~1e-140 (avoiding squared-residual
+        // underflow/subnormal precision loss), matching `finalize_sorted`.
+        let max_abs = min.abs().max(max.abs());
+        let scale_overflow = max_abs > 1e140;
+        let max_diff = if scale_overflow {
+            0.0
+        } else {
+            (max - mean).abs().max((min - mean).abs())
+        };
+        let var_scale = if scale_overflow {
+            max_abs
+        } else if max_diff > 0.0 && max_diff < 1e-140 {
+            max_diff
+        } else {
+            1.0
+        };
+        let inv_var_scale = 1.0 / var_scale;
+        let mean_scaled = mean * inv_var_scale;
         let mut var_sum = 0.0f64;
         // Each distinct value goes to numpy's bin with its whole count.
         let edges = opts.histogram.edges(Some((min, max)), dtype);
@@ -2043,7 +2074,11 @@ impl BandStatsAcc {
                 continue;
             }
             let v = to_val(k);
-            let d = v - mean;
+            let d = if scale_overflow {
+                v * inv_var_scale - mean_scaled
+            } else {
+                (v - mean) * inv_var_scale
+            };
             var_sum += d * d * (c as f64);
             let bin = if reverse {
                 bin_of(bins, v)
@@ -2054,7 +2089,11 @@ impl BandStatsAcc {
                 counts[bin] += c;
             }
         }
-        let std = (var_sum / (valid_px as f64)).sqrt();
+        let std = if min == max {
+            0.0
+        } else {
+            (var_sum / n_f).sqrt() * var_scale
+        };
         let histogram = if categories.is_some() {
             Some(Histogram::Categorical(categorical_pairs(
                 &cat_observed,
