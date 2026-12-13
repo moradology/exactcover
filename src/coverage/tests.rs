@@ -1384,3 +1384,33 @@ fn rasterize_polygon_long_edge_avoids_global_t_cancellation() {
         assert!((cov.sum() - 8.0).abs() < 1e-12, "L={l}");
     }
 }
+
+#[test]
+fn cell_areas_axis_aligned_handles_rotation_and_antimeridian_wrap() {
+    let win = Window::new(0, 0, 4, 4);
+    // 90°-rotated grid must fall back to from_mapping instead of returning 0.0 m².
+    let rot90 = Grid::new(
+        Affine2D::from_matrix([0.0, 1.0, 10.0, 1.0, 0.0, 20.0]),
+        4,
+        4,
+        crate::grid::GridKind::Geographic,
+    )
+    .unwrap();
+    let got = CellAreas::axis_aligned(&rot90, win, |x| x, |y| y);
+    let exp = CellAreas::from_mapping(&rot90, win, |x, y| (x, y));
+    assert!((got.at(1, 1) - exp.at(1, 1)).abs() < 1e-6);
+    assert!(got.at(1, 1) > 1e9);
+
+    // Wrapped antimeridian cell (179.5 -> -179.5) must measure 1°, not 359°.
+    let wrap = |x: f64| (x + 180.0).rem_euclid(360.0) - 180.0;
+    let am = Grid::new(
+        Affine2D::from_matrix([1.0, 0.0, 179.5, 0.0, -1.0, 10.0]),
+        4,
+        4,
+        crate::grid::GridKind::Geographic,
+    )
+    .unwrap();
+    let got_am = CellAreas::axis_aligned(&am, win, wrap, |y| y);
+    let exp_am = CellAreas::geographic(&am, win);
+    assert!((got_am.at(0, 0) - exp_am.at(0, 0)).abs() / exp_am.at(0, 0) < 1e-12);
+}

@@ -199,7 +199,8 @@ impl AreaModel {
     }
 
     /// Exact per-row model for an axis-aligned grid whose x coordinate maps to longitude and y
-    /// coordinate to latitude independently.
+    /// coordinate to latitude independently. Rotated or sheared grids fall back to
+    /// [`Self::from_mapping`] so off-diagonal affine terms are accounted for.
     pub(crate) fn axis_aligned(
         p2c: &Affine2D,
         c0: usize,
@@ -212,9 +213,29 @@ impl AreaModel {
         if win_w == 0 || win_h == 0 {
             return Self::Constant(0.0);
         }
+        if !p2c.is_axis_aligned() {
+            return Self::from_mapping(p2c, c0, r0, win_w, win_h, |x, y| {
+                (x_to_lon(x), y_to_lat(y))
+            });
+        }
         let (x0, _) = p2c.forward(c0 as f64, r0 as f64);
         let (x1, _) = p2c.forward((c0 + 1) as f64, r0 as f64);
-        let dlon = (x_to_lon(x1) - x_to_lon(x0)).abs();
+        let lon0 = x_to_lon(x0);
+        let lon_mid = x_to_lon(0.5 * (x0 + x1));
+        let lon1 = x_to_lon(x1);
+        // Sum two wrapped half-steps so antimeridian-wrapping `x_to_lon` closures (e.g.
+        // `+179.5° -> -179.5°`) yield `1.0°` instead of `359.0°`, while wide cells up to `360°`
+        // (e.g. `-180° -> 0° -> +180°`) keep their full span.
+        let wrap_half = |d: f64| -> f64 {
+            if d > 180.0 {
+                d - 360.0
+            } else if d < -180.0 {
+                d + 360.0
+            } else {
+                d
+            }
+        };
+        let dlon = wrap_half(lon_mid - lon0).abs() + wrap_half(lon1 - lon_mid).abs();
         Self::build_per_row(win_h, |dy| {
             let r = (r0 + dy) as f64;
             let (_, y0) = p2c.forward(c0 as f64, r);
