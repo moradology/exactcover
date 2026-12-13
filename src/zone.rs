@@ -306,7 +306,11 @@ fn geojson_impl(
         }),
         ZoneGeometry::GeometryCollection(geoms) => json!({
             "type": "GeometryCollection",
-            "geometries": geoms.iter().map(|g| geojson_impl(g, to_lonlat)).collect::<Vec<_>>(),
+            "geometries": geoms
+                .iter()
+                .filter(|g| !matches!(g, ZoneGeometry::Null))
+                .map(|g| geojson_impl(g, to_lonlat))
+                .collect::<Vec<_>>(),
         }),
     }
 }
