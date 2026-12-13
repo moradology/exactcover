@@ -211,7 +211,6 @@ fn issue_64_unsorted_counts_must_skip_non_finite_values_with_inf_edges() {
 
 #[cfg(feature = "geojson")]
 #[test]
-#[ignore = "tracks #65: ZoneGeometry::to_geojson emits invalid unclosed polygon rings"]
 fn issue_65_to_geojson_must_close_polygon_rings() {
     let geom = ZoneGeometry::Polygon(vec![vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]]]);
     let json = geom.to_geojson();
@@ -225,7 +224,6 @@ fn issue_65_to_geojson_must_close_polygon_rings() {
 
 #[cfg(feature = "geojson")]
 #[test]
-#[ignore = "tracks #65: walk_geojson maps depth/leaf limits to InvalidInput instead of GeometryTooComplex"]
 fn issue_65_from_geojson_complexity_limit_must_return_geometry_too_complex() {
     let mut val = serde_json::json!({"type": "Point", "coordinates": [0.0, 0.0]});
     for _ in 0..40 {
@@ -320,7 +318,6 @@ fn issue_70_grid_from_bbox_must_agree_with_grid_new_on_boundary_point() {
 }
 
 #[test]
-#[ignore = "tracks #73: empty geometries consume InstanceId counters"]
 fn issue_73_burn_instance_id_must_not_increment_for_empty_geometry() {
     let grid = Grid::from_bbox([0.0, 0.0, 2.0, 2.0], 2, 2, GridKind::Planar).unwrap();
     let features = vec![
@@ -355,7 +352,6 @@ fn issue_73_burn_instance_id_must_not_increment_for_empty_geometry() {
 }
 
 #[test]
-#[ignore = "tracks #73: missing class-map labels report bogus 0..len range"]
 fn issue_73_burn_missing_class_map_label_must_not_report_bogus_range() {
     let grid = Grid::from_bbox([0.0, 0.0, 2.0, 2.0], 2, 2, GridKind::Planar).unwrap();
     let mut class_map = HashMap::new();

@@ -9,7 +9,10 @@ use crate::zone::ZoneGeometry;
 #[cfg(feature = "geojson")]
 impl From<GeoJsonError> for Error {
     fn from(e: GeoJsonError) -> Self {
-        Self::InvalidInput(e.0)
+        match e {
+            GeoJsonError::Invalid(msg) => Self::InvalidInput(msg),
+            GeoJsonError::LimitExceeded { what, limit } => Self::GeometryTooComplex { what, limit },
+        }
     }
 }
 
