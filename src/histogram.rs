@@ -165,6 +165,11 @@ pub fn bin_edges(
     if let Some(edges) = custom
         && edges.len() >= 2
     {
+        if !edges.iter().all(|x| !x.is_nan()) || !edges.windows(2).all(|w| w[0] <= w[1]) {
+            return Err(crate::Error::InvalidInput(
+                "custom histogram bin edges must be non-NaN and monotonically increasing".into(),
+            ));
+        }
         return Ok(edges.to_vec());
     }
     let n = bins.max(1);
@@ -174,8 +179,7 @@ pub fn bin_edges(
         first = f64::from(first as f32);
         last = f64::from(last as f32);
     }
-    let was_constant = first == last;
-    if was_constant {
+    if first == last {
         first -= 0.5;
         last += 0.5;
     }
@@ -188,12 +192,6 @@ pub fn bin_edges(
             v
         }
     };
-    if was_constant && first == last {
-        let edge = cast(first);
-        if edge.is_finite() {
-            return Ok(vec![edge; n + 1]);
-        }
-    }
     let make_edges = |native: bool| {
         (0..=n)
             .map(|k| {
