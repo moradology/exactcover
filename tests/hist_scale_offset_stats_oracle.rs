@@ -277,7 +277,6 @@ fn hist_filters_post_transform_infinities_80() {
 /// Regression oracle for #80 (part 2): subnormal `max_diff < 5.56e-309` must not overflow
 /// `inv_var_scale = 1.0 / var_scale` to `+inf` (producing `std = NaN` or `+inf`).
 #[test]
-#[ignore = "tracks #80: subnormal inv_var_scale overflows to +inf/NaN"]
 fn hist_and_sorted_subnormal_std_no_reciprocal_overflow_80() {
     let opts = StatsOptions::default();
     for scale in [1e-309_f64, 1e-310, 1e-315] {
@@ -320,7 +319,6 @@ fn hist_and_sorted_subnormal_std_no_reciprocal_overflow_80() {
 /// Regression oracle for #80 (part 3): exact two-point analytical `std = |b - a| / 2`
 /// under a large offset (`2^53`) where rounding the physical mean causes 41.4% std error.
 #[test]
-#[ignore = "tracks #80: large offset 2^53 causes 41.4% std error"]
 fn hist_large_offset_two_point_exact_std_80() {
     let opts = StatsOptions::default();
     let offset = (1u64 << 53) as f64;

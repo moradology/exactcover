@@ -71,7 +71,6 @@ fn issue_61_push_tile_unmasked_fallback_must_respect_nodata() {
 }
 
 #[test]
-#[ignore = "tracks #61: finalize_sorted inv_var_scale overflows to Inf on subnormal deviations, collapsing std"]
 fn issue_61_dense_stats_subnormal_std_must_match_true_value() {
     let stats = dense_stats(&[0.0_f64, 1e-310_f64], &StatsOptions::new()).unwrap();
     let std = stats.std.expect("expected finite std");
