@@ -277,3 +277,71 @@ fn zonal_disjoint_vs_duplicate_quarter_cell_strips_contract() {
     assert_eq!(w_tri[2], 0.0);
     assert_eq!(w_tri[3], 0.0);
 }
+
+#[test]
+fn sample_coverage_matches_point_in_polygon_oracle_and_rejects_non_finite() {
+    use exactcover::sample_grid::{SampleCoverage, SampleGrid};
+
+    // Compare `SampleCoverage` incremental counts against the independent `point_in_polygon`
+    // reference at every sample center `(west + (c + 0.5) * dx, north - (r + 0.5) * dy)`.
+    let (west, south, east, north) = (0.0_f64, 0.0_f64, 10.0_f64, 10.0_f64);
+    let cols = 20usize;
+    let rows = 20usize;
+    let dx = (east - west) / cols as f64;
+    let dy = (north - south) / rows as f64;
+    let area = [vec![rect_ring(west, south, east, north)]];
+    let grid = SampleGrid {
+        cols: cols as u32,
+        rows: rows as u32,
+        mercator_rows: false,
+    };
+
+    // Footprints: (1) triangle, (2) box with hole, (3) NaN-tainted polygon (must gain 0),
+    // (4) full cover.
+    let tri: Polygon = vec![vec![[0.2, 0.3], [9.4, 1.1], [4.7, 8.9], [0.2, 0.3]]];
+    let box_with_hole: Polygon = vec![rect_ring(1.0, 1.0, 9.0, 9.0), rect_ring(3.0, 3.0, 7.0, 7.0)];
+    let nan_poly: Polygon = vec![vec![
+        [0.0, 0.0],
+        [10.0, f64::NAN],
+        [10.0, 10.0],
+        [0.0, 10.0],
+        [0.0, 0.0],
+    ]];
+    let full: Polygon = vec![rect_ring(west, south, east, north)];
+
+    let mut cov = SampleCoverage::new(&area, grid).unwrap();
+    let mut ref_covered = vec![false; cols * rows];
+
+    let steps: &[(&str, Vec<Polygon>, bool)] = &[
+        ("triangle", vec![tri], true),
+        ("box_with_hole", vec![box_with_hole], true),
+        ("nan_poly", vec![nan_poly], false),
+        ("full", vec![full], true),
+    ];
+
+    for (label, polys, is_valid) in steps {
+        let mut expected_gain = 0usize;
+        if *is_valid {
+            for r in 0..rows {
+                let py = north - (r as f64 + 0.5) * dy;
+                for c in 0..cols {
+                    let px = west + (c as f64 + 0.5) * dx;
+                    let idx = r * cols + c;
+                    if !ref_covered[idx] && polys.iter().any(|p| point_in_polygon(px, py, p)) {
+                        ref_covered[idx] = true;
+                        expected_gain += 1;
+                    }
+                }
+            }
+        }
+        let got_gain = cov.add(polys);
+        let expected_rem = ref_covered.iter().filter(|&&b| !b).count();
+        assert_eq!(got_gain, expected_gain, "gain mismatch on {label}");
+        assert_eq!(
+            cov.remaining(),
+            expected_rem,
+            "remaining mismatch on {label}"
+        );
+    }
+    assert!(cov.is_full());
+}
