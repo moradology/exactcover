@@ -36,7 +36,7 @@ runs:
         {
           echo "GIT_CONFIG_COUNT=2"
           echo "GIT_CONFIG_KEY_0=url.file://$GITHUB_WORKSPACE/.ci-deps/pure-proj.insteadOf"
-          echo "GIT_CONFIG_VALUE_0=ssh://git@github.com/moradology/pure-proj.git"
+          echo "GIT_CONFIG_VALUE_0=https://github.com/moradology/pure-proj.git"
           echo "GIT_CONFIG_KEY_1=url.file://$GITHUB_WORKSPACE/.ci-deps/isoline.insteadOf"
-          echo "GIT_CONFIG_VALUE_1=ssh://git@github.com/moradology/isoline.git"
+          echo "GIT_CONFIG_VALUE_1=https://github.com/moradology/isoline.git"
         } >> "$GITHUB_ENV"
