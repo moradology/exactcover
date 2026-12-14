@@ -1053,3 +1053,134 @@ fn zonal_stats_preserves_points_on_right_and_bottom_grid_boundaries() {
     assert_eq!(multi_stats.count.as_f64(), 3.0);
     assert!((multi_stats.sum - (11.0 + 49.0 + 99.0)).abs() < 1e-6);
 }
+
+#[test]
+fn streaming_zonal_acc_extreme_weight_ratios_and_permutations() {
+    // Two-point cases where exact weighted std = 1.0 under extreme weight ratios.
+    let cases = [
+        (0.0, 1e-20, 1e10, 1.0),
+        (0.0, 1e-100, 1e50, 1.0),
+        (0.0, 1e-300, 1e150, 1.0),
+        (1e6, 1e-20, 1e6 + 1e10, 1.0),
+    ];
+    for &(v0, w0, v1, w1) in &cases {
+        for order in [[(v0, w0), (v1, w1)], [(v1, w1), (v0, w0)]] {
+            let mut acc = StreamingZonalAcc::new(GeomKind::Polygon);
+            for (v, w) in order {
+                acc.push(v, CellWeight::new(1.0, w), true).unwrap();
+            }
+            let stats = acc.finish(None);
+            let std = stats.std.expect("expected finite std");
+            assert!(
+                (std - 1.0).abs() < 1e-6,
+                "order {order:?}: expected std ~1.0, got {std:e}"
+            );
+        }
+    }
+
+    // Three-point permutations with a tiny-weight outlier and a zero-weight cell:
+    // (0, w=1), (1, w=1), (1e10, w=1e-20), (9e9, w=0).
+    // Exact variance = (1*0.25 + 1*0.25 + 1e-20*1e20) / 2 = 0.75 => std = sqrt(0.75).
+    let expected_std = 0.75_f64.sqrt();
+    let items = [(0.0, 1.0), (1.0, 1.0), (1e10, 1e-20), (9e9, 0.0)];
+    let perms = [
+        [0, 1, 2, 3],
+        [2, 0, 1, 3],
+        [3, 2, 1, 0],
+        [1, 3, 2, 0],
+        [0, 2, 3, 1],
+    ];
+    for perm in perms {
+        let mut acc = StreamingZonalAcc::new(GeomKind::Polygon);
+        for idx in perm {
+            let (v, w) = items[idx];
+            acc.push(v, CellWeight::new(1.0, w), true).unwrap();
+        }
+        let stats = acc.finish(None);
+        let std = stats.std.expect("expected finite std");
+        assert!(
+            (std - expected_std).abs() < 1e-6,
+            "perm {perm:?}: expected std ~{expected_std}, got {std}"
+        );
+    }
+}
+
+#[test]
+fn zonal_weights_line_validates_finite_non_negative_lengths() {
+    let pixels = [10.0_f64, 20.0];
+    let c = cov(2, 1, &[1.0, 1.0]);
+    let opts = StatsOptions::default();
+
+    for bad in [-5.0, -1e-300, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let lengths = [1.0, bad];
+        let err = weighted_stats(
+            &pixels,
+            &c,
+            ZonalWeights::Line { length_m: &lengths },
+            &opts,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidMeasure { what: "length", .. }),
+            "weighted_stats must reject length {bad:?} with InvalidMeasure, got {err:?}"
+        );
+
+        let band = BandData::F64(std::borrow::Cow::Borrowed(&pixels));
+        let err_band =
+            weighted_band_stats(&band, &c, ZonalWeights::Line { length_m: &lengths }, &opts)
+                .unwrap_err();
+        assert!(
+            matches!(err_band, Error::InvalidMeasure { what: "length", .. }),
+            "weighted_band_stats must reject length {bad:?} with InvalidMeasure, got {err_band:?}"
+        );
+    }
+
+    // Zero and negative zero lengths are valid (non-negative and finite).
+    let zero_lengths = [0.0, -0.0];
+    let ok = weighted_stats(
+        &pixels,
+        &c,
+        ZonalWeights::Line {
+            length_m: &zero_lengths,
+        },
+        &opts,
+    )
+    .unwrap();
+    assert!(ok.mean.is_none());
+    assert!(ok.std.is_none());
+}
+
+#[test]
+fn weighted_percentile_endpoints_hold_under_extreme_ratios_and_zero_weights() {
+    let opts = StatsOptions::new().with_percentiles(vec![-5.0, 0.0, 50.0, 100.0, 105.0]);
+
+    // Extreme ratio at high end: p100 must return exact max (100.0), p0 exact min (0.0).
+    let c2 = cov(2, 1, &[1.0, 1.0]);
+    for (vals, lens) in [
+        ([0.0_f64, 100.0], [1.0, 1e-20]),
+        ([100.0_f64, 0.0], [1e-20, 1.0]),
+        ([0.0_f64, 100.0], [1e-20, 1.0]),
+        ([0.0_f64, 100.0], [1e308, 1e308]),
+    ] {
+        let st = weighted_stats(&vals, &c2, ZonalWeights::Line { length_m: &lens }, &opts).unwrap();
+        let p = |idx: usize| st.percentiles[idx].1.expect("expected percentile").as_f64();
+        assert_eq!(p(0), 0.0, "p(-5) for {vals:?}/{lens:?}");
+        assert_eq!(p(1), 0.0, "p(0) for {vals:?}/{lens:?}");
+        assert_eq!(p(3), 100.0, "p(100) for {vals:?}/{lens:?}");
+        assert_eq!(p(4), 100.0, "p(105) for {vals:?}/{lens:?}");
+    }
+
+    // Zero-weight outliers outside the positive-weight range must be excluded from p0 and p100.
+    let c4 = cov(4, 1, &[1.0, 1.0, 1.0, 1.0]);
+    let st = weighted_stats(
+        &[-999.0_f64, 10.0, 50.0, 999.0],
+        &c4,
+        ZonalWeights::Line {
+            length_m: &[0.0, 1.0, 1e-20, 0.0],
+        },
+        &opts,
+    )
+    .unwrap();
+    assert_eq!(st.percentiles[1].1.unwrap().as_f64(), 10.0);
+    assert_eq!(st.percentiles[3].1.unwrap().as_f64(), 50.0);
+}

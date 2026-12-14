@@ -204,12 +204,22 @@ fn bbox_in_grid_projects_wgs84_polygon_to_web_mercator() {
 }
 
 #[test]
-fn bbox_in_grid_returns_none_for_single_point() {
+fn bbox_in_grid_supports_single_point_and_rejects_collapsed_polygon() {
     let mask = PolygonMask::from_geometry(&ZoneGeometry::Point([5.0, 10.0])).unwrap();
-    assert!(
-        mask.bbox_in_grid(|lo, la| Some(web_mercator_xy(lo, la)))
-            .is_none()
+    let (x, y) = web_mercator_xy(5.0, 10.0);
+    assert_eq!(
+        mask.bbox_in_grid(|lo, la| Some(web_mercator_xy(lo, la))),
+        Some([x, y, x, y])
     );
+
+    let poly = PolygonMask::from_geometry(&ZoneGeometry::Polygon(vec![vec![
+        [0.0, 0.0],
+        [1.0, 0.0],
+        [1.0, 1.0],
+        [0.0, 1.0],
+    ]]))
+    .unwrap();
+    assert!(poly.bbox_in_grid(|_, _| Some((0.0, 0.0))).is_none());
 }
 
 #[test]
@@ -349,7 +359,8 @@ mod geojson {
             nested = json!({"type": "GeometryCollection", "geometries": [nested]});
         }
         let err = PolygonMask::from_geojson(&nested).unwrap_err();
-        assert!(invalid(&err, "nesting depth"), "{err:?}");
+        assert!(too_complex(&err, "nesting depth"), "{err:?}");
+        assert_eq!(err.kind(), ErrorKind::LimitExceeded);
     }
 
     #[test]
@@ -416,6 +427,38 @@ mod geojson {
         let mask = PolygonMask::from_geojson(&poly_gc_json)
             .expect("GeometryCollection::to_geojson must produce valid GeoJSON");
         assert!(mask.contains(1.0, 1.0));
+        // Already-closed polygon ring is not duplicated.
+        assert_eq!(
+            poly_gc_json["geometries"][0]["coordinates"][0]
+                .as_array()
+                .unwrap()
+                .len(),
+            5
+        );
+
+        // Unclosed exterior ring, hole ring, and MultiPolygon rings are closed per RFC 7946.
+        let unclosed = ZoneGeometry::Polygon(vec![
+            vec![[0.0, 0.0], [4.0, 0.0], [4.0, 4.0], [0.0, 4.0]],
+            vec![[1.0, 1.0], [2.0, 1.0], [2.0, 2.0]],
+        ]);
+        let unclosed_json = unclosed.to_geojson();
+        let ext = unclosed_json["coordinates"][0].as_array().unwrap();
+        let hole = unclosed_json["coordinates"][1].as_array().unwrap();
+        assert_eq!(ext.len(), 5);
+        assert_eq!(ext.first(), ext.last());
+        assert_eq!(hole.len(), 4);
+        assert_eq!(hole.first(), hole.last());
+
+        let mp = ZoneGeometry::MultiPolygon(vec![vec![vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]]]]);
+        let mp_json = mp.to_geojson();
+        let mp_ring = mp_json["coordinates"][0][0].as_array().unwrap();
+        assert_eq!(mp_ring.len(), 4);
+        assert_eq!(mp_ring.first(), mp_ring.last());
+
+        // MultiLineString lines remain unclosed.
+        let mls = ZoneGeometry::MultiLineString(vec![vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]]]);
+        let mls_json = mls.to_geojson();
+        assert_eq!(mls_json["coordinates"][0].as_array().unwrap().len(), 3);
     }
 
     #[test]
@@ -790,7 +833,7 @@ mod geojson {
     }
 
     #[test]
-    fn geometry_collection_exceeding_max_leaves_returns_invalid_input() {
+    fn geometry_collection_exceeding_max_leaves_is_too_complex() {
         let geoms: Vec<Value> = (0..=MAX_LEAF_GEOMETRIES)
             .map(|i| json!({ "type": "Point", "coordinates": [i as f64, 0.0] }))
             .collect();
@@ -799,7 +842,17 @@ mod geojson {
             "geometries": geoms
         }))
         .unwrap_err();
-        assert!(invalid(&err, "max 64"), "{err:?}");
+        assert!(
+            matches!(
+                err,
+                Error::GeometryTooComplex {
+                    limit: MAX_LEAF_GEOMETRIES,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        assert_eq!(err.kind(), ErrorKind::LimitExceeded);
     }
 
     #[test]
@@ -924,7 +977,7 @@ mod geojson {
     }
 
     #[test]
-    fn feature_collection_combined_frontier_exceeding_max_leaves_returns_invalid_input() {
+    fn feature_collection_combined_frontier_exceeding_max_leaves_is_too_complex() {
         let geoms: Vec<Value> = (0..MAX_LEAF_GEOMETRIES)
             .map(|i| json!({ "type": "Point", "coordinates": [i as f64, 0.0] }))
             .collect();
@@ -936,7 +989,17 @@ mod geojson {
             ]
         }))
         .unwrap_err();
-        assert!(invalid(&err, "max 64"), "{err:?}");
+        assert!(
+            matches!(
+                err,
+                Error::GeometryTooComplex {
+                    limit: MAX_LEAF_GEOMETRIES,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        assert_eq!(err.kind(), ErrorKind::LimitExceeded);
     }
 
     #[test]

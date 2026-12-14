@@ -9,7 +9,10 @@ use crate::zone::ZoneGeometry;
 #[cfg(feature = "geojson")]
 impl From<GeoJsonError> for Error {
     fn from(e: GeoJsonError) -> Self {
-        Self::InvalidInput(e.0)
+        match e {
+            GeoJsonError::Invalid(msg) => Self::InvalidInput(msg),
+            GeoJsonError::LimitExceeded { what, limit } => Self::GeometryTooComplex { what, limit },
+        }
     }
 }
 
@@ -619,7 +622,8 @@ impl PolygonMask {
 
     /// Tight bounding box of this mask's vertices after mapping each `(lon, lat)` through
     /// `to_grid` (avoids the area expansion of transforming an axis-aligned WGS84 envelope).
-    /// Returns `None` when the result has no area.
+    /// Returns `None` when no vertices map to finite coordinates (or when a polygon-only mask
+    /// collapses to zero area).
     pub fn bbox_in_grid(
         &self,
         to_grid: impl Fn(f64, f64) -> Option<(f64, f64)>,
@@ -642,7 +646,9 @@ impl PolygonMask {
                 b = [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)];
             }
         }
-        (b.iter().all(|v| v.is_finite()) && b[0] < b[2] && b[1] < b[3]).then_some(b)
+        let has_only_polygons = self.lines.is_empty() && self.points.is_empty();
+        (b.iter().all(|v| v.is_finite()) && (!has_only_polygons || (b[0] < b[2] && b[1] < b[3])))
+            .then_some(b)
     }
 
     fn ring_contains(ring: &[[f64; 2]], x: f64, y: f64) -> bool {

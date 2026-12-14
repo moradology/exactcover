@@ -390,6 +390,14 @@ fn resolve_geom<'a>(weights: ZonalWeights<'a>, cov: &Coverage) -> Result<Geom<'a
                     actual: length_m.len(),
                 });
             }
+            for &len in length_m {
+                if !(len.is_finite() && len >= 0.0) {
+                    return Err(Error::InvalidMeasure {
+                        what: "length",
+                        value: len,
+                    });
+                }
+            }
             Geom::Line {
                 line_len_m: length_m,
             }
@@ -952,16 +960,26 @@ fn weighted_stats_inner<P: PixelReader>(
     // Answer all weighted empirical-CDF queries on the same pass that counts distinct values.
     // A run of equal values keeps a flat plateau (exact jump boundaries take the midpoint),
     // invariant to splitting a weight across identical samples.
+    // Endpoint queries (`p <= 0` and `p >= 100`) are pinned directly to the first/last
+    // positive-weight values so extreme weight ratios or FP sum rounding never pull p100 below max.
     let pcts = opts.percentiles.as_slice();
-    let mut targets: Vec<_> = std::iter::once(&50.0)
-        .chain(pcts)
-        .enumerate()
-        .map(|(i, &p)| ((p / 100.0).clamp(0.0, 1.0) * w_total, i))
-        .collect();
+    let mut quantiles = vec![0.0; pcts.len() + 1];
+    let mut targets: Vec<(f64, usize)> = Vec::with_capacity(pcts.len() + 1);
+    let mut min_queries: Vec<usize> = Vec::new();
+    let mut max_queries: Vec<usize> = Vec::new();
+    for (i, &p) in std::iter::once(&50.0).chain(pcts).enumerate() {
+        let q = (p / 100.0).clamp(0.0, 1.0);
+        if q <= 0.0 {
+            min_queries.push(i);
+        } else if q >= 1.0 {
+            max_queries.push(i);
+        } else {
+            targets.push((q * w_total, i));
+        }
+    }
     targets.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-    let mut quantiles = vec![0.0; targets.len()];
     let mut queries = targets.into_iter().peekable();
-    let (mut cum, mut prev_v) = (0.0_f64, 0.0_f64);
+    let (mut cum, mut first_v, mut prev_v) = (0.0_f64, None, 0.0_f64);
     let set_thresh = if use_set_eps { PIXEL_SET_EPS } else { COV_EPS };
     let mut unique_count = 0usize;
     let (mut maj_val, mut maj_w) = (min_v, -1.0);
@@ -978,6 +996,7 @@ fn weighted_stats_inner<P: PixelReader>(
             }
         }
         if mass > 0.0 {
+            first_v.get_or_insert(v);
             while let Some((_, i)) = queries.next_if(|&(target, _)| target <= cum) {
                 quantiles[i] = if cum == 0.0 { v } else { prev_v.midpoint(v) };
             }
@@ -1007,6 +1026,14 @@ fn weighted_stats_inner<P: PixelReader>(
     }
     for (_, i) in queries {
         quantiles[i] = prev_v;
+    }
+    if let Some(first_v) = first_v {
+        for i in min_queries {
+            quantiles[i] = first_v;
+        }
+        for i in max_queries {
+            quantiles[i] = prev_v;
+        }
     }
 
     let count_out = snap_count(count_cov);
@@ -1356,8 +1383,15 @@ impl SetAcc {
 
         let new_w = self.w_total + wn;
         let delta = u - self.w_mean;
+        // West's (1979) form `W * wn / (W + wn) * delta^2` avoids catastrophic cancellation in
+        // `u - new_mean` when `self.w_total << wn` (where `new_mean` rounds to `u`).
+        let weight_factor = if self.w_total <= wn {
+            self.w_total * (wn / new_w)
+        } else {
+            wn * (self.w_total / new_w)
+        };
         self.w_mean += (wn / new_w) * delta;
-        self.w_m2 += wn * delta * (u - self.w_mean);
+        self.w_m2 += weight_factor * (delta * delta);
         self.w_total = new_w;
     }
 }

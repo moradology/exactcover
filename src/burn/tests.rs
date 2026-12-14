@@ -987,10 +987,11 @@ fn class_id_string_class_map_lookup() {
         ZoneGeometry::Polygon(vec![rect(0.0, 0.0, 1.0, 1.0)]),
         vec![("landcover", ZoneValue::String("urban".into()))],
     );
-    assert!(matches!(
-        burn(&grid, &[f_unknown], mode()),
-        Err(Error::InvalidClassId { .. })
-    ));
+    let err = burn(&grid, &[f_unknown], mode()).unwrap_err();
+    assert!(matches!(err, Error::InvalidInput(_)), "{err:?}");
+    let msg = err.to_string();
+    assert!(msg.contains("urban"), "{msg}");
+    assert!(!msg.contains("expected 0.."), "{msg}");
 }
 
 #[test]
@@ -1104,6 +1105,46 @@ fn instance_id_skips_null_geometry_without_incrementing() {
             vec![],
         ),
         feat(ZoneGeometry::Null, vec![]),
+        feat(
+            ZoneGeometry::Polygon(vec![rect(2.0, 0.0, 4.0, 2.0)]),
+            vec![],
+        ),
+    ];
+    let data = unwrap_u32(
+        burn(
+            &grid,
+            &feats,
+            BurnMode::InstanceId {
+                all_touched: false,
+                merge: BurnMerge::Last,
+            },
+        )
+        .unwrap(),
+    );
+    assert_eq!(data[0], 1);
+    assert_eq!(data[3 * 4 + 3], 2);
+    assert_eq!(data[3], 0);
+}
+
+#[test]
+fn instance_id_skips_empty_geometries_without_incrementing() {
+    let grid = planar(utm_grid(0.0, 4.0, 1.0), 4, 4);
+    let feats = [
+        feat(ZoneGeometry::Polygon(vec![]), vec![]),
+        feat(
+            ZoneGeometry::Polygon(vec![vec![[0.0, 0.0], [1.0, 0.0]]]),
+            vec![],
+        ),
+        feat(ZoneGeometry::MultiPolygon(vec![]), vec![]),
+        feat(ZoneGeometry::LineString(vec![]), vec![]),
+        feat(ZoneGeometry::MultiLineString(vec![]), vec![]),
+        feat(ZoneGeometry::MultiPoint(vec![]), vec![]),
+        feat(ZoneGeometry::GeometryCollection(vec![]), vec![]),
+        feat(
+            ZoneGeometry::Polygon(vec![rect(0.0, 2.0, 2.0, 4.0)]),
+            vec![],
+        ),
+        feat(ZoneGeometry::Polygon(vec![]), vec![]),
         feat(
             ZoneGeometry::Polygon(vec![rect(2.0, 0.0, 4.0, 2.0)]),
             vec![],
@@ -1405,4 +1446,17 @@ fn discrete_burn_long_edge_avoids_global_t_cancellation_and_overflow() {
     assert_eq!(got[4], 1);
     assert_eq!(got[12], 1);
     assert_eq!(got[3], 0);
+}
+
+#[test]
+fn edge_x_at_y_is_orientation_invariant_and_accurate_on_asymmetric_long_edge() {
+    let a = [-10_000_000_000_000_000.0_f64, -0.375];
+    let b = [7_142_857_142_857_143.0_f64, 1.125];
+    let x_ab = super::edge_x_at_y(a[0], a[1], b[0], b[1], 0.5);
+    let x_ba = super::edge_x_at_y(b[0], b[1], a[0], a[1], 0.5);
+    assert_eq!(x_ab.to_bits(), x_ba.to_bits());
+    assert!(
+        (x_ab - (1.0 / 12.0)).abs() < 1e-15,
+        "expected 1/12, got {x_ab:?}"
+    );
 }

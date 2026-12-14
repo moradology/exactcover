@@ -64,28 +64,7 @@ impl Grid {
             )));
         }
         let affine = Affine2D::from_bbox(bbox, width as usize, height as usize);
-        // Invert the north-up transform directly rather than through the general determinant.
-        let inverse = Affine2D {
-            a: 1.0 / dx,
-            b: 0.0,
-            c: -bbox[0] / dx,
-            d: 0.0,
-            e: -1.0 / dy,
-            f: bbox[3] / dy,
-        };
-        if ![inverse.a, inverse.c, inverse.e, inverse.f]
-            .iter()
-            .all(|v| v.is_finite())
-        {
-            return Err(Error::SingularTransform);
-        }
-        Ok(Self {
-            affine,
-            inverse,
-            width,
-            height,
-            kind,
-        })
+        Self::new(affine, width, height, kind)
     }
 
     /// Pixel `(col, row)` to grid coordinate transform.
