@@ -391,8 +391,9 @@ impl AreaModel {
     }
 
     /// General model for any projected / rotated grid: evaluates the exact WGS84 Jacobian on a
-    /// adaptively refined lattice (5 nodes per axis, doubling up to 1025 until bilinear
-    /// interpolation matches the direct Jacobian at node midpoints within `1e-6`).
+    /// adaptively refined lattice (5 nodes per axis, doubling up to 1025 and never exceeding the
+    /// window size, until bilinear interpolation matches the direct Jacobian at node midpoints
+    /// within `1e-6`).
     pub(crate) fn from_mapping(
         p2c: &Affine2D,
         c0: usize,
@@ -401,106 +402,16 @@ impl AreaModel {
         win_h: usize,
         crs_to_lonlat: impl Fn(f64, f64) -> (f64, f64),
     ) -> Self {
-        if win_w == 0 || win_h == 0 {
-            return Self::Constant(0.0);
-        }
-        let area_at_frac = |fx: f64, fy: f64| -> f64 {
-            let col = c0 as f64 + fx * ((win_w.saturating_sub(1)) as f64);
-            let row = r0 as f64 + fy * ((win_h.saturating_sub(1)) as f64);
-            wgs84_projected_pixel_area_m2(&crs_to_lonlat, p2c, col, row)
-        };
-        let frac = |i: usize, n: usize| {
-            if n <= 1 {
-                0.0
-            } else {
-                i as f64 / (n - 1) as f64
-            }
-        };
-        let mut nx = if win_w <= 1 { 1 } else { 5 };
-        let mut ny = if win_h <= 1 { 1 } else { 5 };
-        let mut vals;
-        let mut min_a;
-        let mut max_a;
-        let mut sum_a;
-        let mut valid_nodes;
-        loop {
-            vals = Vec::with_capacity(nx * ny);
-            min_a = f64::INFINITY;
-            max_a = 0.0_f64;
-            sum_a = 0.0_f64;
-            valid_nodes = 0usize;
-            for iy in 0..ny {
-                for ix in 0..nx {
-                    let a = area_at_frac(frac(ix, nx), frac(iy, ny));
-                    if a > 0.0 {
-                        min_a = min_a.min(a);
-                        max_a = max_a.max(a);
-                        sum_a += a;
-                        valid_nodes += 1;
-                    }
-                    vals.push(a);
-                }
-            }
-            // Compare bilinear interpolation with the direct Jacobian at node midpoints along
-            // each axis; refine (double) only the axes that miss the tolerance.
-            let (mut refine_x, mut refine_y) = (false, false);
-            let can_x = nx > 1 && nx < MAX_LATTICE_NODES && nx <= win_w;
-            let can_y = ny > 1 && ny < MAX_LATTICE_NODES && ny <= win_h;
-            let rel_err = |direct: f64, interp: f64| {
-                direct > 0.0 && interp > 0.0 && (direct - interp).abs() / direct > LATTICE_REL_TOL
-            };
-            if can_x {
-                'x: for iy in 0..ny {
-                    for ix in 0..nx - 1 {
-                        let interp = 0.5 * (vals[iy * nx + ix] + vals[iy * nx + ix + 1]);
-                        let fx = 0.5 * (frac(ix, nx) + frac(ix + 1, nx));
-                        if rel_err(area_at_frac(fx, frac(iy, ny)), interp) {
-                            refine_x = true;
-                            break 'x;
-                        }
-                    }
-                }
-            }
-            if can_y {
-                'y: for iy in 0..ny - 1 {
-                    for ix in 0..nx {
-                        let interp = 0.5 * (vals[iy * nx + ix] + vals[(iy + 1) * nx + ix]);
-                        let fy = 0.5 * (frac(iy, ny) + frac(iy + 1, ny));
-                        if rel_err(area_at_frac(frac(ix, nx), fy), interp) {
-                            refine_y = true;
-                            break 'y;
-                        }
-                    }
-                }
-            }
-            if !refine_x && !refine_y {
-                break;
-            }
-            if refine_x {
-                nx = ((nx - 1) * 2 + 1).min(MAX_LATTICE_NODES);
-            }
-            if refine_y {
-                ny = ((ny - 1) * 2 + 1).min(MAX_LATTICE_NODES);
-            }
-        }
-        if valid_nodes == 0 {
-            return Self::Constant(0.0);
-        }
-        let mean_a = sum_a / (valid_nodes as f64);
-        for v in &mut vals {
-            if *v <= 0.0 {
-                *v = mean_a;
-            }
-        }
-        if max_a > 0.0 && (max_a - min_a) / max_a < 1e-6 {
-            return Self::Constant(mean_a);
-        }
-        Self::Lattice {
-            nx,
-            ny,
-            vals,
-            win_w,
-            win_h,
+        let mut vals = Vec::new();
+        match build_area_lattice(&mut vals, p2c, c0, r0, win_w, win_h, &crs_to_lonlat) {
+            LatticeShape::Constant(a) => Self::Constant(a),
+            LatticeShape::Grid { nx, ny } => Self::Lattice {
+                nx,
+                ny,
+                vals,
+                win_w,
+                win_h,
+            },
         }
     }
 
@@ -538,152 +449,163 @@ impl AreaModel {
                 vals,
                 win_w,
                 win_h,
-            } => {
-                let fx = if *nx <= 1 || *win_w <= 1 {
-                    0.0
-                } else {
-                    (dx as f64 / ((*win_w - 1) as f64)).clamp(0.0, 1.0) * ((*nx - 1) as f64)
-                };
-                let fy = if *ny <= 1 || *win_h <= 1 {
-                    0.0
-                } else {
-                    (dy as f64 / ((*win_h - 1) as f64)).clamp(0.0, 1.0) * ((*ny - 1) as f64)
-                };
-                let x0 = (fx.floor() as usize).min(nx.saturating_sub(1));
-                let x1 = (x0 + 1).min(nx.saturating_sub(1));
-                let y0 = (fy.floor() as usize).min(ny.saturating_sub(1));
-                let y1 = (y0 + 1).min(ny.saturating_sub(1));
-                let tx = fx - x0 as f64;
-                let ty = fy - y0 as f64;
-                let v00 = vals[y0 * nx + x0];
-                let v10 = vals[y0 * nx + x1];
-                let v01 = vals[y1 * nx + x0];
-                let v11 = vals[y1 * nx + x1];
-                let top = v00 + (v10 - v00) * tx;
-                let bot = v01 + (v11 - v01) * tx;
-                top + (bot - top) * ty
-            }
+            } => lattice_area_at(vals, *nx, *ny, *win_w, *win_h, dx, dy),
         }
     }
 }
 
-/// Stack-allocated 5×5 WGS84 Jacobian area lattice for zero-allocation strip area integration
-/// on rotated geographic or caller-mapped projected grids.
-struct Lattice5x5 {
-    nx: usize,
-    ny: usize,
-    vals: [f64; 25],
-    win_w: usize,
-    win_h: usize,
-    constant: Option<f64>,
+/// Result of [`build_area_lattice`].
+enum LatticeShape {
+    /// Every pixel has this area (m²).
+    Constant(f64),
+    /// `nx × ny` row-major node values were written to the caller's buffer.
+    Grid { nx: usize, ny: usize },
 }
 
-impl Lattice5x5 {
-    fn from_mapping(
-        p2c: &Affine2D,
-        c0: usize,
-        r0: usize,
-        win_w: usize,
-        win_h: usize,
-        crs_to_lonlat: &impl Fn(f64, f64) -> (f64, f64),
-    ) -> Self {
-        if win_w == 0 || win_h == 0 {
-            return Self {
-                nx: 1,
-                ny: 1,
-                vals: [0.0; 25],
-                win_w,
-                win_h,
-                constant: Some(0.0),
-            };
+/// Bilinear lookup of the ground area at window offset `(dx, dy)` on an `nx × ny` node lattice.
+#[inline(always)]
+fn lattice_area_at(
+    vals: &[f64],
+    nx: usize,
+    ny: usize,
+    win_w: usize,
+    win_h: usize,
+    dx: usize,
+    dy: usize,
+) -> f64 {
+    let fx = if nx <= 1 || win_w <= 1 {
+        0.0
+    } else {
+        (dx as f64 / ((win_w - 1) as f64)).clamp(0.0, 1.0) * ((nx - 1) as f64)
+    };
+    let fy = if ny <= 1 || win_h <= 1 {
+        0.0
+    } else {
+        (dy as f64 / ((win_h - 1) as f64)).clamp(0.0, 1.0) * ((ny - 1) as f64)
+    };
+    let x0 = (fx.floor() as usize).min(nx.saturating_sub(1));
+    let x1 = (x0 + 1).min(nx.saturating_sub(1));
+    let y0 = (fy.floor() as usize).min(ny.saturating_sub(1));
+    let y1 = (y0 + 1).min(ny.saturating_sub(1));
+    let tx = fx - x0 as f64;
+    let ty = fy - y0 as f64;
+    let v00 = vals[y0 * nx + x0];
+    let v10 = vals[y0 * nx + x1];
+    let v01 = vals[y1 * nx + x0];
+    let v11 = vals[y1 * nx + x1];
+    let top = v00 + (v10 - v00) * tx;
+    let bot = v01 + (v11 - v01) * tx;
+    top + (bot - top) * ty
+}
+
+/// Builds the adaptive WGS84 Jacobian area lattice into `vals` (cleared and refilled, so a
+/// reused buffer allocates nothing once it has grown). Node counts never exceed the window
+/// size per axis, so a lattice with one node per pixel is exact.
+fn build_area_lattice(
+    vals: &mut Vec<f64>,
+    p2c: &Affine2D,
+    c0: usize,
+    r0: usize,
+    win_w: usize,
+    win_h: usize,
+    crs_to_lonlat: &impl Fn(f64, f64) -> (f64, f64),
+) -> LatticeShape {
+    vals.clear();
+    if win_w == 0 || win_h == 0 {
+        return LatticeShape::Constant(0.0);
+    }
+    let area_at_frac = |fx: f64, fy: f64| -> f64 {
+        let col = c0 as f64 + fx * ((win_w - 1) as f64);
+        let row = r0 as f64 + fy * ((win_h - 1) as f64);
+        wgs84_projected_pixel_area_m2(crs_to_lonlat, p2c, col, row)
+    };
+    let frac = |i: usize, n: usize| {
+        if n <= 1 {
+            0.0
+        } else {
+            i as f64 / (n - 1) as f64
         }
-        let nx = if win_w <= 1 { 1 } else { 5 };
-        let ny = if win_h <= 1 { 1 } else { 5 };
-        let mut vals = [0.0_f64; 25];
-        let mut min_a = f64::INFINITY;
-        let mut max_a = 0.0_f64;
-        let mut sum_a = 0.0_f64;
-        let mut valid_nodes = 0usize;
+    };
+    let mut nx = 5.min(win_w);
+    let mut ny = 5.min(win_h);
+    let mut min_a;
+    let mut max_a;
+    let mut sum_a;
+    let mut valid_nodes;
+    loop {
+        vals.clear();
+        vals.reserve(nx * ny);
+        min_a = f64::INFINITY;
+        max_a = 0.0_f64;
+        sum_a = 0.0_f64;
+        valid_nodes = 0usize;
         for iy in 0..ny {
-            let fy = if ny == 1 {
-                0.0
-            } else {
-                iy as f64 / (ny - 1) as f64
-            };
-            let row = r0 as f64 + fy * ((win_h - 1) as f64);
             for ix in 0..nx {
-                let fx = if nx == 1 {
-                    0.0
-                } else {
-                    ix as f64 / (nx - 1) as f64
-                };
-                let col = c0 as f64 + fx * ((win_w - 1) as f64);
-                let a = wgs84_projected_pixel_area_m2(crs_to_lonlat, p2c, col, row);
+                let a = area_at_frac(frac(ix, nx), frac(iy, ny));
                 if a > 0.0 {
                     min_a = min_a.min(a);
                     max_a = max_a.max(a);
                     sum_a += a;
                     valid_nodes += 1;
                 }
-                vals[iy * nx + ix] = a;
+                vals.push(a);
             }
         }
-        if valid_nodes == 0 {
-            return Self {
-                nx,
-                ny,
-                vals,
-                win_w,
-                win_h,
-                constant: Some(0.0),
-            };
-        }
-        let mean_a = sum_a / (valid_nodes as f64);
-        for v in &mut vals[..nx * ny] {
-            if *v <= 0.0 {
-                *v = mean_a;
+        // Compare bilinear interpolation with the direct Jacobian at node midpoints along
+        // each axis; refine (double) only the axes that miss the tolerance.
+        let (mut refine_x, mut refine_y) = (false, false);
+        let can_x = nx > 1 && nx < MAX_LATTICE_NODES && nx < win_w;
+        let can_y = ny > 1 && ny < MAX_LATTICE_NODES && ny < win_h;
+        let rel_err = |direct: f64, interp: f64| {
+            direct > 0.0 && interp > 0.0 && (direct - interp).abs() / direct > LATTICE_REL_TOL
+        };
+        if can_x {
+            'x: for iy in 0..ny {
+                for ix in 0..nx - 1 {
+                    let interp = 0.5 * (vals[iy * nx + ix] + vals[iy * nx + ix + 1]);
+                    let fx = 0.5 * (frac(ix, nx) + frac(ix + 1, nx));
+                    if rel_err(area_at_frac(fx, frac(iy, ny)), interp) {
+                        refine_x = true;
+                        break 'x;
+                    }
+                }
             }
         }
-        let constant = (max_a > 0.0 && (max_a - min_a) / max_a < 1e-6).then_some(mean_a);
-        Self {
-            nx,
-            ny,
-            vals,
-            win_w,
-            win_h,
-            constant,
+        if can_y {
+            'y: for iy in 0..ny - 1 {
+                for ix in 0..nx {
+                    let interp = 0.5 * (vals[iy * nx + ix] + vals[(iy + 1) * nx + ix]);
+                    let fy = 0.5 * (frac(iy, ny) + frac(iy + 1, ny));
+                    if rel_err(area_at_frac(frac(ix, nx), fy), interp) {
+                        refine_y = true;
+                        break 'y;
+                    }
+                }
+            }
+        }
+        if !refine_x && !refine_y {
+            break;
+        }
+        if refine_x {
+            nx = ((nx - 1) * 2 + 1).min(MAX_LATTICE_NODES).min(win_w);
+        }
+        if refine_y {
+            ny = ((ny - 1) * 2 + 1).min(MAX_LATTICE_NODES).min(win_h);
         }
     }
-
-    #[inline(always)]
-    fn area_at(&self, dx: usize, dy: usize) -> f64 {
-        if let Some(a) = self.constant {
-            return a;
-        }
-        let fx = if self.nx <= 1 || self.win_w <= 1 {
-            0.0
-        } else {
-            (dx as f64 / ((self.win_w - 1) as f64)).clamp(0.0, 1.0) * ((self.nx - 1) as f64)
-        };
-        let fy = if self.ny <= 1 || self.win_h <= 1 {
-            0.0
-        } else {
-            (dy as f64 / ((self.win_h - 1) as f64)).clamp(0.0, 1.0) * ((self.ny - 1) as f64)
-        };
-        let x0 = (fx.floor() as usize).min(self.nx.saturating_sub(1));
-        let x1 = (x0 + 1).min(self.nx.saturating_sub(1));
-        let y0 = (fy.floor() as usize).min(self.ny.saturating_sub(1));
-        let y1 = (y0 + 1).min(self.ny.saturating_sub(1));
-        let tx = fx - x0 as f64;
-        let ty = fy - y0 as f64;
-        let v00 = self.vals[y0 * self.nx + x0];
-        let v10 = self.vals[y0 * self.nx + x1];
-        let v01 = self.vals[y1 * self.nx + x0];
-        let v11 = self.vals[y1 * self.nx + x1];
-        let top = v00 + (v10 - v00) * tx;
-        let bot = v01 + (v11 - v01) * tx;
-        top + (bot - top) * ty
+    if valid_nodes == 0 {
+        return LatticeShape::Constant(0.0);
     }
+    let mean_a = sum_a / (valid_nodes as f64);
+    for v in vals.iter_mut() {
+        if *v <= 0.0 {
+            *v = mean_a;
+        }
+    }
+    if max_a > 0.0 && (max_a - min_a) / max_a < 1e-6 {
+        return LatticeShape::Constant(mean_a);
+    }
+    LatticeShape::Grid { nx, ny }
 }
 
 /// How a [`CellAreas`] maps pixels to the ground, which decides how
@@ -2735,6 +2657,7 @@ impl ProjectedMask {
             active_edges,
             covered_areas,
             row_areas,
+            lattice_vals,
             clip_scratch,
         } = scratch;
         let initialized = rasterize_indexed_polygons_into(
@@ -2808,7 +2731,8 @@ impl ProjectedMask {
                     Some(f) => f(x, y),
                     None => (x, y),
                 };
-                let lattice = Lattice5x5::from_mapping(
+                let shape = build_area_lattice(
+                    lattice_vals,
                     &t,
                     window.col0,
                     window.row0,
@@ -2816,8 +2740,20 @@ impl ProjectedMask {
                     window.height,
                     &map_crs,
                 );
+                let lattice_vals: &[f64] = lattice_vals;
                 crate::polygon_area::covered_areas_into(
-                    |dx, dy| lattice.area_at(dx, dy),
+                    |dx, dy| match shape {
+                        LatticeShape::Constant(a) => a,
+                        LatticeShape::Grid { nx, ny } => lattice_area_at(
+                            lattice_vals,
+                            nx,
+                            ny,
+                            window.width,
+                            window.height,
+                            dx,
+                            dy,
+                        ),
+                    },
                     &self.polys_px,
                     values,
                     [window.col0, window.row0],
@@ -3364,6 +3300,7 @@ pub struct CoverageScratch {
     active_edges: Vec<u32>,
     covered_areas: Vec<f64>,
     row_areas: Vec<f64>,
+    lattice_vals: Vec<f64>,
     clip_scratch: crate::polygon_area::AreaClipScratch,
 }
 
@@ -3379,6 +3316,7 @@ impl CoverageScratch {
             active_edges: Vec::new(),
             covered_areas: Vec::new(),
             row_areas: Vec::new(),
+            lattice_vals: Vec::new(),
             clip_scratch: crate::polygon_area::AreaClipScratch::new(),
         }
     }
@@ -3393,6 +3331,7 @@ impl CoverageScratch {
             active_edges: Vec::with_capacity(256),
             covered_areas: Vec::new(),
             row_areas: Vec::new(),
+            lattice_vals: Vec::new(),
             clip_scratch: crate::polygon_area::AreaClipScratch::new(),
         }
     }
@@ -3410,6 +3349,7 @@ impl CoverageScratch {
             active_edges: Vec::with_capacity(256),
             covered_areas: Vec::new(),
             row_areas: Vec::new(),
+            lattice_vals: Vec::new(),
             clip_scratch: crate::polygon_area::AreaClipScratch::new(),
         }
     }

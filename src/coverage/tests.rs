@@ -1574,3 +1574,34 @@ fn multipolygon_row_span_parity_and_speed() {
     assert!((cov.iter().sum::<f64>() - 500.0 * 600.0).abs() < 1e-6);
     assert!(el.as_secs_f64() < 5.0, "500-part MultiPolygon took {el:?}");
 }
+
+#[test]
+fn cell_areas_from_mapping_rotated_mercator_64x64_has_no_lattice_overshoot() {
+    // A 64×64 window must never get a lattice denser than one node per pixel (65 nodes sampled
+    // beyond the last pixel centre and distorted interpolation by up to 3e-3).
+    const R: f64 = 6_378_137.0;
+    let n = 64usize;
+    let (sin, cos) = std::f64::consts::FRAC_PI_4.sin_cos();
+    let px = 150_000.0;
+    // 45°-rotated pixel basis, origin placed so the window spans mid-latitudes.
+    let grid = Grid::new(
+        Affine2D::from_matrix([px * cos, px * sin, 0.0, px * sin, -px * cos, 4_000_000.0]),
+        n as u32,
+        n as u32,
+        GridKind::Planar,
+    )
+    .unwrap();
+    let to_lonlat = |x: f64, y: f64| ((x / R).to_degrees(), (y / R).sinh().atan().to_degrees());
+    let areas = CellAreas::from_mapping(&grid, Window::new(0, 0, n, n), to_lonlat);
+    let t = grid.affine();
+    for r in 0..n {
+        for c in 0..n {
+            let exact = wgs84_projected_pixel_area_m2(&to_lonlat, &t, c as f64, r as f64);
+            let est = areas.at(c, r);
+            assert!(
+                (est - exact).abs() <= 1e-9 * exact,
+                "cell ({c},{r}): est {est}, exact {exact}"
+            );
+        }
+    }
+}

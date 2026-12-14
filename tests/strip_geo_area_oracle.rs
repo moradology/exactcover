@@ -6,9 +6,9 @@
 use std::f64::consts::{PI, TAU};
 
 use exactcover::{
-    COV_EPS, CellWeight, CoverageScratch, CrsMapping, GeomKind, GeomMeasure, Grid, GridKind,
-    PIXEL_SET_EPS, PolygonMask, StatsOptions, StreamingZonalAcc, Weighting, Window, ZoneGeometry,
-    wgs84, zonal_stats_band,
+    COV_EPS, CellAreas, CellWeight, CoverageScratch, CrsMapping, GeomKind, GeomMeasure, Grid,
+    GridKind, PIXEL_SET_EPS, PolygonMask, StatsOptions, StreamingZonalAcc, Weighting, Window,
+    ZoneGeometry, wgs84, zonal_stats_band,
 };
 
 fn assert_rel_close(label: &str, got: f64, expected: f64, rel_tol: f64) {
@@ -394,4 +394,62 @@ fn planar_mixed_and_custom_mapping_strip_areas_match_zonal_stats_band() {
         1e-3,
     );
     assert_stats_parity("mercator_with", &strip_merc, &ref_merc, 2e-3);
+}
+
+/// World-extent Web Mercator strip areas must follow the exact (adaptive-lattice) cell areas;
+/// a fixed 5×5 lattice overestimated polar-row cell areas by well over 100%.
+#[test]
+fn strip_area_world_web_mercator_matches_cell_areas_from_mapping() {
+    const R: f64 = 6_378_137.0;
+    let lonlat_to_merc = |lon: f64, lat: f64| -> Option<(f64, f64)> {
+        Some((
+            R * lon.to_radians(),
+            R * (PI / 4.0 + lat.to_radians() / 2.0).tan().ln(),
+        ))
+    };
+    let merc_to_lonlat = |x: f64, y: f64| -> (f64, f64) {
+        (
+            (x / R).to_degrees(),
+            (2.0 * (y / R).exp().atan() - PI / 2.0).to_degrees(),
+        )
+    };
+    let (xmax, ymax) = lonlat_to_merc(180.0, 85.0).unwrap();
+    let n = 64usize;
+    let grid = Grid::from_bbox(
+        [-xmax, -ymax, xmax, ymax],
+        n as u32,
+        n as u32,
+        GridKind::Planar,
+    )
+    .unwrap();
+    let poly = ZoneGeometry::Polygon(vec![vec![
+        [-170.0, -80.0],
+        [170.0, -80.0],
+        [170.0, 80.0],
+        [-170.0, 80.0],
+    ]]);
+    let mask = PolygonMask::from_geometry(&poly)
+        .unwrap()
+        .project_with(&grid, lonlat_to_merc);
+    let win = Window::new(0, 0, n, n);
+    let cells = CellAreas::from_mapping(&grid, win, merc_to_lonlat);
+    let mut scratch = CoverageScratch::new();
+    let view = mask
+        .coverage_and_area_into_with(win, merc_to_lonlat, &mut scratch)
+        .unwrap();
+    let mut full = 0usize;
+    for dy in 0..n {
+        for dx in 0..n {
+            if view.at(dx, dy) >= 1.0 {
+                full += 1;
+                assert_rel_close(
+                    &format!("cell ({dx},{dy})"),
+                    view.area_at(dx, dy).unwrap(),
+                    cells.at(dx, dy),
+                    1e-9,
+                );
+            }
+        }
+    }
+    assert!(full > n * n / 2, "expected mostly full cells, got {full}");
 }
