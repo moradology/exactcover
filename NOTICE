@@ -1,0 +1,10 @@
+exactcover
+Copyright (c) 2026 Nathan Zimmerman
+Licensed under the MIT License (see LICENSE).
+
+The coverage algorithm and its statistics semantics are modeled on
+exactextract (https://github.com/isciences/exactextract), Copyright (c)
+ISciences, LLC, licensed under the Apache License, Version 2.0.
+exactcover is an independent Rust implementation and contains no
+exactextract source code. exactextract is used only as an external
+reference oracle in testing (oracle/, tests/fixtures/).

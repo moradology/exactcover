@@ -1,24 +1,37 @@
-# `exactcover`
+# exactcover
 
-**Exact sub-pixel polygon coverage rasterization, WGS84 authalic area-weighted zonal statistics, and vector-to-raster burning in pure Rust.** Similar in spirit to C++ [`exactextract`](https://github.com/isciences/exactextract), with no native GEOS or PROJ, no I/O, and `#![forbid(unsafe_code)]`. Extracted from [cogzilla](https://github.com/moradology/cogzilla).
+Exact sub-pixel polygon coverage, area-weighted zonal statistics, and
+vector-to-raster burning for Rust.
 
-WGS84 distances use `pure-proj` and rectangular ring clipping uses `isoline`.
-Both dependencies have their default features disabled, so exactcover alone
-does not enable extended EPSG tables or MVT encoding. Other dependencies
-include `thiserror` and, with the default `geojson` feature, `serde_json`.
-Builds for `wasm32-unknown-unknown`.
+exactcover computes the fraction of each raster cell covered by a polygon
+analytically rather than by supersampling, following the approach of
+[exactextract](https://github.com/isciences/exactextract). It is pure Rust:
+no GEOS, no PROJ, no GDAL, no I/O, and `#![forbid(unsafe_code)]`. It builds
+for `wasm32-unknown-unknown`.
 
-Until the first registry releases, builds need Git access to both repositories.
-Use `CARGO_NET_GIT_FETCH_WITH_CLI=true` with your usual Git SSH setup.
-Publish compatible versions of `pure-proj` and `isoline` first, then verify
-`cargo publish --dry-run` for exactcover without local overrides.
+Extracted from [cogzilla](https://github.com/moradology/cogzilla).
+
+> **Status:** pre-release. exactcover depends on `pure-proj` (WGS84 geodesy)
+> and `isoline` (ring clipping), which will be published to crates.io before
+> exactcover's first release.
 
 ## What it does
 
-- **Analytical coverage (`ProjectedMask::coverage`, `Coverage::rasterize`)**: scanline Green's-theorem fractional coverage per pixel for polygons with holes, multipolygons, lines, and points, plus union areas that count overlaps once. Coverage is exact (no small-value cutoff); separate polygons in one call combine by capped addition (`min(1, a + b)`), which equals the union for non-overlapping parts. Windows are size-checked before allocation.
-- **WGS84 ellipsoidal area weighting**: per-cell ground areas (`CellAreas`) from authalic zone integrals (`wgs84::authalic_q`, `wgs84::geographic_cell_area_m2`), Karney geodesic line lengths (`wgs84::segment_length_m`), and antimeridian longitude wrapping on geographic grids.
-- **Zonal statistics & histograms**: coverage- and area-weighted `BandStats` (`zonal_stats`, `zonal_stats_band`, `weighted_stats` using weighted midpoint-CDF quantiles), tile/dense accumulators (`BandStatsAcc`, `dense_stats` using lower nearest-rank quantiles; `weighted_step_stats` using weighted-step quantiles; `StreamingZonalAcc` for streaming cubes), standalone Hyndman-Fan type-7 quantile helpers (`support::quantile_linear_type7`), and `numpy.histogram`-compatible bins (`HistogramSpec`, `histogram::Binner`).
-- **Label burning (`Burner`)**: constant, class-ID, instance-ID, and fractional-coverage modes with `last`/`first`/`min`/`max` overlap rules.
+- **Coverage** (`Coverage::rasterize`, `ProjectedMask::coverage`): per-cell
+  fractional coverage via scanline Green's-theorem integration for polygons with
+  holes, multipolygons, lines, and points. No small-value cutoff. Separate
+  polygons in one call combine by capped addition, `min(1, a + b)`. Windows are
+  size-checked before allocation.
+- **WGS84 area weighting** (`CellAreas`, `wgs84`): ellipsoidal cell areas from
+  authalic-latitude integrals, Karney geodesic segment lengths, and antimeridian
+  wrapping on geographic grids.
+- **Zonal statistics** (`zonal_stats`, `zonal_stats_band`, `weighted_stats`,
+  `BandStatsAcc`, `StreamingZonalAcc`): coverage- and area-weighted count, sum,
+  mean, standard deviation, min/max, and quantiles, with tile and streaming
+  accumulators. Histograms (`HistogramSpec`, `histogram::Binner`) match
+  `numpy.histogram` binning.
+- **Burning** (`Burner`): constant, class-ID, instance-ID, and fractional-coverage
+  modes with `last`/`first`/`min`/`max` overlap rules.
 
 ## Example
 
@@ -77,26 +90,28 @@ assert_eq!(labels.data, LabelData::I32(vec![0; 16]));
   `TryFrom<geo_types::*>` conversions directly into `PolygonMask`.
 - MSRV: Rust 1.88. CI covers x86_64 and aarch64 Linux, and `wasm32-unknown-unknown` with
   `--all-features` and `--no-default-features`.
+- Safety: `#![forbid(unsafe_code)]` throughout.
 - Fuzzing: `cargo +nightly fuzz run polygon_ingest` / `coverage_plane` (see `fuzz/`).
 
 ## What this is not
 
 No GeoTIFF reader, no FlatGeobuf/GeoParquet reader, and no built-in CRS database (pair with `pure-proj` or `proj` via the `*_with` closures if you need reprojection). Multi-threaded scanline fan-out is disabled on `wasm32`.
 
+## Correctness
+
+Coverage and weighted reductions are checked against exactextract 0.3.0 in a
+differential test suite. Reference fixtures are regenerated in CI from a pinned
+exactextract version and must match the committed copy. Replay them locally with:
+
+```sh
+cargo test --test exactextract_differential
+```
+
+Tolerance is 1e-6 relative plus 1e-6 absolute for fractional coverage, with no
+absolute allowance on slivers. Single-cell coverage at or below 1e-12 is
+excluded from reductions.
+
 ## License
 
-[MIT](LICENSE)
-
-## Release verification
-
-Run the [oracle workflow](https://github.com/moradology/exactcover/actions/workflows/oracle.yml)
-manually on the candidate revision before tagging. Require a successful
-**Verify release candidate** job on that same commit and its `v*` tag before
-publishing. The job requires the independent comparison to pass and runs
-`cargo publish --dry-run`. It does not publish.
-
-Keep reference versions pinned and inputs reproducible. When updating a
-reference, review fixture differences and document any tolerance or intentional
-deviation alongside the comparison.
-
-Run `cargo test --test exactextract_differential` to replay the committed cases. CI also regenerates weighted reductions with exactextract and independent WGS84 row areas. Count and sum use coverage. Mean and standard deviation use the selected weights. Allow 1e-6 relative plus 1e-6 absolute error for fractional coverage, with no absolute allowance on slivers. Single-cell coverage at or below 1e-12 is intentionally excluded from reductions.
+MIT. See [LICENSE](LICENSE) and [NOTICE](NOTICE) for attribution to exactextract
+(Apache-2.0), whose algorithm this crate follows.
