@@ -1616,3 +1616,86 @@ fn cell_areas_from_mapping_rotated_mercator_64x64_has_no_lattice_overshoot() {
         }
     }
 }
+
+#[test]
+fn ring_signed_area_handles_large_coordinate_outliers_and_offsets() {
+    // Issue #115: subtracting ring[0] = (2^54, 2^54) rounds 0 - 2^54 and 1 - 2^54 identically,
+    // collapsing the triangle area to 0.
+    let big = 2.0_f64.powi(54);
+    let expected = 2.0_f64.powi(53);
+    let tri = [[big, big], [0.0, 0.0], [1.0, 0.0]];
+    assert_eq!(ring_signed_area(&tri), expected);
+
+    // Rotation invariance and reversal negation.
+    for rot in 1..tri.len() {
+        let rotated = [tri[rot], tri[(rot + 1) % 3], tri[(rot + 2) % 3]];
+        assert_eq!(ring_signed_area(&rotated), expected);
+    }
+    let reversed = [tri[2], tri[1], tri[0]];
+    assert_eq!(ring_signed_area(&reversed), -expected);
+
+    // Negative outlier vertex must also not cancel.
+    let neg_tri = [[-big, -big], [0.0, 0.0], [1.0, 0.0]];
+    assert_eq!(ring_signed_area(&neg_tri), -expected);
+
+    // Tightly clustered large-offset ring must still preserve sub-unit area.
+    let off = 1e16;
+    let clustered = [[off, off], [off + 2.0, off], [off, off + 2.0]];
+    assert_eq!(ring_signed_area(&clustered), 2.0);
+
+    // End-to-end rasterization on [0, 0, 2, 2] must not silently discard the ring.
+    let cov = polys_only(&[vec![tri.to_vec()]], (0, 0, 2, 2));
+    assert!(
+        cov[0] > 0.0,
+        "large-coord triangle should cover pixel (0, 0), got {cov:?}"
+    );
+}
+
+#[test]
+fn sliver_polygons_are_not_dropped_by_unconditional_snapping() {
+    // Issue #120: 1×1 planar grid [0, 0, 1, 1], triangle [(0, 0), (2^-21, 0), (0, 1)], pixel value 7.
+    let w = 2.0_f64.powi(-21);
+    let expected_cov = 0.5 * w; // 2.384185791015625e-7
+    let tri = vec![vec![[0.0, 0.0], [w, 0.0], [0.0, 1.0], [0.0, 0.0]]];
+    let mask = PolygonMask::from_polygons(vec![tri]).unwrap();
+
+    let planar_grid = Grid::from_bbox([0.0, 0.0, 1.0, 1.0], 1, 1, GridKind::Planar).unwrap();
+    let proj_planar = mask.project(&planar_grid);
+    let cov_planar = proj_planar.coverage().unwrap();
+    assert!(
+        (cov_planar.at(0, 0) - expected_cov).abs() < 1e-15,
+        "planar sliver coverage mismatch: got {}, expected {expected_cov}",
+        cov_planar.at(0, 0)
+    );
+    let band = [7.0_f64];
+    let st_planar = &crate::zonal_stats(
+        &planar_grid,
+        &mask,
+        &[&band[..]],
+        &crate::StatsOptions::default(),
+        None,
+    )
+    .unwrap()[0];
+    assert_eq!(st_planar.mean, Some(7.0));
+
+    // WGS84 geographic 1×1° grid [0, 0, 1, 1]: triangle [(0, 0), (2^-21, 0), (0, 1)]
+    // has true ellipsoidal area ~2934.638966 m² (must not collapse to 0 m²).
+    let geo_grid = Grid::from_bbox([0.0, 0.0, 1.0, 1.0], 1, 1, GridKind::Geographic).unwrap();
+    let st_geo = &crate::zonal_stats(
+        &geo_grid,
+        &mask,
+        &[&band[..]],
+        &crate::StatsOptions::default(),
+        None,
+    )
+    .unwrap()[0];
+    assert_eq!(st_geo.mean, Some(7.0));
+    let area_m2 = match st_geo.measure {
+        crate::GeomMeasure::Polygon { area_m2: Some(a) } => a,
+        other => panic!("expected Polygon area_m2, got {other:?}"),
+    };
+    assert!(
+        (area_m2 - 2_934.638_966).abs() < 1.0,
+        "geographic sliver area mismatch: got {area_m2} m², expected ~2934.64 m²"
+    );
+}

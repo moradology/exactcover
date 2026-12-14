@@ -1106,21 +1106,82 @@ pub fn finite_points_bounds<'a>(
     any.then_some(b)
 }
 
+/// Kahan's FMA-accurate `a * b - c * d` (within 1.5 ulps even under near-cancellation).
+#[inline]
+fn diff_of_products(a: f64, b: f64, c: f64, d: f64) -> f64 {
+    let cd = c * d;
+    let err = (-c).mul_add(d, cd);
+    a.mul_add(b, -cd) + err
+}
+
 /// Signed planar shoelace area, implicitly closing the ring. Counterclockwise rings are positive.
 #[inline]
 pub fn ring_signed_area(ring: &[[f64; 2]]) -> f64 {
-    if ring.len() < 3 {
+    let n = ring.len();
+    if n < 3 {
         return 0.0;
     }
-    let [ox, oy] = ring[0];
-    0.5 * ring[1..]
-        .windows(2)
-        .map(|edge| {
-            let [ax, ay] = edge[0];
-            let [bx, by] = edge[1];
-            (ax - ox) * (by - oy) - (bx - ox) * (ay - oy)
-        })
-        .sum::<f64>()
+    // Anchor each axis at the vertex coordinate with smallest magnitude rather than `ring[0]`.
+    // Subtracting a huge outlier vertex (e.g. `(2^54, 2^54)` in `[(2^54, 2^54), (0, 0), (1, 0)]`)
+    // rounds small coordinates identically and zeroes out valid rings, whereas the min-magnitude
+    // coordinate preserves both near-zero vertices and tightly clustered large-offset rings.
+    let mut ox = ring[0][0];
+    let mut oy = ring[0][1];
+    for &[x, y] in &ring[1..] {
+        if x.abs() < ox.abs() {
+            ox = x;
+        }
+        if y.abs() < oy.abs() {
+            oy = y;
+        }
+    }
+    let mut max_abs = 0.0_f64;
+    for &[x, y] in ring {
+        max_abs = max_abs.max((x - ox).abs()).max((y - oy).abs());
+    }
+    if max_abs == 0.0 || !max_abs.is_finite() {
+        return if max_abs == 0.0 { 0.0 } else { f64::NAN };
+    }
+    let scale_exp = if !(1e-150..=1e150).contains(&max_abs) {
+        f64_ilogb_pos(max_abs)
+    } else {
+        0
+    };
+    let mut sum = 0.0_f64;
+    let mut comp = 0.0_f64;
+    for i in 0..n {
+        let [ax0, ay0] = ring[i];
+        let [bx0, by0] = ring[(i + 1) % n];
+        let (ax, ay, bx, by) = if scale_exp == 0 {
+            (ax0 - ox, ay0 - oy, bx0 - ox, by0 - oy)
+        } else {
+            (
+                ldexp_f64(ax0 - ox, -scale_exp),
+                ldexp_f64(ay0 - oy, -scale_exp),
+                ldexp_f64(bx0 - ox, -scale_exp),
+                ldexp_f64(by0 - oy, -scale_exp),
+            )
+        };
+        let term = diff_of_products(ax, by, bx, ay);
+        let t = sum + term;
+        if t.is_finite() {
+            if sum.abs() >= term.abs() {
+                comp += (sum - t) + term;
+            } else {
+                comp += (term - t) + sum;
+            }
+            sum = t;
+        } else {
+            sum = t;
+            comp = 0.0;
+        }
+    }
+    let area = 0.5 * (sum + comp);
+    if scale_exp == 0 {
+        area
+    } else {
+        ldexp_f64(area, 2 * scale_exp)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -3827,12 +3888,14 @@ where
             .collect()
     }
 
-    /// Project a ring or line into pixel space for every antimeridian shift, snapped.
+    /// Project a ring or line into pixel space for every antimeridian shift, snapping only when
+    /// a non-identity coordinate transform is active.
     pub(crate) fn project_shifted(&self, path: &[[f64; 2]], closed: bool) -> Vec<Vec<Pt>> {
         let t = self.densify_target(path, closed);
+        let snap = self.has_transform();
         self.lon_shifts(&t)
             .into_iter()
-            .map(|s| self.project_to_pixels(&t, s, true))
+            .map(|s| self.project_to_pixels(&t, s, snap))
             .collect()
     }
 }
@@ -4196,10 +4259,11 @@ impl PolygonMask {
                 .first()
                 .map(|outer| proj.lon_shifts(outer))
                 .unwrap_or_else(SmallShifts::zero);
+            let snap = proj.has_transform();
             let project_poly = |shift: f64| -> Polygon {
                 targets
                     .iter()
-                    .map(|t| proj.project_to_pixels(t, shift, true))
+                    .map(|t| proj.project_to_pixels(t, shift, snap))
                     .collect()
             };
             let copies: Vec<(f64, Polygon)> = shifts
@@ -4335,7 +4399,7 @@ impl PolygonMask {
                     &mut polys_px,
                     |_| {},
                     |ring_idx, shift| {
-                        proj.project_to_pixels(&targets[ring_idx], shift, true)
+                        proj.project_to_pixels(&targets[ring_idx], shift, proj.has_transform())
                             .into_iter()
                             .filter(|&[x, y]| x.is_finite() && y.is_finite())
                             .collect()

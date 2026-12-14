@@ -1369,3 +1369,49 @@ fn conditioned_moments_32_f64_min_and_32_f64_max_std_stays_finite() {
     assert!(std.is_finite(), "std must not overflow to +inf: {std}");
     assert_eq!(std, f64::MAX);
 }
+
+#[test]
+fn weighted_step_stats_handles_extreme_values_and_cancellation() {
+    let opts = StatsOptions::default();
+
+    // 1. Large equal finite values must not overflow mean or std.
+    let st_big = weighted_step_stats(&[1e308, 1e308], &[1.0, 1.0], &opts).unwrap();
+    assert_eq!(st_big.mean, Some(1e308));
+    assert_eq!(st_big.std, Some(0.0));
+
+    // 2. Opposite large finite values must not overflow (v - mean)^2.
+    let st_opp = weighted_step_stats(&[-1e200, 1e200], &[1.0, 1.0], &opts).unwrap();
+    assert_eq!(st_opp.mean, Some(0.0));
+    assert!((st_opp.std.unwrap() - 1e200).abs() / 1e200 < 1e-12);
+
+    let st_opp_max = weighted_step_stats(&[-1e308, 1e308], &[1.0, 1.0], &opts).unwrap();
+    assert_eq!(st_opp_max.mean, Some(0.0));
+    assert!((st_opp_max.std.unwrap() - 1e308).abs() / 1e308 < 1e-12);
+
+    // 3. Sorted opposite extremes with a small middle term must not cancel to 0.
+    for perm in [
+        [-1e16, 1.0, 1e16],
+        [1.0, -1e16, 1e16],
+        [1e16, 1.0, -1e16],
+        [1e16, -1e16, 1.0],
+    ] {
+        let st = weighted_step_stats(&perm, &[1.0, 1.0, 1.0], &opts).unwrap();
+        assert_eq!(st.sum, 1.0, "sum canceled for {perm:?}");
+        assert!(
+            (st.mean.unwrap() - 1.0 / 3.0).abs() < 1e-15,
+            "mean canceled for {perm:?}: got {:?}",
+            st.mean
+        );
+    }
+
+    // 4. Tiny offset around a huge value preserves both mean and std.
+    let st_off = weighted_step_stats(&[1e16, 1e16 + 2.0], &[1.0, 1.0], &opts).unwrap();
+    assert_eq!(st_off.mean, Some(1e16 + 1.0));
+    assert_eq!(st_off.std, Some(1.0));
+
+    // 5. Four opposite 1e308 values cancel cleanly to sum = 0, mean = 0, std = 1e308.
+    let st_quad = weighted_step_stats(&[-1e308, -1e308, 1e308, 1e308], &[1.0; 4], &opts).unwrap();
+    assert_eq!(st_quad.sum, 0.0);
+    assert_eq!(st_quad.mean, Some(0.0));
+    assert!((st_quad.std.unwrap() - 1e308).abs() / 1e308 < 1e-12);
+}
