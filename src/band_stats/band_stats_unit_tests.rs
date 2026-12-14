@@ -196,9 +196,9 @@ fn band_stats_json_emits_optional_zonal_fields() {
 // -------------------------------------------------------------------------
 
 #[test]
-fn default_percentiles_are_p2_and_p98() {
+fn rio_tiler_percentiles_are_p2_and_p98() {
     let data: Vec<f32> = (1..=100).map(|i| i as f32).collect();
-    let stats = dense(&data, &StatsOptions::default());
+    let stats = dense(&data, &StatsOptions::rio_tiler());
 
     // quantile_rank(100, 0.02) = 1 -> 2.0; quantile_rank(100, 0.98) = 97 -> 98.0.
     assert_eq!(stats["percentile_2"].as_f64().unwrap(), 2.0);
@@ -239,7 +239,7 @@ fn single_element_percentiles_all_equal_the_element() {
 #[test]
 fn constant_value_percentiles_and_zero_std() {
     let data = [5.0f32; 20];
-    let stats = dense(&data, &StatsOptions::default());
+    let stats = dense(&data, &StatsOptions::rio_tiler());
 
     assert_eq!(stats["min"].as_f64().unwrap(), 5.0);
     assert_eq!(stats["max"].as_f64().unwrap(), 5.0);
@@ -290,9 +290,9 @@ fn quantile_linear_type7_clamps_out_of_range_probabilities() {
 // -------------------------------------------------------------------------
 
 #[test]
-fn histogram_default_auto_bins_counts_and_right_endpoint() {
+fn histogram_rio_tiler_auto_bins_counts_and_right_endpoint() {
     let data = [0.0f32, 1.0, 2.0, 5.0, 9.5, 10.0];
-    let stats = dense(&data, &StatsOptions::default());
+    let stats = dense(&data, &StatsOptions::rio_tiler());
 
     let counts = stats["histogram"][0].as_array().unwrap();
     let edges = stats["histogram"][1].as_array().unwrap();
@@ -468,7 +468,7 @@ fn empty_categorical_band_stats_has_empty_categories_and_histogram() {
 
 #[test]
 fn empty_f32_and_f64_inputs_produce_null_stats() {
-    let opts = StatsOptions::default();
+    let opts = StatsOptions::rio_tiler();
     for stats in [dense::<f32>(&[], &opts), dense::<f64>(&[], &opts)] {
         assert!(stats["min"].is_null());
         assert!(stats["max"].is_null());
@@ -974,7 +974,7 @@ fn hist_u8_finish_uses_uint8_sample_type() {
     };
     let mut acc = BandStatsAcc::new(SampleType::Uint8, ValueTransform::IDENTITY, 0);
     acc.push_tile(&band, TileRegion::new(2, 2, 1)).unwrap();
-    let stats = acc.finish(2, &StatsOptions::default()).unwrap();
+    let stats = acc.finish(2, &StatsOptions::rio_tiler()).unwrap();
     assert_eq!(stats.max, Some(StatScalar::F64(3.0)));
     // Uint8 without unscaling builds float64 edges: 3 +/- 0.5 in ten bins.
     let Some(Histogram::Numeric { edges, counts }) = stats.histogram else {

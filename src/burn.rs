@@ -446,6 +446,15 @@ where
         }
     }
 
+    /// Number of source vertices and points dropped so far because the [`Self::reproject`]
+    /// transform returned `None` or a non-finite coordinate for them (always `0` without a
+    /// transform). Burning never fails on an unmappable vertex; a non-zero count means some
+    /// burned features may be distorted. See [`crate::ProjectedMask::dropped_vertices`].
+    #[inline]
+    pub fn dropped_vertices(&self) -> usize {
+        self.projector.dropped_vertices()
+    }
+
     fn pixels(&self) -> Result<usize> {
         let (w, h) = self.grid.dims();
         w.checked_mul(h).ok_or(Error::AllocationLimitExceeded {

@@ -25,11 +25,11 @@ fn typed_histogram_preserves_f64_endpoints_and_explicit_override() {
     let mut opts = StatsOptions::default().with_histogram(HistogramSpec::bins(2));
     let stats = weighted(&[0.1, 0.7], &[1., 1.], &opts);
     assert_eq!(numeric_histogram(&stats).0, [1.0, 1.0]);
-    opts.histogram = HistogramSpec::Bins {
+    opts.histogram = Some(HistogramSpec::Bins {
         count: 2,
         range: None,
         dtype: Some(HistDtype::Float32),
-    };
+    });
     let stats = weighted(&[0.1, 0.7], &[1., 1.], &opts);
     let edges = numeric_histogram(&stats).1;
     assert_eq!(edges[0], f64::from(0.1_f32));

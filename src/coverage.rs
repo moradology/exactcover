@@ -3,6 +3,7 @@
 
 use std::cell::RefCell;
 use std::ops::Range;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use crate::affine::Affine2D;
@@ -2434,6 +2435,9 @@ pub struct ProjectedMask {
     pts_px: Vec<[f64; 2]>,
     window: Option<Window>,
     clipped_outside: bool,
+    /// Source vertices and points the mask-to-grid transform failed on (see
+    /// [`ProjectedMask::dropped_vertices`]).
+    dropped_vertices: usize,
     kind: Option<GeomKind>,
     grid: Grid,
     /// Lazily constructed y-bucketed spatial edge index for random-access strip/tile coverage.
@@ -2451,6 +2455,32 @@ impl ProjectedMask {
     #[inline]
     pub fn clipped_outside(&self) -> bool {
         self.clipped_outside
+    }
+
+    /// Number of mask vertices and points that were dropped because the mask-to-grid transform
+    /// passed to [`PolygonMask::project_with`] returned `None` or a non-finite coordinate for
+    /// them. Always `0` for [`PolygonMask::project`].
+    ///
+    /// Projection never fails on an unmappable vertex: the ring is closed over the remaining
+    /// vertices, so a non-zero count means the projected geometry may be distorted (a polygon
+    /// can lose area, a line can be shortened). Check it when the transform can fail (e.g. a
+    /// projection with a limited domain) and treat the result accordingly. The zonal entry
+    /// points ([`crate::zonal_stats`] and friends) reject such a projection with
+    /// [`Error::InvalidGeometry`].
+    ///
+    /// ```
+    /// use exactcover::{Grid, GridKind, PolygonMask, ZoneGeometry};
+    /// let grid = Grid::from_bbox([0.0, 0.0, 4.0, 4.0], 4, 4, GridKind::Planar).unwrap();
+    /// let sq = ZoneGeometry::Polygon(vec![vec![[0.0, 0.0], [4.0, 0.0], [4.0, 4.0], [0.0, 4.0]]]);
+    /// let mask = PolygonMask::from_geometry(&sq).unwrap();
+    /// assert_eq!(mask.project(&grid).dropped_vertices(), 0);
+    /// // A transform undefined at the origin drops that vertex.
+    /// let p = mask.project_with(&grid, |x, y| (x != 0.0 || y != 0.0).then_some((x, y)));
+    /// assert_eq!(p.dropped_vertices(), 1);
+    /// ```
+    #[inline]
+    pub fn dropped_vertices(&self) -> usize {
+        self.dropped_vertices
     }
 
     /// The mask's geometry kind (`None` for an empty mask).
@@ -3659,7 +3689,6 @@ type Pt = [f64; 2];
 /// Shared source-to-pixel projector unifying mask projection, all-touched masks, burning, and
 /// zonal statistics. Source coordinates optionally pass through a caller-supplied transform
 /// into the grid's coordinate system, then through the inverse affine into pixel space.
-#[derive(Clone, Copy)]
 pub(crate) struct GridProjector<F = IdentityGridFn> {
     crs_to_pixel: Affine2D,
     to_grid: Option<F>,
@@ -3667,6 +3696,9 @@ pub(crate) struct GridProjector<F = IdentityGridFn> {
     lon_span_eps: f64,
     pub(crate) width: usize,
     pub(crate) height: usize,
+    /// Source vertices and points the transform failed on (returned `None` or a non-finite
+    /// coordinate) and that were therefore dropped. Densification midpoints are not counted.
+    dropped: AtomicUsize,
 }
 
 impl GridProjector<IdentityGridFn> {
@@ -3679,6 +3711,7 @@ impl GridProjector<IdentityGridFn> {
             lon_span_eps: grid.lon_span_eps(),
             width,
             height,
+            dropped: AtomicUsize::new(0),
         }
     }
 }
@@ -3696,6 +3729,7 @@ where
             lon_span_eps: grid.lon_span_eps(),
             width,
             height,
+            dropped: AtomicUsize::new(0),
         }
     }
 
@@ -3712,14 +3746,33 @@ where
         [c, r]
     }
 
-    /// Source coordinate to grid-CRS coordinate; `None` if the transform fails or is non-finite.
+    /// Source vertices and points dropped so far because the transform failed on them.
+    #[inline]
+    pub(crate) fn dropped_vertices(&self) -> usize {
+        self.dropped.load(Ordering::Relaxed)
+    }
+
+    /// Record one source vertex or point that could not be placed.
+    #[inline]
+    fn count_dropped(&self) {
+        self.dropped.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Source coordinate to grid-CRS coordinate; `None` (counted as a dropped vertex) if the
+    /// transform fails or is non-finite.
     #[inline]
     fn map_to_target(&self, x: f64, y: f64) -> Option<Pt> {
-        let (tx, ty) = match &self.to_grid {
-            Some(f) => f(x, y)?,
-            None => (x, y),
+        let mapped = match &self.to_grid {
+            Some(f) => f(x, y),
+            None => Some((x, y)),
         };
-        (tx.is_finite() && ty.is_finite()).then_some([tx, ty])
+        let out = mapped
+            .filter(|(tx, ty)| tx.is_finite() && ty.is_finite())
+            .map(|(tx, ty)| [tx, ty]);
+        if out.is_none() {
+            self.count_dropped();
+        }
+        out
     }
 
     /// Antimeridian shifts for a ring or line given in **grid** coordinates.
@@ -4197,10 +4250,10 @@ impl PolygonMask {
         let hf = proj.height as f64;
         let mut pts_px = Vec::with_capacity(self.points().len());
         for &[x, y] in self.points() {
-            if let Some([c, r]) = proj.point_to_pixel(x, y)
-                && c.is_finite()
-                && r.is_finite()
-            {
+            let Some([c, r]) = proj.point_to_pixel(x, y) else {
+                continue;
+            };
+            if c.is_finite() && r.is_finite() {
                 // Match `rasterize_lines_and_points_into`'s boundary semantics: a point within
                 // `POINT_EDGE_EPS` of the grid boundary lands in the edge pixel rather than
                 // collapsing `projected.window()` to empty on the right/bottom grid border.
@@ -4218,6 +4271,8 @@ impl PolygonMask {
                     bounds.include_padded(c, r, 1.0);
                 }
                 pts_px.push([c, r]);
+            } else {
+                proj.count_dropped();
             }
         }
 
@@ -4236,6 +4291,7 @@ impl PolygonMask {
             pts_px,
             window,
             clipped_outside,
+            dropped_vertices: proj.dropped_vertices(),
             kind: self.kind(),
             grid: *grid,
             edge_index: OnceLock::new(),

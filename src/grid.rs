@@ -52,18 +52,7 @@ impl Grid {
     /// North-up grid covering `bbox = [min_x, min_y, max_x, max_y]` with `width × height` pixels.
     /// Fails when a dimension is zero or the box is non-finite or empty.
     pub fn from_bbox(bbox: [f64; 4], width: u32, height: u32, kind: GridKind) -> Result<Self> {
-        check_dims(width, height)?;
-        let dx = (bbox[2] - bbox[0]) / f64::from(width);
-        let dy = (bbox[3] - bbox[1]) / f64::from(height);
-        if !(bbox.iter().all(|v| v.is_finite()) && dx.is_finite() && dy.is_finite()) {
-            return Err(Error::invalid(format!("grid bbox {bbox:?} is not finite")));
-        }
-        if dx <= 0.0 || dy <= 0.0 {
-            return Err(Error::invalid(format!(
-                "grid bbox {bbox:?} must have min < max on both axes"
-            )));
-        }
-        let affine = Affine2D::from_bbox(bbox, width as usize, height as usize);
+        let affine = Affine2D::from_bbox(bbox, width as usize, height as usize)?;
         Self::new(affine, width, height, kind)
     }
 
