@@ -1282,10 +1282,10 @@ impl From<ValidCellWeight> for CellWeight {
 /// Smallest normal power of two `2^k` (`k in -1022..=1023`) that is `>= x.abs()`, capped at
 /// `2^1023` (the largest finite power of two in `f64`).
 ///
-/// Dividing any finite value `|y| <= |x|` by this power of two is an exact exponent shift that
-/// keeps magnitudes bounded in `[0, 2)` without overflow or underflow.
+/// Dividing any finite value `|y| <= |x|` by this power of two keeps magnitudes in
+/// `[0, 2)` and is an exact exponent shift for normal results.
 #[inline(always)]
-fn normal_pow2_scale(x: f64) -> f64 {
+pub(crate) fn normal_pow2_scale(x: f64) -> f64 {
     let bits = x.abs().to_bits();
     let exp = ((bits >> 52) & 0x7ff) as i32;
     if exp == 0 {

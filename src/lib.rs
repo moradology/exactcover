@@ -79,6 +79,7 @@ mod grid;
 pub mod histogram;
 mod polygon;
 mod polygon_area;
+mod product_sum;
 mod reducers;
 #[doc(hidden)]
 pub mod sample_grid;

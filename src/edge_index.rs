@@ -84,7 +84,8 @@ impl IndexedPolygon {
                 &finite_ring
             };
             let sa = ring_signed_area(eff_ring);
-            if !sa.is_finite() || sa == 0.0 {
+            // An overflowing exact sum still has the correct orientation.
+            if sa.is_nan() || sa == 0.0 {
                 continue;
             }
             let need_reverse = if ring_idx == 0 { sa < 0.0 } else { sa > 0.0 };

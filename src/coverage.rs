@@ -53,7 +53,7 @@ pub(crate) fn wgs84_authalic_q(phi_rad: f64) -> f64 {
 /// Using `Δs = sin(φ1) - sin(φ0) = 2 · sin((φ1 - φ0)/2) · cos((φ1 + φ0)/2)` (with `cos` evaluated
 /// via colatitude near `±90°`) avoids catastrophic cancellation when both latitudes lie near a pole.
 #[inline]
-fn wgs84_authalic_q_diff(lat0_deg: f64, lat1_deg: f64) -> f64 {
+pub(crate) fn wgs84_authalic_q_diff(lat0_deg: f64, lat1_deg: f64) -> f64 {
     let lat0 = lat0_deg.clamp(-90.0, 90.0);
     let lat1 = lat1_deg.clamp(-90.0, 90.0);
     let dphi_half = (0.5 * (lat1 - lat0)).to_radians();
@@ -1107,20 +1107,26 @@ pub fn finite_points_bounds<'a>(
 }
 
 /// Signed planar shoelace area, implicitly closing the ring. Counterclockwise rings are positive.
+/// Finite vertices are accumulated exactly, with one final rounding to `f64`.
+/// An overflowing area retains its sign as an infinity.
 #[inline]
 pub fn ring_signed_area(ring: &[[f64; 2]]) -> f64 {
     if ring.len() < 3 {
         return 0.0;
     }
-    let [ox, oy] = ring[0];
-    0.5 * ring[1..]
-        .windows(2)
-        .map(|edge| {
-            let [ax, ay] = edge[0];
-            let [bx, by] = edge[1];
-            (ax - ox) * (by - oy) - (bx - ox) * (ay - oy)
-        })
-        .sum::<f64>()
+    // Translating to the first vertex can round two distinct offsets to
+    // the same value. Sum unshifted products exactly, including the closing edge.
+    let mut twice_area = crate::product_sum::ProductSum::new();
+    let [mut x0, mut y0] = ring[ring.len() - 1];
+    for &[x, y] in ring {
+        if !x.is_finite() || !y.is_finite() || !x0.is_finite() || !y0.is_finite() {
+            return f64::NAN;
+        }
+        twice_area.add(x0, y);
+        twice_area.add(-y0, x);
+        (x0, y0) = (x, y);
+    }
+    twice_area.finish().value(-1)
 }
 
 #[derive(Clone, Copy)]
@@ -1656,7 +1662,8 @@ fn rasterize_polygons_into<P: AsRef<[Ring]>>(
                         &finite_ring
                     };
                 let sa = ring_signed_area(eff_ring);
-                if !sa.is_finite() || sa == 0.0 {
+                // An overflowing exact sum still has the correct orientation.
+                if sa.is_nan() || sa == 0.0 {
                     continue;
                 }
                 // Outer ring (ring_idx == 0) must be positively oriented (CCW: sa > 0);

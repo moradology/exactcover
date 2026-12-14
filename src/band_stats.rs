@@ -2584,8 +2584,56 @@ pub fn quantile_linear_type7_f32(sorted: &[f32], p: f64) -> f64 {
     quantile_linear_type7(sorted, p)
 }
 
+/// Neumaier summation for the weight and shifted moments.
+#[derive(Default)]
+struct CompensatedSum {
+    sum: f64,
+    correction: f64,
+}
+
+impl CompensatedSum {
+    fn add(&mut self, x: f64) {
+        let next = self.sum + x;
+        self.correction += if self.sum.abs() >= x.abs() {
+            (self.sum - next) + x
+        } else {
+            (x - next) + self.sum
+        };
+        self.sum = next;
+    }
+
+    fn total(self) -> f64 {
+        self.sum + self.correction
+    }
+}
+
+/// Shift by the weighted median: its squared distance from the mean is at
+/// most the variance, so subtracting the squared shifted mean is well conditioned.
+/// Scaling first also handles opposite signs near MAX and subnormal spreads.
+/// With f32 weights even the smallest weight times a squared unit deviation
+/// and the largest possible sum of weights fit comfortably in f64.
+fn weighted_step_std(pairs: &[(f64, f32)], count: f64, median: f64) -> f64 {
+    let max_abs = pairs[0].0.abs().max(pairs[pairs.len() - 1].0.abs());
+    let scale = crate::reducers::normal_pow2_scale(max_abs);
+    let anchor = median / scale;
+    let mut first = CompensatedSum::default();
+    let mut second = CompensatedSum::default();
+    for &(v, w) in pairs {
+        let d = v / scale - anchor;
+        let wd = f64::from(w) * d;
+        first.add(wd);
+        second.add(wd * d);
+    }
+    let mean = first.total() / count;
+    let variance = (-mean).mul_add(mean, second.total() / count);
+    (variance.max(0.).sqrt() * scale).min(f64::MAX)
+}
+
 /// Coverage-weighted band statistics using rio-tiler's weighted-step quantile rule
 /// (`numpy.searchsorted(cumsum(weights), q * total)`).
+///
+/// The weighted sum rounds once to `f64` and can overflow to signed infinity.
+/// The mean and population standard deviation remain finite for nonempty data.
 ///
 /// Provides rio-tiler parity over a polygon's sub-pixel coverage grid: `values[i]` has weight
 /// `coverage[i]`, zero-coverage cells (`coverage[i] == 0.0`) are excluded, and non-finite values
@@ -2688,25 +2736,21 @@ pub fn weighted_step_stats(
         return Ok(stats);
     }
 
-    let count: f64 = pairs.iter().map(|p| f64::from(p.1)).sum();
-    if count <= 0.0 {
-        return Ok(stats);
-    }
-    let sum: f64 = pairs.iter().map(|p| p.0 * f64::from(p.1)).sum();
-    let mean = sum / count;
-    let variance = pairs
-        .iter()
-        .map(|p| f64::from(p.1) * (p.0 - mean).powi(2))
-        .sum::<f64>()
-        / count;
-
+    // Keep the ordinary cumulative weights for rio-tiler step quantiles.
+    // Accumulate products before rounding: even an overflowing sum can have
+    // a finite mean, and sorted opposite extremes can hide tiny residuals.
     let mut running = Vec::with_capacity(valid);
-    let mut acc = 0f64;
-    for p in &pairs {
-        acc += f64::from(p.1);
-        running.push(acc);
+    let mut weights = CompensatedSum::default();
+    let mut products = crate::product_sum::ProductSum::new();
+    for &(v, w) in &pairs {
+        weights.add(f64::from(w));
+        running.push(weights.sum);
+        products.add(v, f64::from(w));
     }
-    let total = acc;
+    let total = weights.sum;
+    let count = weights.total();
+    let sum = products.finish();
+    let mean = sum.divided_by(count).clamp(pairs[0].0, pairs[valid - 1].0);
     let quantile = |q: f64| -> f64 {
         if q >= 1.0 {
             return pairs[valid - 1].0;
@@ -2720,13 +2764,14 @@ pub fn weighted_step_stats(
     let least = key_counts.iter().copied().min().unwrap_or(0);
     let first_with = |n: u64| keys[key_counts.iter().position(|c| *c == n).unwrap_or(0)];
 
+    let median = quantile(0.5);
     stats.min = Some(StatScalar::F64(pairs[0].0));
     stats.max = Some(StatScalar::F64(pairs[valid - 1].0));
     stats.mean = Some(mean);
     stats.count = StatCount::Float(count);
-    stats.sum = sum;
-    stats.std = Some(variance.sqrt());
-    stats.median = Some(StatScalar::F64(quantile(0.5)));
+    stats.sum = sum.value(0);
+    stats.std = Some(weighted_step_std(&pairs, count, median));
+    stats.median = Some(StatScalar::F64(median));
     stats.majority = Some(StatScalar::F64(first_with(most)));
     stats.minority = Some(StatScalar::F64(first_with(least)));
     stats.unique = Some(StatCount::Float(keys.len() as f64));
