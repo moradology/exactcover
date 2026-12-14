@@ -581,6 +581,21 @@ mod tests {
     }
 
     #[test]
+    fn polar_cap_and_quarter_cap_match_geographic_area() {
+        let cap = crate::wgs84::geographic_cell_area_m2([0., 89.99], [360., 90.]);
+        // Map the square perimeter to a parallel enclosing the pole.
+        let ring = [[-1., -1.], [1., -1.], [1., 1.], [-1., 1.]];
+        let area = ground_area(&ring, &|x, y| {
+            (y.atan2(x).to_degrees(), 90. - 0.01 * x.abs().max(y.abs()))
+        });
+        assert!((area / cap - 1.).abs() < 1e-12);
+
+        let sector = [[0., 89.99], [90., 89.99], [90., 90.], [0., 90.]];
+        let area = ground_area(&sector, &|lon, lat| (lon, lat));
+        assert!((area / cap - 0.25).abs() < 1e-12);
+    }
+
+    #[test]
     fn polar_ring_area_is_invariant_to_starting_vertex_across_equator() {
         // Synthetic polar projection centered at the South Pole: radius r maps linearly to
         // latitude (-90° + r * 90°), so r = 1.0 is the equator and r = 1.1 is +9°N.

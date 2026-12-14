@@ -1323,14 +1323,15 @@ fn accumulate_edge_exact(
         let r = containing_cell(ay, by);
         if r >= r0 && r < r1 {
             let row_idx = (r - r0) as usize;
-            let mid_x = 0.5 * (ax + bx);
             let c = containing_cell(ax, bx);
             if c < c0 {
                 // Segment lies strictly to the left of the window: contributes -seg_dy to every cell in this row.
                 run_delta[row_idx * stride_delta] += -seg_dy;
             } else if c < c1 {
                 let col_idx = (c - c0) as usize;
-                area[row_idx * win_w + col_idx] += (mid_x - (c as f64 + 1.0)) * seg_dy;
+                // Average offsets so a half-cell survives even when the ULP at c is 1.
+                let right = c as f64 + 1.0;
+                area[row_idx * win_w + col_idx] += (ax - right).midpoint(bx - right) * seg_dy;
                 run_delta[row_idx * stride_delta + col_idx + 1] += -seg_dy;
             }
         }
