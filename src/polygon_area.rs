@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use crate::coverage::{AreaModel, COV_EPS, wgs84_authalic_q};
+use crate::coverage::{AreaModel, COV_EPS, wgs84_authalic_q_diff};
 use crate::error::{Error, Result};
 use crate::polygon::Polygon;
 use pure_proj::geodesic::WGS84_B;
@@ -297,11 +297,10 @@ fn ground_area(ring: &[Pt], to_lonlat: &impl Fn(f64, f64) -> (f64, f64)) -> f64 
     let Some(&start) = ring.first() else {
         return 0.0;
     };
-    let (_, lat) = to_lonlat(start[0], start[1]);
-    let q0 = wgs84_authalic_q(lat.to_radians());
+    let (_, lat0) = to_lonlat(start[0], start[1]);
     let project = |[x, y]: Pt| {
         let (lon, lat) = to_lonlat(x, y);
-        [lon, wgs84_authalic_q(lat.to_radians()) - q0]
+        [lon, wgs84_authalic_q_diff(lat0, lat)]
     };
     fn edge(a: Pt, b: Pt, pa: Pt, pb: Pt, depth: u32, project: &impl Fn(Pt) -> Pt) -> (f64, f64) {
         let m = [a[0].midpoint(b[0]), a[1].midpoint(b[1])];
@@ -331,8 +330,8 @@ fn ground_area(ring: &[Pt], to_lonlat: &impl Fn(f64, f64) -> (f64, f64)) -> f64 
     }
     // A ring enclosing a pole winds once around longitude. Close its integral at that pole.
     if turn.abs() > 180.0 {
-        let pole_sign = enclosed_pole_sign(ring, turn, to_lonlat, lat);
-        integral -= turn * (wgs84_authalic_q(pole_sign * std::f64::consts::FRAC_PI_2) - q0);
+        let pole_sign = enclosed_pole_sign(ring, turn, to_lonlat, lat0);
+        integral -= turn * wgs84_authalic_q_diff(lat0, pole_sign * 90.0);
     }
     0.5 * WGS84_B.powi(2) * integral.to_radians().abs()
 }
@@ -589,6 +588,21 @@ mod tests {
             );
             assert_eq!(area, 0.);
         }
+    }
+
+    #[test]
+    fn polar_cap_and_quarter_cap_match_geographic_area() {
+        let cap = crate::wgs84::geographic_cell_area_m2([0., 89.99], [360., 90.]);
+        // Map the square perimeter to a parallel enclosing the pole.
+        let ring = [[-1., -1.], [1., -1.], [1., 1.], [-1., 1.]];
+        let area = ground_area(&ring, &|x, y| {
+            (y.atan2(x).to_degrees(), 90. - 0.01 * x.abs().max(y.abs()))
+        });
+        assert!((area / cap - 1.).abs() < 1e-12);
+
+        let sector = [[0., 89.99], [90., 89.99], [90., 90.], [0., 90.]];
+        let area = ground_area(&sector, &|lon, lat| (lon, lat));
+        assert!((area / cap - 0.25).abs() < 1e-12);
     }
 
     #[test]

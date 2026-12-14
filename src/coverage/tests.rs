@@ -955,6 +955,17 @@ fn one_cell_window_at_2_pow_52_rows_keeps_full_coverage() {
     assert_eq!(cov, vec![1.0]);
 }
 
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn triangle_at_2_pow_52_covers_half_a_cell() {
+    // Both tie directions round the absolute midpoint to a cell edge.
+    for c in [1usize << 52, (1usize << 52) + 1] {
+        let x = c as f64;
+        let triangle = vec![vec![[x, 0.], [x + 1., 0.], [x, 1.], [x, 0.]]];
+        assert_eq!(polys_only(&[triangle], (c, 0, 1, 1)), vec![0.5]);
+    }
+}
+
 #[test]
 fn tall_rectangle_first_cell_is_not_erased_by_edge_cutoff() {
     let h = (1u64 << 51) as f64;
