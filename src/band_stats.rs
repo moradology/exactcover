@@ -6,6 +6,7 @@ use std::num::NonZeroUsize;
 use crate::band_data::{
     BandData, SampleType, complex_mag_f32, complex_mag_f32_as_f64, complex_mag_f64,
 };
+use crate::coverage::ldexp_f64;
 use crate::error::{Error, Result};
 use crate::histogram::{AscendingBins, HistDtype, bin_of, sorted_bin_ranges};
 
@@ -2584,6 +2585,89 @@ pub fn quantile_linear_type7_f32(sorted: &[f32], p: f64) -> f64 {
     quantile_linear_type7(sorted, p)
 }
 
+/// Overflow-safe Neumaier compensated summation step.
+#[inline]
+pub(crate) fn neumaier_add(sum: &mut f64, comp: &mut f64, x: f64) {
+    let t = *sum + x;
+    if t.is_finite() {
+        if sum.abs() >= x.abs() {
+            *comp += (*sum - t) + x;
+        } else {
+            *comp += (x - t) + *sum;
+        }
+        *sum = t;
+    } else {
+        *sum = t;
+        *comp = 0.0;
+    }
+}
+
+/// Overflow- and cancellation-resistant weighted `(mean, std)` over finite `(value, weight)` pairs.
+///
+/// Uses a Sterbenz-exact origin when all positive-weight values share a sign within a factor of 2
+/// (preserving tiny offsets around huge means), exact power-of-two scaling of both deviations and
+/// weights via `f64_ilogb_pos`/`ldexp_f64` (preventing overflow/underflow for any finite values
+/// and finite positive weights up to `f64::MAX`), and Neumaier compensated summation (preventing
+/// catastrophic cancellation on sorted extremes like `[-1e16, 1.0, 1e16]`).
+pub(crate) fn weighted_mean_std(
+    samples: impl Iterator<Item = (f64, f64)> + Clone,
+    min_v: f64,
+    max_v: f64,
+    max_w: f64,
+) -> (f64, f64) {
+    if max_w <= 0.0 || !max_w.is_finite() || !min_v.is_finite() || !max_v.is_finite() {
+        return (0.0, 0.0);
+    }
+    if min_v == max_v {
+        return (min_v, 0.0);
+    }
+    let origin = if (min_v > 0.0 && max_v * 0.5 <= min_v) || (max_v < 0.0 && min_v * 0.5 >= max_v) {
+        min_v.midpoint(max_v)
+    } else {
+        0.0
+    };
+    let max_dev = (max_v - origin).abs().max((min_v - origin).abs());
+    if max_dev == 0.0 {
+        return (origin, 0.0);
+    }
+    let v_exp = f64_ilogb_pos(max_dev);
+    let w_exp = f64_ilogb_pos(max_w);
+
+    let (mut w_sum, mut w_comp) = (0.0_f64, 0.0_f64);
+    let (mut wd_sum, mut wd_comp) = (0.0_f64, 0.0_f64);
+    for (v, w) in samples.clone() {
+        if w > 0.0 {
+            let ws = ldexp_f64(w, -w_exp);
+            let ds = ldexp_f64(v - origin, -v_exp);
+            neumaier_add(&mut w_sum, &mut w_comp, ws);
+            neumaier_add(&mut wd_sum, &mut wd_comp, ws * ds);
+        }
+    }
+    let w_total_s = w_sum + w_comp;
+    if w_total_s <= 0.0 {
+        return (origin, 0.0);
+    }
+    let center = (wd_sum + wd_comp) / w_total_s;
+
+    let (mut wdd_sum, mut wdd_comp) = (0.0_f64, 0.0_f64);
+    for (v, w) in samples {
+        if w > 0.0 {
+            let ws = ldexp_f64(w, -w_exp);
+            let d = ldexp_f64(v - origin, -v_exp) - center;
+            neumaier_add(&mut wdd_sum, &mut wdd_comp, ws * (d * d));
+        }
+    }
+    let var_s = ((wdd_sum + wdd_comp) / w_total_s).max(0.0);
+    let mean = if origin == 0.0 {
+        ldexp_f64(center, v_exp)
+    } else {
+        origin + ldexp_f64(center, v_exp)
+    }
+    .clamp(min_v, max_v);
+    let std = ldexp_f64(var_s.sqrt(), v_exp);
+    (mean, std)
+}
+
 /// Coverage-weighted band statistics using rio-tiler's weighted-step quantile rule
 /// (`numpy.searchsorted(cumsum(weights), q * total)`).
 ///
@@ -2688,17 +2772,42 @@ pub fn weighted_step_stats(
         return Ok(stats);
     }
 
-    let count: f64 = pairs.iter().map(|p| f64::from(p.1)).sum();
+    let (mut count_sum, mut count_comp) = (0.0_f64, 0.0_f64);
+    let mut max_w = 0.0_f64;
+    let mut max_prod = 0.0_f64;
+    for &(v, w_f32) in &pairs {
+        let w = f64::from(w_f32);
+        neumaier_add(&mut count_sum, &mut count_comp, w);
+        max_w = max_w.max(w);
+        max_prod = max_prod.max((v * w).abs());
+    }
+    let count = count_sum + count_comp;
     if count <= 0.0 {
         return Ok(stats);
     }
-    let sum: f64 = pairs.iter().map(|p| p.0 * f64::from(p.1)).sum();
-    let mean = sum / count;
-    let variance = pairs
-        .iter()
-        .map(|p| f64::from(p.1) * (p.0 - mean).powi(2))
-        .sum::<f64>()
-        / count;
+    // Compensated sum; scale by a power of two when individual products approach `f64::MAX` so
+    // opposite huge terms (e.g. `[-1e308, -1e308, 1e308, 1e308]`) cancel cleanly instead of
+    // overflowing intermediate partial sums to `-inf + inf = NaN`.
+    let sum = if max_prod > 1e290 || !max_prod.is_finite() {
+        let (mut s, mut c) = (0.0_f64, 0.0_f64);
+        for &(v, w_f32) in &pairs {
+            let term = ldexp_f64(v, -512) * f64::from(w_f32);
+            neumaier_add(&mut s, &mut c, term);
+        }
+        ldexp_f64(s + c, 512)
+    } else {
+        let (mut s, mut c) = (0.0_f64, 0.0_f64);
+        for &(v, w_f32) in &pairs {
+            neumaier_add(&mut s, &mut c, v * f64::from(w_f32));
+        }
+        s + c
+    };
+    let (mean, std) = weighted_mean_std(
+        pairs.iter().map(|&(v, w)| (v, f64::from(w))),
+        pairs[0].0,
+        pairs[valid - 1].0,
+        max_w,
+    );
 
     let mut running = Vec::with_capacity(valid);
     let mut acc = 0f64;
@@ -2725,7 +2834,7 @@ pub fn weighted_step_stats(
     stats.mean = Some(mean);
     stats.count = StatCount::Float(count);
     stats.sum = sum;
-    stats.std = Some(variance.sqrt());
+    stats.std = Some(std);
     stats.median = Some(StatScalar::F64(quantile(0.5)));
     stats.majority = Some(StatScalar::F64(first_with(most)));
     stats.minority = Some(StatScalar::F64(first_with(least)));

@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use crate::coverage::{AreaModel, COV_EPS, wgs84_authalic_q};
+use crate::coverage::{AreaModel, COV_EPS, ring_signed_area, wgs84_authalic_q_diff};
 use crate::error::{Error, Result};
 use crate::polygon::Polygon;
 use pure_proj::geodesic::WGS84_B;
@@ -214,17 +214,7 @@ fn clip_ring_into(ring: &[Pt], rect: [f64; 4], input: &mut Vec<Pt>, output: &mut
 
 #[inline]
 fn shoelace_2x_f64(ring: &[Pt]) -> f64 {
-    let n = ring.len();
-    if n < 3 {
-        return 0.0;
-    }
-    let mut sum = 0.0;
-    for i in 0..n {
-        let [x0, y0] = ring[i];
-        let [x1, y1] = ring[(i + 1) % n];
-        sum += x0 * y1 - x1 * y0;
-    }
-    sum
+    2.0 * ring_signed_area(ring)
 }
 
 #[inline]
@@ -297,11 +287,10 @@ fn ground_area(ring: &[Pt], to_lonlat: &impl Fn(f64, f64) -> (f64, f64)) -> f64 
     let Some(&start) = ring.first() else {
         return 0.0;
     };
-    let (_, lat) = to_lonlat(start[0], start[1]);
-    let q0 = wgs84_authalic_q(lat.to_radians());
+    let (_, lat0) = to_lonlat(start[0], start[1]);
     let project = |[x, y]: Pt| {
         let (lon, lat) = to_lonlat(x, y);
-        [lon, wgs84_authalic_q(lat.to_radians()) - q0]
+        [lon, wgs84_authalic_q_diff(lat0, lat)]
     };
     fn edge(a: Pt, b: Pt, pa: Pt, pb: Pt, depth: u32, project: &impl Fn(Pt) -> Pt) -> (f64, f64) {
         let m = [a[0].midpoint(b[0]), a[1].midpoint(b[1])];
@@ -331,8 +320,8 @@ fn ground_area(ring: &[Pt], to_lonlat: &impl Fn(f64, f64) -> (f64, f64)) -> f64 
     }
     // A ring enclosing a pole winds once around longitude. Close its integral at that pole.
     if turn.abs() > 180.0 {
-        let pole_sign = enclosed_pole_sign(ring, turn, to_lonlat, lat);
-        integral -= turn * (wgs84_authalic_q(pole_sign * std::f64::consts::FRAC_PI_2) - q0);
+        let pole_sign = enclosed_pole_sign(ring, turn, to_lonlat, lat0);
+        integral -= turn * wgs84_authalic_q_diff(lat0, pole_sign * 90.0);
     }
     0.5 * WGS84_B.powi(2) * integral.to_radians().abs()
 }
@@ -618,5 +607,41 @@ mod tests {
         reversed.reverse();
         let arev = ground_area(&reversed, &to_lonlat);
         assert!((a0 - arev).abs() / a0 < 1e-6);
+    }
+
+    #[test]
+    fn polar_ground_area_does_not_cancel_near_poles() {
+        // Issue #115: lon [0°, 1°], lat [89.9999995°, 90°] has true area ~2.722e-5 m².
+        // Direct `wgs84_authalic_q(lat) - q0` cancels to 0.0 because both sines round to 1.0.
+        let north_ring = [
+            [0.0, 89.999_999_5],
+            [1.0, 89.999_999_5],
+            [1.0, 90.0],
+            [0.0, 90.0],
+        ];
+        let north_area = ground_area(&north_ring, &|lon, lat| (lon, lat));
+        let expected_north =
+            crate::wgs84::geographic_cell_area_m2([0.0, 89.999_999_5], [1.0, 90.0]);
+        assert!(
+            north_area > 2.7e-5 && north_area < 2.75e-5,
+            "expected ~2.722e-5 m², got {north_area:e}"
+        );
+        assert!(
+            (north_area - expected_north).abs() / expected_north < 1e-12,
+            "north polar area mismatch: got {north_area:e}, expected {expected_north:e}"
+        );
+
+        // Symmetric check at the South Pole: lat [-90°, -89.9999995°].
+        let south_ring = [
+            [0.0, -90.0],
+            [1.0, -90.0],
+            [1.0, -89.999_999_5],
+            [0.0, -89.999_999_5],
+        ];
+        let south_area = ground_area(&south_ring, &|lon, lat| (lon, lat));
+        assert!(
+            (south_area - expected_north).abs() / expected_north < 1e-12,
+            "south polar area mismatch: got {south_area:e}, expected {expected_north:e}"
+        );
     }
 }

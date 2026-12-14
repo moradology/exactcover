@@ -1187,3 +1187,165 @@ fn weighted_percentile_endpoints_hold_under_extreme_ratios_and_zero_weights() {
     assert_eq!(st.percentiles[1].1.unwrap().as_f64(), 10.0);
     assert_eq!(st.percentiles[3].1.unwrap().as_f64(), 50.0);
 }
+
+#[test]
+fn weighted_stats_fractional_coverage_and_extreme_weights_preserve_median_and_p50() {
+    let opts = StatsOptions::new()
+        .with_weighting(Weighting::Coverage)
+        .with_percentiles([50.0]);
+    let area_opts = StatsOptions::new()
+        .with_weighting(Weighting::Area)
+        .with_percentiles([50.0]);
+
+    // 1. Issue #120 minimal reproducer: values [0, 1, 0, 1], weights [0.2, 0.2, 0.1, 0.1].
+    let c4 = cov(4, 1, &[0.2, 0.2, 0.1, 0.1]);
+    let a4 = CellAreas::equal_area(
+        &Grid::from_bbox([0.0, 0.0, 4.0, 1.0], 4, 1, GridKind::Planar).unwrap(),
+        1.0,
+    )
+    .unwrap();
+    let st = weighted_stats(
+        &[0.0_f64, 1.0, 0.0, 1.0],
+        &c4,
+        poly_weights(&a4, None),
+        &opts,
+    )
+    .unwrap();
+    assert_eq!(st.median, Some(StatScalar::F64(0.5)));
+    assert_eq!(st.percentiles[0].1, Some(StatScalar::F64(0.5)));
+
+    // 2. Issue #120 end-to-end raster reproducer: 6 alternating [0, 1] pixels each covered by 0.1.
+    let grid6 = Grid::from_bbox([0.0, 0.0, 6.0, 1.0], 6, 1, GridKind::Planar).unwrap();
+    let mask6 = PolygonMask::from_polygons(vec![vec![vec![
+        [0.0, 0.0],
+        [6.0, 0.0],
+        [6.0, 0.1],
+        [0.0, 0.1],
+        [0.0, 0.0],
+    ]]])
+    .unwrap();
+    let band6 = [0.0_f64, 1.0, 0.0, 1.0, 0.0, 1.0];
+    let st6 = &zonal_stats(&grid6, &mask6, &[&band6[..]], &opts, None).unwrap()[0];
+    assert_eq!(st6.median, Some(StatScalar::F64(0.5)));
+    assert_eq!(st6.percentiles[0].1, Some(StatScalar::F64(0.5)));
+
+    // 3. Seeded randomized balanced fractional coverage cases (200 trials):
+    // duplicating arbitrary fractional weights between 0 and 1 in shuffled order must always give 0.5.
+    let mut state: u64 = 0xEC20_2601;
+    let mut next_u64 = || {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        state
+    };
+    for trial in 0..200 {
+        let half = 2 + (next_u64() as usize % 12);
+        let mut ws = Vec::with_capacity(half);
+        for _ in 0..half {
+            // Decimal tenths / hundredths / arbitrary fractions in (0.01, 1.0)
+            let denom = match next_u64() % 3 {
+                0 => 10.0,
+                1 => 100.0,
+                _ => 1000.0,
+            };
+            let w = ((next_u64() % (denom as u64 - 1)) + 1) as f64 / denom;
+            ws.push(w);
+        }
+        let mut pairs: Vec<(f64, f64)> = Vec::with_capacity(2 * half);
+        for &w in &ws {
+            pairs.push((0.0, w));
+            pairs.push((1.0, w));
+        }
+        // Deterministic Fisher-Yates shuffle
+        for i in (1..pairs.len()).rev() {
+            let j = (next_u64() as usize) % (i + 1);
+            pairs.swap(i, j);
+        }
+        let vals: Vec<f64> = pairs.iter().map(|p| p.0).collect();
+        let covs: Vec<f64> = pairs.iter().map(|p| p.1).collect();
+        let c = cov(vals.len(), 1, &covs);
+        let g = Grid::from_bbox(
+            [0.0, 0.0, vals.len() as f64, 1.0],
+            vals.len() as u32,
+            1,
+            GridKind::Planar,
+        )
+        .unwrap();
+        let a = CellAreas::equal_area(&g, 1.0).unwrap();
+        let st_t = weighted_stats(&vals, &c, poly_weights(&a, None), &opts).unwrap();
+        assert_eq!(
+            st_t.median,
+            Some(StatScalar::F64(0.5)),
+            "trial {trial} broke median: covs={covs:?}"
+        );
+        assert_eq!(
+            st_t.percentiles[0].1,
+            Some(StatScalar::F64(0.5)),
+            "trial {trial} broke p50: covs={covs:?}"
+        );
+    }
+
+    // 4. Extreme integer-weight cases must not produce false median ties when a small weight breaks symmetry.
+    let c3 = cov(3, 1, &[1.0, 1.0, 1.0]);
+    let st_int = weighted_stats(
+        &[0.0_f64, 1.0, 2.0],
+        &c3,
+        ZonalWeights::Line {
+            length_m: &[1e16, 1.0, 1e16],
+        },
+        &area_opts,
+    )
+    .unwrap();
+    assert_eq!(st_int.median, Some(StatScalar::F64(1.0)));
+    assert_eq!(st_int.percentiles[0].1, Some(StatScalar::F64(1.0)));
+
+    let c2 = cov(2, 1, &[1.0, 1.0]);
+    let st_asym = weighted_stats(
+        &[0.0_f64, 1.0],
+        &c2,
+        ZonalWeights::Line {
+            length_m: &[1e16, 1e16 + 2.0],
+        },
+        &area_opts,
+    )
+    .unwrap();
+    assert_eq!(st_asym.median, Some(StatScalar::F64(1.0)));
+    assert_eq!(st_asym.percentiles[0].1, Some(StatScalar::F64(1.0)));
+}
+
+#[test]
+fn weighted_stats_finite_weights_do_not_overflow() {
+    // Issue #120: values [0, 1], weights [1e308, 1e308] must give mean=0.5, std=0.5, median=0.5.
+    let opts = StatsOptions::new()
+        .with_weighting(Weighting::Area)
+        .with_percentiles([50.0]);
+    let c2 = cov(2, 1, &[1.0, 1.0]);
+    let st_line = weighted_stats(
+        &[0.0_f64, 1.0],
+        &c2,
+        ZonalWeights::Line {
+            length_m: &[1e308, 1e308],
+        },
+        &opts,
+    )
+    .unwrap();
+    assert_eq!(st_line.mean, Some(0.5));
+    assert_eq!(st_line.std, Some(0.5));
+    assert_eq!(st_line.median, Some(StatScalar::F64(0.5)));
+    assert_eq!(st_line.percentiles[0].1, Some(StatScalar::F64(0.5)));
+
+    // Subnormal weights must not underflow either.
+    let st_sub = weighted_stats(
+        &[0.0_f64, 1.0],
+        &c2,
+        ZonalWeights::Line {
+            length_m: &[1e-320, 1e-320],
+        },
+        &opts,
+    )
+    .unwrap();
+    assert_eq!(st_sub.mean, Some(0.5));
+    assert_eq!(st_sub.std, Some(0.5));
+    assert_eq!(st_sub.median, Some(StatScalar::F64(0.5)));
+    assert_eq!(st_sub.percentiles[0].1, Some(StatScalar::F64(0.5)));
+}
