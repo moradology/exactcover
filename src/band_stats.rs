@@ -2039,7 +2039,7 @@ impl ShiftedMomentScale {
             (self.anchor + mean_d * self.unscale).clamp(min, max)
         };
         let var_scaled = (sum_d2 / n_f - mean_d * mean_d).max(0.0);
-        let std = var_scaled.sqrt() * self.unscale;
+        let std = (var_scaled.sqrt() * self.unscale).min(f64::MAX);
         (mean, std)
     }
 }

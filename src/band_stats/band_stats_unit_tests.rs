@@ -1358,3 +1358,14 @@ fn conditioned_moments_extreme_subnormal_and_max_boundaries() {
         "expected finite std ~ f64::MAX, got {std_max:e}"
     );
 }
+
+#[test]
+fn conditioned_moments_32_f64_min_and_32_f64_max_std_stays_finite() {
+    let mut vals = vec![f64::MIN; 32];
+    vals.extend(std::iter::repeat_n(f64::MAX, 32));
+    let st = dense_stats(&vals, &StatsOptions::default()).unwrap();
+    assert_eq!(st.mean, Some(0.0));
+    let std = st.std.expect("std present");
+    assert!(std.is_finite(), "std must not overflow to +inf: {std}");
+    assert_eq!(std, f64::MAX);
+}
