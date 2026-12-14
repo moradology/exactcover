@@ -1460,3 +1460,174 @@ fn edge_x_at_y_is_orientation_invariant_and_accurate_on_asymmetric_long_edge() {
         "expected 1/12, got {x_ab:?}"
     );
 }
+
+/// Brute-force reference: the original `O(rows * edges)` centre-rule scanline fill.
+fn center_fill_bruteforce(poly: &[Vec<[f64; 2]>], window: RasterWindow) -> Vec<(usize, usize)> {
+    let RasterWindow {
+        c0,
+        r0,
+        win_w,
+        win_h,
+        ..
+    } = window;
+    let mut out = Vec::new();
+    let (mut lo_r, mut hi_r) = (f64::INFINITY, f64::NEG_INFINITY);
+    for &[_, py] in poly.first().into_iter().flatten() {
+        lo_r = lo_r.min(py);
+        hi_r = hi_r.max(py);
+    }
+    if !lo_r.is_finite() {
+        return out;
+    }
+    let row_start = (lo_r.floor() as isize).max(r0 as isize) as usize;
+    let row_end = ((hi_r.ceil() as isize).min((r0 + win_h) as isize)).max(0) as usize;
+    let mut xs = Vec::new();
+    for row in row_start..row_end {
+        let y = row as f64 + 0.5;
+        xs.clear();
+        for ring in poly {
+            let n = ring.len();
+            if n < 3 {
+                continue;
+            }
+            for i in 0..n {
+                let [x0, y0] = ring[i];
+                let [x1, y1] = ring[(i + 1) % n];
+                if (y0 <= y && y1 > y) || (y1 <= y && y0 > y) {
+                    xs.push(edge_x_at_y(x0, y0, x1, y1, y));
+                }
+            }
+        }
+        if xs.len() < 2 {
+            continue;
+        }
+        xs.sort_unstable_by(f64::total_cmp);
+        for &[x_lo, x_hi] in xs.as_chunks::<2>().0 {
+            let cs = ((x_lo - 0.5).ceil() as isize).max(c0 as isize) as usize;
+            let ce = (((x_hi - 0.5).ceil() as isize).min((c0 + win_w) as isize)).max(0) as usize;
+            for col in cs..ce {
+                out.push((col, row));
+            }
+        }
+    }
+    out
+}
+
+fn assert_center_fill_parity(name: &str, poly: &[Vec<[f64; 2]>], window: RasterWindow) {
+    let mut got = Vec::new();
+    let mut scratch = CenterFillScratch::default();
+    fill_polygon_center(poly, window, &mut scratch, &mut |c, r| got.push((c, r)));
+    assert_eq!(got, center_fill_bruteforce(poly, window), "{name}");
+}
+
+#[test]
+fn center_fill_active_edge_sweep_matches_bruteforce() {
+    let w = |c0, r0, win_w, win_h| RasterWindow {
+        c0,
+        r0,
+        win_w,
+        win_h,
+        width: c0 + win_w,
+        height: r0 + win_h,
+    };
+    let full = w(0, 0, 64, 64);
+    let mut cases: Vec<(&str, Vec<Vec<[f64; 2]>>)> = Vec::new();
+    // Concave "comb" with many teeth.
+    let mut comb = vec![[1.0, 1.0], [60.0, 1.0], [60.0, 30.0]];
+    for k in 0..10 {
+        let x = 58.0 - 6.0 * k as f64;
+        comb.push([x, 30.0]);
+        comb.push([x - 1.5, 8.3 + k as f64]);
+        comb.push([x - 3.0, 30.0]);
+    }
+    comb.push([1.0, 30.0]);
+    cases.push(("concave comb", vec![comb]));
+    // Outer ring with two holes, one touching the outer ring at a vertex.
+    cases.push((
+        "holes",
+        vec![
+            vec![[2.0, 2.0], [50.0, 2.0], [50.0, 50.0], [2.0, 50.0]],
+            vec![[10.0, 10.0], [20.0, 10.0], [20.0, 20.0], [10.0, 20.0]],
+            vec![[30.5, 10.5], [40.5, 12.0], [35.0, 30.0]],
+            vec![[2.0, 40.0], [8.0, 36.0], [8.0, 44.0]],
+        ],
+    ));
+    // Bow-tie (self-touching at a vertex) and self-overlapping star.
+    cases.push((
+        "bowtie",
+        vec![vec![
+            [5.0, 5.0],
+            [30.0, 30.0],
+            [30.0, 5.0],
+            [5.0, 30.0],
+            [17.5, 17.5],
+        ]],
+    ));
+    cases.push((
+        "pentagram",
+        vec![
+            (0..5)
+                .map(|k| {
+                    let a = (k * 2) as f64 * std::f64::consts::TAU / 5.0;
+                    [32.0 + 28.0 * a.cos(), 32.0 + 28.0 * a.sin()]
+                })
+                .collect(),
+        ],
+    ));
+    // Vertices exactly on scanline centres, horizontal edges, duplicate vertices.
+    cases.push((
+        "on-scanline",
+        vec![vec![
+            [3.0, 4.5],
+            [3.0, 4.5],
+            [20.0, 4.5],
+            [20.0, 12.5],
+            [11.0, 20.5],
+            [3.0, 12.5],
+        ]],
+    ));
+    // Tall thin sliver, and a tall thin zig-zag.
+    cases.push((
+        "tall thin",
+        vec![vec![[10.0, 0.2], [10.3, 0.2], [10.3, 63.9], [10.0, 63.9]]],
+    ));
+    cases.push((
+        "zigzag",
+        vec![
+            (0..64)
+                .map(|i| [20.0 + (i % 2) as f64 * 0.7, i as f64])
+                .chain(
+                    (0..64)
+                        .rev()
+                        .map(|i| [21.5 + (i % 2) as f64 * 0.7, i as f64]),
+                )
+                .collect(),
+        ],
+    ));
+    // Degenerate / partially invalid input.
+    cases.push(("degenerate", vec![vec![[1.0, 1.0], [5.0, 5.0]]]));
+    cases.push((
+        "nan",
+        vec![vec![[1.0, 1.0], [5.0, f64::NAN], [9.0, 9.0], [2.0, 12.0]]],
+    ));
+    // Pseudo-random star polygons (xorshift, deterministic).
+    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut rnd = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 11) as f64 / (1u64 << 53) as f64
+    };
+    for _ in 0..40 {
+        let n = 3 + (rnd() * 40.0) as usize;
+        let ring: Vec<[f64; 2]> = (0..n).map(|_| [rnd() * 64.0, rnd() * 64.0]).collect();
+        let hole: Vec<[f64; 2]> = (0..4).map(|_| [rnd() * 64.0, rnd() * 64.0]).collect();
+        cases.push(("random", vec![ring, hole]));
+    }
+    let windows = [full, w(10, 7, 30, 25), w(0, 40, 64, 30), w(60, 0, 4, 64)];
+    for (name, poly) in &cases {
+        for win in windows {
+            assert_center_fill_parity(name, poly, win);
+        }
+    }
+}
