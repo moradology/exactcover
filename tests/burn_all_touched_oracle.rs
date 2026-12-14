@@ -1,10 +1,12 @@
 //! Issue #117. Analytical unit-cell checks and Rasterio 1.5.2 / GDAL 3.12.2 masks from
 //! rasterize([geometry], out_shape=(8, 8), transform=from_bounds(0, 0, 8, 8, 8, 8),
-//!           all_touched=True). Expectations use world-space unit cells, north up.
+//!           all_touched=True). Decimal grids use from_origin(ox, oy, 0.1, 0.1).
+//! Rasterio comparisons concern discrete polygon burns. Mask, packed bits, label
+//! modes, fractional coverage and transform invariants check exactcover contracts.
 
 use exactcover::{
-    BurnMerge, BurnMode, Grid, GridKind, LabelData, PolygonMask, Ring, ZoneFeature, ZoneGeometry,
-    burn_features,
+    Affine2D, BurnMerge, BurnMode, Grid, GridKind, LabelData, PolygonMask, Ring, ZoneFeature,
+    ZoneGeometry, burn_features,
 };
 
 fn grid() -> Grid {
@@ -21,12 +23,21 @@ fn cells(inside: impl Fn(i32, i32) -> bool) -> [bool; 64] {
 }
 
 fn burn(geom: &ZoneGeometry, mode: BurnMode<'_>) -> LabelData {
+    burn_on(&grid(), geom, mode)
+}
+
+fn burn_on(grid: &Grid, geom: &ZoneGeometry, mode: BurnMode<'_>) -> LabelData {
     let feature = ZoneFeature::new(geom.clone()).with_property("class", 7);
-    burn_features(&grid(), [&feature], mode).unwrap().data
+    burn_features(grid, [&feature], mode).unwrap().data
 }
 
 fn constant(geom: &ZoneGeometry) -> Vec<i32> {
-    burn(
+    constant_on(&grid(), geom)
+}
+
+fn constant_on(grid: &Grid, geom: &ZoneGeometry) -> Vec<i32> {
+    burn_on(
+        grid,
         geom,
         BurnMode::Constant {
             fill_value: 1,
@@ -103,13 +114,14 @@ fn issue_117_six_pixels_in_every_discrete_mode() {
 
 #[test]
 fn aligned_hole_and_outer_grid_edges() {
+    // Rasterio excludes all 16 cells in the aligned hole.
     let donut = ZoneGeometry::Polygon(vec![rect(0., 0., 8., 8.), rect(2., 2., 6., 6.)]);
     check(
         &donut,
         cells(|x, y| !(2..6).contains(&x) || !(2..6).contains(&y)),
     );
 
-    // Four exterior members touch only a grid border. Other members keep the
+    // Analytical exactcover check. Four exterior members touch only a grid border. Other members keep the
     // feature window nonempty, so a clamped edge walk would paint those borders.
     let multi = ZoneGeometry::MultiPolygon(vec![
         vec![rect(0., 6., 2., 8.)],
@@ -142,7 +154,7 @@ fn concave_l_is_invariant_under_grid_reflections_and_translation() {
 fn diagonal_corner_contacts_vs_interior_crossings() {
     for top in [5., 5.25] {
         let mut ring = vec![[1., 1.], [5., 1.], [1., top], [1., 1.]];
-        // x + y = 6 touches only the lower-left corner until the apex moves up.
+        // Analytical exactcover check. x + y = 6 touches only the lower-left corner until the apex moves up.
         let expected =
             cells(|x, y| (1..5).contains(&x) && y >= 1 && (x + y < 6 || (top > 5. && x + y == 6)));
         check(&ZoneGeometry::Polygon(vec![ring.clone()]), expected);
@@ -153,7 +165,7 @@ fn diagonal_corner_contacts_vs_interior_crossings() {
 
 #[test]
 fn splitting_a_diagonal_at_a_corner_cannot_add_a_cell() {
-    // Above y = x, cell (3, 2) touches only at (3, 3). That vertex's floor
+    // Exactcover subdivision invariant. Above y = x, cell (3, 2) touches only at (3, 3). That vertex's floor
     // cell is inside the feature window, so clipping alone cannot exclude it.
     let expected = cells(|x, y| x >= 1 && y < 5 && x <= y);
     let mut ring = vec![[1., 1.], [5., 5.], [1., 5.], [1., 1.]];
@@ -170,24 +182,30 @@ fn slivers_reach_cell_interiors_but_exclude_terminal_grid_lines() {
         horizontal,
     );
 
-    // Even below the coverage pass's 1e-12 cutoff, the burn edge walk must
-    // retain every interior span. Rasterio selects four cells in each case.
+    // Rasterio and Burn retain four cells via interior edges. Exactcover's
+    // Mask uses area alone and drops these sub-COV_EPS slivers.
     let end = 2.25 + 2f64.powi(-44);
     let vertical = cells(|x, y| x == 2 && (1..5).contains(&y));
     for (ring, expected) in [
         (rect(1., 2.25, 5., end), horizontal),
         (rect(2.25, 1., end, 5.), vertical),
     ] {
+        let geom = ZoneGeometry::Polygon(vec![ring]);
+        assert_eq!(constant(&geom), expected.map(i32::from));
         assert_eq!(
-            constant(&ZoneGeometry::Polygon(vec![ring])),
-            expected.map(i32::from)
+            PolygonMask::from_geometry(&geom)
+                .unwrap()
+                .rasterize_all_touched(&grid())
+                .unwrap(),
+            [false; 64]
         );
     }
 }
 
 #[test]
 fn spike_inside_cells_vs_on_grid_line_and_collapsed_rings() {
-    for y in [2., 2.25] {
+    // Rasterio retains only the spike at 2.25.
+    for y in [2. - 1e-13, 2., 2. + 1e-13, 2.25] {
         let ring = vec![
             [1., 1.],
             [3., 1.],
@@ -205,7 +223,7 @@ fn spike_inside_cells_vs_on_grid_line_and_collapsed_rings() {
             constant(&ZoneGeometry::Polygon(vec![ring])),
             expected.map(i32::from)
         );
-        // Burner discards a wholly zero-area exterior before walking its edges.
+        // Exactcover contract. Burn discards a wholly zero-area exterior before walking its edges.
         let collapsed = ZoneGeometry::Polygon(vec![rect(1., y, 5., y)]);
         assert_eq!(constant(&collapsed), [0; 64]);
     }
@@ -224,5 +242,114 @@ fn lines_and_points_keep_floor_ownership() {
     assert_eq!(
         mask.rasterize_all_touched(&grid()).unwrap(),
         cells(|x, y| x == 7 && y == 0)
+    );
+}
+
+#[test]
+fn decimal_grid_aligned_rectangles() {
+    // Rasterio selects exactly the same 2x2 block at every start and origin.
+    for (ox, oy) in [(0., 0.), (0.3, 0.7), (100.1, 45.3), (-122.4, 37.7)] {
+        let affine = Affine2D::from_gdal([ox, 0.1, 0., oy, 0., -0.1]);
+        let grid = Grid::new(affine, 8, 8, GridKind::Planar).unwrap();
+        for start in 1..=5 {
+            let a = f64::from(start) * 0.1;
+            let b = f64::from(start + 2) * 0.1;
+            let geom = ZoneGeometry::Polygon(vec![rect(ox + a, oy - b, ox + b, oy - a)]);
+            let expected = cells(|x, y| {
+                (start..start + 2).contains(&x) && (start..start + 2).contains(&(7 - y))
+            });
+            let actual = constant_on(&grid, &geom);
+            assert_eq!(
+                actual,
+                expected.map(i32::from),
+                "origin ({ox}, {oy}), start {start}"
+            );
+            assert_eq!(
+                PolygonMask::from_geometry(&geom)
+                    .unwrap()
+                    .rasterize_all_touched(&grid)
+                    .unwrap(),
+                expected
+            );
+        }
+    }
+}
+
+#[test]
+fn near_grid_edges_are_symmetric() {
+    // Rasterio ignores both signs of pixel-scale roundoff, including at the ends of off-grid spans.
+    for d in [-1e-13, 0., 1e-13] {
+        for ring in [
+            rect(1., 2., 4. + d, 5.),
+            rect(1., 2.25, 4. + d, 4.75),
+            rect(1., 2. + d, 4., 5.),
+        ] {
+            check(
+                &ZoneGeometry::Polygon(vec![ring]),
+                cells(|x, y| (1..4).contains(&x) && (2..5).contains(&y)),
+            );
+        }
+        assert_eq!(
+            constant(&ZoneGeometry::Polygon(vec![rect(1., 2., 5., 2. + d)])),
+            [0; 64]
+        );
+    }
+}
+
+fn rows(mask: [&str; 8]) -> [bool; 64] {
+    std::array::from_fn(|i| mask[i / 8].as_bytes()[i % 8] == b'#')
+}
+
+#[test]
+fn rasterio_holes() {
+    let outer = rect(0., 0., 8., 8.);
+    check(
+        &ZoneGeometry::Polygon(vec![outer.clone(), rect(1.25, 1.25, 6.75, 6.75)]),
+        cells(|x, y| !(2..6).contains(&x) || !(2..6).contains(&y)),
+    );
+    // The left vertex of the diagonal hole lies on a grid corner.
+    let hole = vec![[1., 4.], [4.2, 1.1], [7.2, 4.3], [3.8, 7.2], [1., 4.]];
+    check(
+        &ZoneGeometry::Polygon(vec![outer, hole]),
+        rows([
+            "########", "########", "###..###", "##....##", "###..###", "####.###", "########",
+            "########",
+        ]),
+    );
+}
+
+#[test]
+fn rasterio_clipped_slopes() {
+    let ring = vec![[-2., 2.], [4., 10.], [10., 3.], [-2., 2.]];
+    check(
+        &ZoneGeometry::Polygon(vec![ring]),
+        rows([
+            ".######.", ".#######", "########", "########", "########", "########", "........",
+            "........",
+        ]),
+    );
+}
+
+#[test]
+fn bowtie() {
+    let ring = vec![
+        [1.25, 1.375],
+        [6.75, 6.625],
+        [1.25, 6.625],
+        [6.75, 1.375],
+        [1.25, 1.375],
+    ];
+    // Exactcover discards a zero signed-area exterior. Rasterio burns 32 cells.
+    assert_eq!(constant(&ZoneGeometry::Polygon(vec![ring])), [0; 64]);
+    // Rasterio comparison for a crossing ring with unequal lobes. Burn
+    // walks the edges even where signed coverage cancels.
+    let ring = vec![[2.2, 2.3], [5.8, 5.7], [2.2, 5.7], [5.4, 2.3], [2.2, 2.3]];
+    let expected = rows([
+        "........", "........", "..####..", "..####..", "..###...", "..####..", "........",
+        "........",
+    ]);
+    assert_eq!(
+        constant(&ZoneGeometry::Polygon(vec![ring])),
+        expected.map(i32::from)
     );
 }

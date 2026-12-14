@@ -3919,12 +3919,22 @@ impl<F: FnMut(usize, usize)> TouchedRasterizer<F> {
             // excludes corner-only contacts, but still assigns grid-aligned spans to
             // their floor cell. Leave those edges entirely to the area pass.
             for ring in polys_px.iter().flatten() {
-                for (i, &from) in ring.iter().enumerate() {
-                    let to = ring[(i + 1) % ring.len()];
-                    if (from[0] == to[0] && from[0].fract() == 0.0)
-                        || (from[1] == to[1] && from[1].fract() == 0.0)
-                    {
-                        continue;
+                for (i, mut from) in ring.iter().copied().enumerate() {
+                    let mut to = ring[(i + 1) % ring.len()];
+                    // Decimal grid transforms can move an aligned edge to either
+                    // side of a grid line. Use the area cutoff as a pixel distance
+                    // for a unit span. Also trim roundoff at perpendicular ends.
+                    if from[0] == to[0] || from[1] == to[1] {
+                        let fixed = usize::from(from[0] != to[0]);
+                        let on_grid = |v: f64| (v - v.round()).abs() <= COV_EPS;
+                        if on_grid(from[fixed]) {
+                            continue;
+                        }
+                        for v in [&mut from[1 - fixed], &mut to[1 - fixed]] {
+                            if on_grid(*v) {
+                                *v = v.round();
+                            }
+                        }
                     }
                     traverse_segment(
                         (c0..c0 + win_w, r0..r0 + win_h),
