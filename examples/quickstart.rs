@@ -34,7 +34,7 @@ fn main() {
         [500_020.0, 4_200_040.0],
         [500_000.0, 4_200_040.0],
     ]]);
-    let mask = PolygonMask::from_planar_geometry(&zone).expect("valid planar polygon");
+    let mask = PolygonMask::from_geometry(&zone).expect("valid planar polygon");
     let band: Vec<f32> = (0..16).map(|i| i as f32).collect();
     let stats =
         zonal_stats_band(&grid, &mask, &band, &StatsOptions::default(), None).expect("zonal stats");

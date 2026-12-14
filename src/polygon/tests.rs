@@ -182,7 +182,7 @@ fn from_lonlat_geometry_rejects_out_of_bounds_while_planar_accepts_utm() {
     assert!(matches!(err, Error::InvalidInput(ref m) if m.contains("WGS84")));
 
     // Planar and general `from_geometry` accept arbitrary finite coordinates without WGS84 rejection.
-    let planar = PolygonMask::from_planar_geometry(&utm_pt).unwrap();
+    let planar = PolygonMask::from_geometry(&utm_pt).unwrap();
     assert_eq!(planar.points(), [[500_000.0, 4_200_000.0]]);
     assert_eq!(PolygonMask::from_geometry(&utm_pt).unwrap(), planar);
     assert_eq!(PolygonMask::try_from(&utm_pt).unwrap(), planar);
@@ -336,13 +336,13 @@ mod geojson {
             .is_err()
         );
         // Projected coordinates without CRS are rejected by from_lonlat_geojson with helpful error,
-        // while from_geojson / from_planar_geojson / TryFrom<&Value> accept planar coordinates.
+        // while from_geojson / TryFrom<&Value> accept planar coordinates.
         let utm_json = json!({
             "type": "Point",
             "coordinates": [500_000.0, 4_200_000.0]
         });
         assert!(PolygonMask::from_lonlat_geojson(&utm_json).is_err());
-        let planar = PolygonMask::from_planar_geojson(&utm_json).unwrap();
+        let planar = PolygonMask::from_geojson(&utm_json).unwrap();
         assert_eq!(planar.points(), [[500_000.0, 4_200_000.0]]);
         assert_eq!(PolygonMask::from_geojson(&utm_json).unwrap(), planar);
         assert_eq!(PolygonMask::try_from(&utm_json).unwrap(), planar);
@@ -1054,8 +1054,8 @@ fn contains_is_exact_across_extreme_scales_and_orientations() {
             [scale, 0.0],
             [0.0, 0.0],
         ]]);
-        let m_ccw = PolygonMask::from_planar_geometry(&ccw).unwrap();
-        let m_cw = PolygonMask::from_planar_geometry(&cw).unwrap();
+        let m_ccw = PolygonMask::from_geometry(&ccw).unwrap();
+        let m_cw = PolygonMask::from_geometry(&cw).unwrap();
         assert!(m_ccw.contains(0.75 * scale, 0.5 * scale));
         assert!(m_cw.contains(0.75 * scale, 0.5 * scale));
         assert!(!m_ccw.contains(0.25 * scale, 0.5 * scale));
@@ -1069,7 +1069,7 @@ fn contains_is_exact_across_extreme_scales_and_orientations() {
         [1e308, -1e308],
         [-1e308, -1e308],
     ]]);
-    let m_huge = PolygonMask::from_planar_geometry(&huge).unwrap();
+    let m_huge = PolygonMask::from_geometry(&huge).unwrap();
     assert!(m_huge.contains(0.5e308, 0.0));
     assert!(!m_huge.contains(-0.5e308, 0.0));
     assert!(!m_huge.contains(f64::NAN, 0.0));

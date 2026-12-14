@@ -361,14 +361,6 @@ impl PolygonMask {
     /// To enforce RFC 7946 WGS84 `(lon, lat)` degree bounds (`|lon| <= 360`, `|lat| <= 90`), use
     /// [`Self::from_lonlat_geojson`].
     pub fn from_geojson(val: &serde_json::Value) -> Result<Self> {
-        Self::from_planar_geojson(val)
-    }
-
-    #[cfg(feature = "geojson")]
-    #[cfg_attr(docsrs, doc(cfg(feature = "geojson")))]
-    /// Parse a GeoJSON `Geometry`, `Feature`, or `FeatureCollection` whose coordinates are finite
-    /// planar/projected coordinates (no WGS84 lon/lat bounds check).
-    pub fn from_planar_geojson(val: &serde_json::Value) -> Result<Self> {
         Self::from_geojson_impl(val, None, CoordBounds::Planar)
     }
 
@@ -436,7 +428,7 @@ impl PolygonMask {
                 transform,
                 bounds,
                 "GeoJSON",
-                "for planar coordinates use `from_planar_geojson`, or use `from_geojson_with` to reproject",
+                "for planar coordinates use `from_geojson`, or use `from_geojson_with` to reproject",
             ),
             target: MaskTarget::Point,
         };
@@ -556,12 +548,6 @@ impl PolygonMask {
     /// To enforce WGS84 `(lon, lat)` degree bounds (`|lon| <= 360`, `|lat| <= 90`), use
     /// [`Self::from_lonlat_geometry`].
     pub fn from_geometry(geom: &ZoneGeometry) -> Result<Self> {
-        Self::from_planar_geometry(geom)
-    }
-
-    /// Build a mask from a [`ZoneGeometry`] in planar/projected coordinates (validates finiteness
-    /// and complexity caps without imposing WGS84 lon/lat bounds).
-    pub fn from_planar_geometry(geom: &ZoneGeometry) -> Result<Self> {
         Self::from_geometry_impl(geom, None, CoordBounds::Planar)
     }
 
@@ -593,7 +579,7 @@ impl PolygonMask {
             transform,
             bounds,
             "zone",
-            "for planar coordinates use `from_planar_geometry`, or use `from_geometry_with` to reproject",
+            "for planar coordinates use `from_geometry`, or use `from_geometry_with` to reproject",
         );
         for g in flat {
             match g {
@@ -860,7 +846,7 @@ impl TryFrom<&ZoneGeometry> for PolygonMask {
     type Error = Error;
 
     fn try_from(geom: &ZoneGeometry) -> Result<Self> {
-        Self::from_planar_geometry(geom)
+        Self::from_geometry(geom)
     }
 }
 
@@ -868,7 +854,7 @@ impl TryFrom<ZoneGeometry> for PolygonMask {
     type Error = Error;
 
     fn try_from(geom: ZoneGeometry) -> Result<Self> {
-        Self::from_planar_geometry(&geom)
+        Self::from_geometry(&geom)
     }
 }
 
@@ -878,7 +864,7 @@ impl TryFrom<&serde_json::Value> for PolygonMask {
     type Error = Error;
 
     fn try_from(val: &serde_json::Value) -> Result<Self> {
-        Self::from_planar_geojson(val)
+        Self::from_geojson(val)
     }
 }
 

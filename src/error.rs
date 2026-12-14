@@ -1,7 +1,7 @@
 //! Error type shared across the crate.
 
 /// Errors returned by coverage, burn, statistics, and parsing routines.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
     /// A caller-supplied argument or input document was invalid.

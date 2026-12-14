@@ -349,7 +349,7 @@ fn covered_plane(
         GridKind::Planar,
     )
     .unwrap();
-    let mask = PolygonMask::from_planar_geometry(&ZoneGeometry::MultiPolygon(polys)).unwrap();
+    let mask = PolygonMask::from_geometry(&ZoneGeometry::MultiPolygon(polys)).unwrap();
     let projected = mask.project(&grid);
     let cells = CellAreas::equal_area(&grid, cell_area_m2.sqrt()).unwrap();
     let covered = projected.integrate_area(&cells).unwrap();
@@ -821,7 +821,7 @@ fn weighted_stats_rejects_mismatched_inputs() {
 fn exact_grid_line_stats_propagates_geodesic_measurement_error() {
     // The grid is invertible, but the second endpoint has an invalid geodetic latitude.
     let line = ZoneGeometry::LineString(vec![[1.0, 0.0], [1.0, 1e305]]);
-    let pm = PolygonMask::from_planar_geometry(&line).unwrap();
+    let pm = PolygonMask::from_geometry(&line).unwrap();
     let data = vec![10.0_f32; 4];
     let grid = Grid::from_bbox([0.0, 0.0, 2.0, 1e305], 2, 2, GridKind::Geographic).unwrap();
     let err = zonal_stats(&grid, &pm, &[&data], &StatsOptions::default(), None).unwrap_err();

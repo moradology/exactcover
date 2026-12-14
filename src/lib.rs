@@ -35,7 +35,7 @@
 //! ## Cargo features
 //!
 //! * `geojson` *(default)* — GeoJSON parsing ([`PolygonMask::from_geojson`],
-//!   [`PolygonMask::from_planar_geojson`], [`PolygonMask::from_lonlat_geojson`]) and emission
+//!   [`PolygonMask::from_geojson`], [`PolygonMask::from_lonlat_geojson`]) and emission
 //!   ([`ZoneGeometry::to_geojson`], [`ZoneValue::to_json`]) via `serde_json`. Everything else
 //!   works with `default-features = false`.
 //! * `parallel` *(default)* — multi-threaded scanline fan-out for large coverage windows and
@@ -79,18 +79,19 @@ pub mod histogram;
 mod polygon;
 mod polygon_area;
 mod reducers;
+#[doc(hidden)]
 pub mod sample_grid;
 pub mod wgs84;
 mod zone;
 
 /// Low-level geometric, segment-traversal, snapping, and quantile primitives shared with
 /// downstream geospatial crates.
+#[doc(hidden)]
 pub mod support {
     pub use crate::band_stats::{quantile_linear_type7, quantile_linear_type7_f32, quantile_rank};
     pub use crate::coverage::{
-        COV_EPS, PIXEL_SET_EPS, SegmentBoundary, SmallShifts, SmallShiftsIter,
-        finite_points_bounds, point_lon_shift, ring_lon_shifts_tol, ring_signed_area,
-        snap_near_int, traverse_segment,
+        SegmentBoundary, SmallShifts, SmallShiftsIter, finite_points_bounds, point_lon_shift,
+        ring_lon_shifts_tol, ring_signed_area, snap_near_int, traverse_segment,
     };
     pub use crate::reducers::{snap_count, weighted_valid_percent_and_masked};
 }
