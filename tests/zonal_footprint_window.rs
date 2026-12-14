@@ -523,14 +523,19 @@ fn line_footprint_honours_raised_max_cells() {
     let w = Coverage::DEFAULT_MAX_CELLS + 1;
     let grid = planar(w, 1);
     let band = vec![0.0_f32; w];
-    let line = ZoneGeometry::LineString(vec![[0.0, 0.5], [w as f64, 0.5]]);
+    // Two 1-pixel segments at opposite ends give a footprint of `w` cells (> DEFAULT_MAX_CELLS)
+    // while touching only 2 covered pixels (avoiding a multi-GiB weighted sample allocation).
+    let line = ZoneGeometry::MultiLineString(vec![
+        vec![[0.0, 0.5], [1.0, 0.5]],
+        vec![[(w - 1) as f64, 0.5], [w as f64, 0.5]],
+    ]);
     let m = PolygonMask::from_geometry(&line).unwrap();
     let err = zonal_stats_band(&grid, &m, &band, &StatsOptions::default(), None).unwrap_err();
     assert!(matches!(err, Error::WindowTooLarge { .. }), "{err:?}");
     let opts = StatsOptions::default().with_max_cells(w);
     let stats = zonal_stats_band(&grid, &m, &band, &opts, None).unwrap();
     assert!(
-        matches!(stats.measure, GeomMeasure::Line { length_m } if close(length_m, w as f64, 1e-9)),
+        matches!(stats.measure, GeomMeasure::Line { length_m } if close(length_m, 2.0, 1e-9)),
         "{:?}",
         stats.measure
     );
