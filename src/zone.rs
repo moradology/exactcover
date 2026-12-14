@@ -203,42 +203,6 @@ impl ZoneFeature {
     }
 }
 
-#[cfg(test)]
-mod zone_value_tests {
-    use super::*;
-
-    #[test]
-    fn zone_value_default_and_from_conversions() {
-        assert_eq!(ZoneValue::default(), ZoneValue::Null);
-        assert_eq!(ZoneValue::from(true), ZoneValue::Bool(true));
-        assert_eq!(ZoneValue::from(-5_i32), ZoneValue::Int(-5));
-        assert_eq!(ZoneValue::from(99_i64), ZoneValue::Int(99));
-        assert_eq!(ZoneValue::from(7_u32), ZoneValue::UInt(7));
-        assert_eq!(ZoneValue::from(42_u64), ZoneValue::UInt(42));
-        assert_eq!(ZoneValue::from(1.5_f32), ZoneValue::Float(1.5));
-        assert_eq!(ZoneValue::from(2.25_f64), ZoneValue::Float(2.25));
-        assert_eq!(
-            ZoneValue::from("forest"),
-            ZoneValue::String("forest".into())
-        );
-        assert_eq!(
-            ZoneValue::from(String::from("water")),
-            ZoneValue::String("water".into())
-        );
-
-        let f = ZoneFeature::new(ZoneGeometry::Null)
-            .with_id(1)
-            .with_property("class", 3)
-            .with_property("label", "oak");
-        assert_eq!(f.id, Some(ZoneValue::Int(1)));
-        assert_eq!(f.properties.get("class"), Some(&ZoneValue::Int(3)));
-        assert_eq!(
-            f.properties.get("label"),
-            Some(&ZoneValue::String("oak".into()))
-        );
-    }
-}
-
 #[cfg(feature = "geojson")]
 #[cfg_attr(docsrs, doc(cfg(feature = "geojson")))]
 impl ZoneValue {
@@ -618,5 +582,41 @@ mod geo_types_impls {
             let gc_mask = PolygonMask::try_from(&gc).unwrap();
             assert_eq!(gc_mask.points(), [[1.0, 2.0]]);
         }
+    }
+}
+
+#[cfg(test)]
+mod zone_value_tests {
+    use super::*;
+
+    #[test]
+    fn zone_value_default_and_from_conversions() {
+        assert_eq!(ZoneValue::default(), ZoneValue::Null);
+        assert_eq!(ZoneValue::from(true), ZoneValue::Bool(true));
+        assert_eq!(ZoneValue::from(-5_i32), ZoneValue::Int(-5));
+        assert_eq!(ZoneValue::from(99_i64), ZoneValue::Int(99));
+        assert_eq!(ZoneValue::from(7_u32), ZoneValue::UInt(7));
+        assert_eq!(ZoneValue::from(42_u64), ZoneValue::UInt(42));
+        assert_eq!(ZoneValue::from(1.5_f32), ZoneValue::Float(1.5));
+        assert_eq!(ZoneValue::from(2.25_f64), ZoneValue::Float(2.25));
+        assert_eq!(
+            ZoneValue::from("forest"),
+            ZoneValue::String("forest".into())
+        );
+        assert_eq!(
+            ZoneValue::from(String::from("water")),
+            ZoneValue::String("water".into())
+        );
+
+        let f = ZoneFeature::new(ZoneGeometry::Null)
+            .with_id(1)
+            .with_property("class", 3)
+            .with_property("label", "oak");
+        assert_eq!(f.id, Some(ZoneValue::Int(1)));
+        assert_eq!(f.properties.get("class"), Some(&ZoneValue::Int(3)));
+        assert_eq!(
+            f.properties.get("label"),
+            Some(&ZoneValue::String("oak".into()))
+        );
     }
 }
