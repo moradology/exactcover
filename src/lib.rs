@@ -107,7 +107,7 @@ pub use self::burn::{
     BurnMerge, BurnMode, Burner, LabelData, Labels, ParseBurnMergeError, burn_features,
 };
 pub use self::coverage::{
-    COV_EPS, CellAreas, CellAreasView, Coverage, CoverageScratch, CoverageView, CoveredAreas,
+    COV_EPS, Cell, CellAreas, CellAreasView, Coverage, CoverageScratch, CoverageView, CoveredAreas,
     PIXEL_SET_EPS, ProjectedMask,
 };
 pub use self::error::{Error, ErrorKind, Result};

@@ -2623,6 +2623,30 @@ impl ProjectedMask {
     }
 }
 
+/// One covered cell yielded by [`Coverage::cells`] / [`CoverageView::cells`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Cell {
+    /// Grid column (window origin included).
+    pub col: usize,
+    /// Grid row (window origin included).
+    pub row: usize,
+    /// Covered fraction (strictly positive).
+    pub weight: f64,
+}
+
+fn cells_of(window: Window, values: &[f64]) -> impl Iterator<Item = Cell> + '_ {
+    let width = window.width.max(1);
+    values
+        .iter()
+        .enumerate()
+        .filter(|&(_, &weight)| weight > 0.0)
+        .map(move |(i, &weight)| Cell {
+            col: window.col0 + i % width,
+            row: window.row0 + i / width,
+            weight,
+        })
+}
+
 /// Exact per-cell coverage over a [`Window`].
 ///
 /// For polygons a value is the covered fraction of the cell, in `[0, 1]`. Lines add their
@@ -2822,6 +2846,22 @@ impl Coverage {
         }
     }
 
+    /// Iterator over covered cells (`weight > 0.0`) in row-major order, in **grid** coordinates
+    /// (window origin added back), not window-local ones.
+    ///
+    /// ```
+    /// use exactcover::{Coverage, Window};
+    /// let ring = vec![[1.5, 1.0], [2.5, 1.0], [2.5, 2.0], [1.5, 2.0]];
+    /// let cov = Coverage::rasterize_polygon(&[ring], Window::new(1, 1, 3, 2)).unwrap();
+    /// let cells: Vec<_> = cov.cells().collect();
+    /// assert_eq!(cells.len(), 2);
+    /// assert_eq!((cells[0].col, cells[0].row, cells[0].weight), (1, 1, 0.5));
+    /// assert_eq!((cells[1].col, cells[1].row, cells[1].weight), (2, 1, 0.5));
+    /// ```
+    pub fn cells(&self) -> impl Iterator<Item = Cell> + '_ {
+        cells_of(self.window, &self.values)
+    }
+
     /// Borrowed [`CoverageView`] over this coverage.
     #[inline]
     pub fn view(&self) -> CoverageView<'_> {
@@ -2952,6 +2992,13 @@ impl<'a> CoverageView<'a> {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.values.is_empty()
+    }
+
+    /// Iterator over covered cells (`weight > 0.0`) in row-major order, in **grid** coordinates
+    /// (window origin added back), not window-local ones.
+    ///
+    pub fn cells(&self) -> impl Iterator<Item = Cell> + 'a {
+        cells_of(self.window, self.values)
     }
 
     /// Iterator over row-major coverage values.

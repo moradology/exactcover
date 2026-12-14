@@ -203,6 +203,13 @@ impl StatScalar {
     }
 }
 
+impl PartialEq<f64> for StatScalar {
+    #[inline]
+    fn eq(&self, other: &f64) -> bool {
+        self.as_f64() == *other
+    }
+}
+
 impl From<f32> for StatScalar {
     #[inline]
     fn from(v: f32) -> Self {
@@ -243,6 +250,13 @@ impl StatCount {
             Self::Int(v) => v as f64,
             Self::Float(v) => v,
         }
+    }
+}
+
+impl PartialEq<f64> for StatCount {
+    #[inline]
+    fn eq(&self, other: &f64) -> bool {
+        self.as_f64() == *other
     }
 }
 
@@ -355,6 +369,26 @@ pub struct BandStats {
 }
 
 impl BandStats {
+    /// Value of the requested percentile `p` (on the `0.0..=100.0` scale), or `None` when `p`
+    /// was not requested or has no value (e.g. no valid cells).
+    ///
+    /// ```
+    /// use exactcover::{Grid, GridKind, PolygonMask, StatsOptions, ZoneGeometry, zonal_stats_band};
+    /// let grid = Grid::from_bbox([0.0, 0.0, 2.0, 2.0], 2, 2, GridKind::Planar).unwrap();
+    /// let sq = ZoneGeometry::Polygon(vec![vec![[0.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0]]]);
+    /// let mask = PolygonMask::from_geometry(&sq).unwrap();
+    /// let opts = StatsOptions::default().with_percentiles(vec![50.0]);
+    /// let st = zonal_stats_band(&grid, &mask, &[1.0_f64, 2.0, 3.0, 4.0], &opts, None).unwrap();
+    /// assert!(st.percentile(50.0).is_some());
+    /// assert_eq!(st.percentile(2.0), None);
+    /// ```
+    pub fn percentile(&self, p: f64) -> Option<f64> {
+        self.percentiles
+            .iter()
+            .find(|(q, _)| (q - p).abs() <= 1e-9)
+            .and_then(|(_, v)| v.map(StatScalar::as_f64))
+    }
+
     /// Fraction of valid pixels normalized to `[0.0, 1.0]`.
     #[inline]
     pub fn valid_fraction(&self) -> f64 {
