@@ -16,8 +16,8 @@ all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
-isoline = { version = "0.1", git = "https://github.com/moradology/isoline.git", rev = "6c6df4084968c2781e323273b786a0d9d13a57ad", default-features = false }
-pure-proj = { version = "0.1", git = "https://github.com/moradology/pure-proj.git", rev = "4497613498048ed65542d8e87c6b8580b9129b0c", default-features = false }
+isoline = { version = "0.1", default-features = false }
+pure-proj = { version = "0.1", default-features = false }
 geo-types = { version = "0.7.9", default-features = false, optional = true }
 serde_json = { version = "1", optional = true }
 thiserror = "2"

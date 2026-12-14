@@ -3,10 +3,25 @@
 use crate::coverage::{AreaModel, COV_EPS, wgs84_authalic_q};
 use crate::error::{Error, Result};
 use crate::polygon::Polygon;
-use isoline::geom::{shoelace_2x_f64, sutherland_hodgman_clip_ring};
+use isoline::clip_ring;
 use pure_proj::geodesic::WGS84_B;
 
 type Pt = [f64; 2];
+
+#[inline]
+fn shoelace_2x_f64(ring: &[Pt]) -> f64 {
+    let n = ring.len();
+    if n < 3 {
+        return 0.0;
+    }
+    let mut sum = 0.0;
+    for i in 0..n {
+        let [x0, y0] = ring[i];
+        let [x1, y1] = ring[(i + 1) % n];
+        sum += x0 * y1 - x1 * y0;
+    }
+    sum
+}
 
 #[inline]
 fn wrap_dlon(x: f64, y: f64) -> f64 {
@@ -218,8 +233,7 @@ fn visit_boundary(
     if !needed(x, y, end_x, end_y) {
         return;
     }
-    let clipped =
-        sutherland_hodgman_clip_ring(ring, x as f64, y as f64, end_x as f64, end_y as f64);
+    let clipped = clip_ring(ring, [x as f64, y as f64, end_x as f64, end_y as f64]);
     if clipped.len() < 3 {
         return;
     }
