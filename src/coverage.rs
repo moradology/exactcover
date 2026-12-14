@@ -512,6 +512,125 @@ impl AreaModel {
     }
 }
 
+/// Stack-allocated 5×5 WGS84 Jacobian area lattice for zero-allocation strip area integration
+/// on rotated geographic or caller-mapped projected grids.
+struct Lattice5x5 {
+    nx: usize,
+    ny: usize,
+    vals: [f64; 25],
+    win_w: usize,
+    win_h: usize,
+    constant: Option<f64>,
+}
+
+impl Lattice5x5 {
+    fn from_mapping(
+        p2c: &Affine2D,
+        c0: usize,
+        r0: usize,
+        win_w: usize,
+        win_h: usize,
+        crs_to_lonlat: &impl Fn(f64, f64) -> (f64, f64),
+    ) -> Self {
+        if win_w == 0 || win_h == 0 {
+            return Self {
+                nx: 1,
+                ny: 1,
+                vals: [0.0; 25],
+                win_w,
+                win_h,
+                constant: Some(0.0),
+            };
+        }
+        let nx = if win_w <= 1 { 1 } else { 5 };
+        let ny = if win_h <= 1 { 1 } else { 5 };
+        let mut vals = [0.0_f64; 25];
+        let mut min_a = f64::INFINITY;
+        let mut max_a = 0.0_f64;
+        let mut sum_a = 0.0_f64;
+        let mut valid_nodes = 0usize;
+        for iy in 0..ny {
+            let fy = if ny == 1 {
+                0.0
+            } else {
+                iy as f64 / (ny - 1) as f64
+            };
+            let row = r0 as f64 + fy * ((win_h - 1) as f64);
+            for ix in 0..nx {
+                let fx = if nx == 1 {
+                    0.0
+                } else {
+                    ix as f64 / (nx - 1) as f64
+                };
+                let col = c0 as f64 + fx * ((win_w - 1) as f64);
+                let a = wgs84_projected_pixel_area_m2(crs_to_lonlat, p2c, col, row);
+                if a > 0.0 {
+                    min_a = min_a.min(a);
+                    max_a = max_a.max(a);
+                    sum_a += a;
+                    valid_nodes += 1;
+                }
+                vals[iy * nx + ix] = a;
+            }
+        }
+        if valid_nodes == 0 {
+            return Self {
+                nx,
+                ny,
+                vals,
+                win_w,
+                win_h,
+                constant: Some(0.0),
+            };
+        }
+        let mean_a = sum_a / (valid_nodes as f64);
+        for v in &mut vals[..nx * ny] {
+            if *v <= 0.0 {
+                *v = mean_a;
+            }
+        }
+        let constant = (max_a > 0.0 && (max_a - min_a) / max_a < 1e-6).then_some(mean_a);
+        Self {
+            nx,
+            ny,
+            vals,
+            win_w,
+            win_h,
+            constant,
+        }
+    }
+
+    #[inline(always)]
+    fn area_at(&self, dx: usize, dy: usize) -> f64 {
+        if let Some(a) = self.constant {
+            return a;
+        }
+        let fx = if self.nx <= 1 || self.win_w <= 1 {
+            0.0
+        } else {
+            (dx as f64 / ((self.win_w - 1) as f64)).clamp(0.0, 1.0) * ((self.nx - 1) as f64)
+        };
+        let fy = if self.ny <= 1 || self.win_h <= 1 {
+            0.0
+        } else {
+            (dy as f64 / ((self.win_h - 1) as f64)).clamp(0.0, 1.0) * ((self.ny - 1) as f64)
+        };
+        let x0 = (fx.floor() as usize).min(self.nx.saturating_sub(1));
+        let x1 = (x0 + 1).min(self.nx.saturating_sub(1));
+        let y0 = (fy.floor() as usize).min(self.ny.saturating_sub(1));
+        let y1 = (y0 + 1).min(self.ny.saturating_sub(1));
+        let tx = fx - x0 as f64;
+        let ty = fy - y0 as f64;
+        let v00 = self.vals[y0 * self.nx + x0];
+        let v10 = self.vals[y0 * self.nx + x1];
+        let v01 = self.vals[y1 * self.nx + x0];
+        let v11 = self.vals[y1 * self.nx + x1];
+        let top = v00 + (v10 - v00) * tx;
+        let bot = v01 + (v11 - v01) * tx;
+        top + (bot - top) * ty
+    }
+}
+
 /// How a [`CellAreas`] maps pixels to the ground, which decides how
 /// [`ProjectedMask::integrate_area`] measures partly covered cells.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2358,6 +2477,7 @@ impl ProjectedMask {
             return Ok(CoverageView {
                 window,
                 values: &scratch.values,
+                areas: ViewAreas::None,
             });
         }
         let index = self.edge_index();
@@ -2367,6 +2487,7 @@ impl ProjectedMask {
             run_delta,
             t_breaks,
             active_edges,
+            ..
         } = scratch;
         let initialized = rasterize_indexed_polygons_into(
             index,
@@ -2397,6 +2518,221 @@ impl ProjectedMask {
         Ok(CoverageView {
             window,
             values: &scratch.values,
+            areas: ViewAreas::None,
+        })
+    }
+
+    /// Rasterize exact coverage and exact per-cell covered polygon ground area (m²) over `window`
+    /// into caller-owned `scratch`, returning a borrowed [`CoverageView`] backed by `scratch`,
+    /// with the [`Coverage::DEFAULT_MAX_CELLS`] cap.
+    ///
+    /// * On **planar** grids (`!grid.is_geographic()`), grid units are treated as metres of an
+    ///   equal-area plane (`|det(affine)|` per full cell), matching [`crate::zonal_stats_band`],
+    ///   with zero clipping overhead and zero extra buffer writes for polygon-only masks.
+    /// * On **geographic** grids (`grid.is_geographic()`), fully covered cells use exact WGS84
+    ///   authalic cell areas and partially covered boundary cells are clipped and integrated
+    ///   exactly on the WGS84 ellipsoid — matching [`crate::zonal_stats_band`] even on fractional
+    ///   high-latitude boundary cells.
+    ///
+    /// Once `self`'s internal spatial edge index is initialized and `scratch` is warmed up for the
+    /// window size, repeated calls across arbitrary (including out-of-order) strips or tiles
+    /// perform **zero heap allocations**. Access the covered area of each cell via
+    /// [`CoverageView::area_at`], [`CoverageView::get_area`], or [`CoverageView::area_sum`].
+    pub fn coverage_and_area_into<'a>(
+        &self,
+        window: Window,
+        scratch: &'a mut CoverageScratch,
+    ) -> Result<CoverageView<'a>> {
+        self.coverage_and_area_into_with_limit(window, Coverage::DEFAULT_MAX_CELLS, scratch)
+    }
+
+    /// [`Self::coverage_and_area_into`] with a caller-chosen cap on the window's cell count.
+    pub fn coverage_and_area_into_with_limit<'a>(
+        &self,
+        window: Window,
+        max_cells: usize,
+        scratch: &'a mut CoverageScratch,
+    ) -> Result<CoverageView<'a>> {
+        self.coverage_and_area_into_impl::<fn(f64, f64) -> (f64, f64)>(
+            window, max_cells, None, scratch,
+        )
+    }
+
+    /// [`Self::coverage_and_area_into`] for projected grids, measuring per-cell ground areas on
+    /// the WGS84 ellipsoid through `to_lonlat` (grid coordinates to `(lon, lat)` degrees).
+    pub fn coverage_and_area_into_with<'a, F>(
+        &self,
+        window: Window,
+        to_lonlat: F,
+        scratch: &'a mut CoverageScratch,
+    ) -> Result<CoverageView<'a>>
+    where
+        F: Fn(f64, f64) -> (f64, f64),
+    {
+        self.coverage_and_area_into_impl(
+            window,
+            Coverage::DEFAULT_MAX_CELLS,
+            Some(to_lonlat),
+            scratch,
+        )
+    }
+
+    fn coverage_and_area_into_impl<'a, F>(
+        &self,
+        window: Window,
+        max_cells: usize,
+        to_lonlat: Option<F>,
+        scratch: &'a mut CoverageScratch,
+    ) -> Result<CoverageView<'a>>
+    where
+        F: Fn(f64, f64) -> (f64, f64),
+    {
+        let n_px = checked_window_cells(
+            window.col0,
+            window.row0,
+            window.width,
+            window.height,
+            max_cells,
+        )?;
+        if scratch.values.len() != n_px {
+            scratch.values.resize(n_px, 0.0);
+        }
+        if n_px == 0 {
+            return Ok(CoverageView {
+                window,
+                values: &scratch.values,
+                areas: ViewAreas::PlanarConstant(0.0),
+            });
+        }
+        let index = self.edge_index();
+        let CoverageScratch {
+            values,
+            area,
+            run_delta,
+            t_breaks,
+            active_edges,
+            covered_areas,
+            row_areas,
+            clip_scratch,
+        } = scratch;
+        let initialized = rasterize_indexed_polygons_into(
+            index,
+            window.col0,
+            window.row0,
+            window.width,
+            window.height,
+            values,
+            area,
+            run_delta,
+            t_breaks,
+            active_edges,
+        );
+        if !initialized {
+            values.fill(0.0);
+        }
+
+        let has_polys = !self.polys_px.is_empty();
+        let mixed = !self.lines_px.is_empty() || !self.pts_px.is_empty();
+
+        // Compute covered polygon ground areas from polygon-only coverage BEFORE lines/points are
+        // added to `values` (matching `zonal_stats_band`).
+        let area_kind = if !has_polys {
+            AreaKind::Constant(0.0)
+        } else if to_lonlat.is_none() && !self.grid.is_geographic() {
+            let cell_area = match CellAreas::equal_area(&self.grid, 1.0)?.model {
+                AreaModel::Constant(a) => a,
+                _ => 0.0,
+            };
+            if mixed {
+                covered_areas.resize(n_px, 0.0);
+                for (dst, &c) in covered_areas.iter_mut().zip(values.iter()) {
+                    *dst = c * cell_area;
+                }
+                AreaKind::Exact
+            } else {
+                AreaKind::Constant(cell_area)
+            }
+        } else {
+            let t = self.grid.affine();
+            let has_boundary = values.iter().any(|&c| c > COV_EPS && c < 1.0);
+            if to_lonlat.is_none() && t.is_axis_aligned() {
+                let dlon = t.a.abs();
+                row_areas.clear();
+                row_areas.reserve(window.height);
+                for dy in 0..window.height {
+                    let r = window.row0 as f64 + dy as f64;
+                    let (_, y0) = t.forward(window.col0 as f64, r);
+                    let (_, y1) = t.forward(window.col0 as f64, r + 1.0);
+                    row_areas.push(wgs84_geographic_cell_area_m2(0.0, dlon, y0, y1));
+                }
+                if !mixed && !has_boundary {
+                    AreaKind::PerRow
+                } else {
+                    crate::polygon_area::covered_areas_into(
+                        |_dx, dy| row_areas[dy],
+                        &self.polys_px,
+                        values,
+                        [window.col0, window.row0],
+                        window.width,
+                        has_boundary,
+                        |x, y| t.forward(x, y),
+                        covered_areas,
+                        clip_scratch,
+                    )?;
+                    AreaKind::Exact
+                }
+            } else {
+                let map_crs = |x: f64, y: f64| match &to_lonlat {
+                    Some(f) => f(x, y),
+                    None => (x, y),
+                };
+                let lattice = Lattice5x5::from_mapping(
+                    &t,
+                    window.col0,
+                    window.row0,
+                    window.width,
+                    window.height,
+                    &map_crs,
+                );
+                crate::polygon_area::covered_areas_into(
+                    |dx, dy| lattice.area_at(dx, dy),
+                    &self.polys_px,
+                    values,
+                    [window.col0, window.row0],
+                    window.width,
+                    has_boundary,
+                    |x, y| {
+                        let (gx, gy) = t.forward(x, y);
+                        map_crs(gx, gy)
+                    },
+                    covered_areas,
+                    clip_scratch,
+                )?;
+                AreaKind::Exact
+            }
+        };
+
+        rasterize_lines_and_points_into(
+            &self.lines_px,
+            &self.pts_px,
+            has_polys,
+            Some((self.grid.width() as usize, self.grid.height() as usize)),
+            window.col0,
+            window.row0,
+            window.width,
+            window.height,
+            values,
+        );
+
+        let areas = match area_kind {
+            AreaKind::Constant(a) => ViewAreas::PlanarConstant(a),
+            AreaKind::PerRow => ViewAreas::PerRow(&scratch.row_areas),
+            AreaKind::Exact => ViewAreas::Exact(&scratch.covered_areas),
+        };
+        Ok(CoverageView {
+            window,
+            values: &scratch.values,
+            areas,
         })
     }
 
@@ -2868,15 +3204,24 @@ impl Coverage {
         CoverageView {
             window: self.window,
             values: &self.values,
+            areas: ViewAreas::None,
         }
     }
 }
 
+/// Internal tag for selecting which scratch plane backs [`CoverageView`]'s area lookup.
+enum AreaKind {
+    Constant(f64),
+    PerRow,
+    Exact,
+}
+
 /// Reusable scratch buffers for zero-allocation strip and tile coverage via
-/// [`ProjectedMask::coverage_into`] and [`ProjectedMask::coverage_into_with_limit`].
+/// [`ProjectedMask::coverage_into`], [`ProjectedMask::coverage_into_with_limit`],
+/// [`ProjectedMask::coverage_and_area_into`], and [`ProjectedMask::coverage_and_area_into_with`].
 ///
-/// Holds both the output coverage plane and the internal scanline working buffers so callers own
-/// allocation lifetime explicitly without thread-local storage.
+/// Holds both the output coverage/area planes and the internal scanline and polygon-clipping
+/// working buffers so callers own allocation lifetime explicitly without thread-local storage.
 #[derive(Debug, Clone, Default)]
 pub struct CoverageScratch {
     values: Vec<f64>,
@@ -2884,6 +3229,9 @@ pub struct CoverageScratch {
     run_delta: Vec<f64>,
     t_breaks: Vec<f64>,
     active_edges: Vec<u32>,
+    covered_areas: Vec<f64>,
+    row_areas: Vec<f64>,
+    clip_scratch: crate::polygon_area::AreaClipScratch,
 }
 
 impl CoverageScratch {
@@ -2896,6 +3244,9 @@ impl CoverageScratch {
             run_delta: Vec::new(),
             t_breaks: Vec::new(),
             active_edges: Vec::new(),
+            covered_areas: Vec::new(),
+            row_areas: Vec::new(),
+            clip_scratch: crate::polygon_area::AreaClipScratch::new(),
         }
     }
 
@@ -2907,6 +3258,9 @@ impl CoverageScratch {
             run_delta: Vec::with_capacity(cells.saturating_add(cells / 16).max(cells)),
             t_breaks: Vec::with_capacity(64),
             active_edges: Vec::with_capacity(256),
+            covered_areas: Vec::new(),
+            row_areas: Vec::new(),
+            clip_scratch: crate::polygon_area::AreaClipScratch::new(),
         }
     }
 
@@ -2921,6 +3275,9 @@ impl CoverageScratch {
             run_delta: Vec::with_capacity(delta_cells),
             t_breaks: Vec::with_capacity(64),
             active_edges: Vec::with_capacity(256),
+            covered_areas: Vec::new(),
+            row_areas: Vec::new(),
+            clip_scratch: crate::polygon_area::AreaClipScratch::new(),
         }
     }
 
@@ -2938,6 +3295,9 @@ impl CoverageScratch {
         self.run_delta.clear();
         self.t_breaks.clear();
         self.active_edges.clear();
+        self.covered_areas.clear();
+        self.row_areas.clear();
+        self.clip_scratch.clear();
     }
 
     /// Clear and shrink retained capacities down toward `min_cells` (passing `0` frees excess
@@ -2949,6 +3309,9 @@ impl CoverageScratch {
         self.run_delta.shrink_to(min_cells);
         self.t_breaks.shrink_to(min_cells.min(64));
         self.active_edges.shrink_to(min_cells.min(256));
+        self.covered_areas.shrink_to(min_cells);
+        self.row_areas.shrink_to(min_cells.min(256));
+        self.clip_scratch.shrink_to(min_cells.min(256));
     }
 
     /// Shrink all retained buffers as close as possible to their current lengths.
@@ -2958,15 +3321,33 @@ impl CoverageScratch {
         self.run_delta.shrink_to_fit();
         self.t_breaks.shrink_to_fit();
         self.active_edges.shrink_to_fit();
+        self.covered_areas.shrink_to_fit();
+        self.row_areas.shrink_to_fit();
+        self.clip_scratch.shrink_to_fit();
     }
 }
 
-/// Borrowed view of exact per-cell coverage over a [`Window`], returned by
-/// [`ProjectedMask::coverage_into`] and [`Coverage::view`].
+/// Optional per-cell covered polygon ground area representation held by [`CoverageView`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ViewAreas<'a> {
+    /// Areas were not computed (`coverage_into`, `Coverage::view`).
+    None,
+    /// Constant full-cell area (m²): covered area is `coverage * cell_area`.
+    PlanarConstant(f64),
+    /// Per-row full-cell area (m²) for axis-aligned geographic windows with no partial cells.
+    PerRow(&'a [f64]),
+    /// Exact per-cell covered polygon ground area (m²), row-major `width * height` long.
+    Exact(&'a [f64]),
+}
+
+/// Borrowed view of exact per-cell coverage (and optionally exact covered polygon ground area)
+/// over a [`Window`], returned by [`ProjectedMask::coverage_into`],
+/// [`ProjectedMask::coverage_and_area_into`], and [`Coverage::view`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CoverageView<'a> {
     window: Window,
     values: &'a [f64],
+    areas: ViewAreas<'a>,
 }
 
 impl<'a> CoverageView<'a> {
@@ -3045,6 +3426,77 @@ impl<'a> CoverageView<'a> {
     #[inline]
     pub fn sum(&self) -> f64 {
         self.values.iter().sum()
+    }
+
+    /// `true` when covered polygon ground areas were computed (via
+    /// [`ProjectedMask::coverage_and_area_into`] or its variants).
+    #[inline]
+    pub fn has_areas(&self) -> bool {
+        !matches!(self.areas, ViewAreas::None)
+    }
+
+    /// Covered polygon ground area (m²) at window-local `(local_col, local_row)`, or `None` when
+    /// areas were not computed (e.g. from [`ProjectedMask::coverage_into`] or [`Coverage::view`]).
+    ///
+    /// Indices are 0-indexed from `window.col0, window.row0`, in `(col, row)` order — NOT
+    /// `(row, col)`.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `(local_col, local_row)` is outside the window.
+    #[inline]
+    pub fn area_at(&self, local_col: usize, local_row: usize) -> Option<f64> {
+        assert!(
+            local_col < self.window.width,
+            "column {local_col} outside coverage window"
+        );
+        assert!(
+            local_row < self.window.height,
+            "row {local_row} outside coverage window"
+        );
+        let idx = local_row * self.window.width + local_col;
+        match self.areas {
+            ViewAreas::None => None,
+            ViewAreas::PlanarConstant(cell_area) => Some(self.values[idx] * cell_area),
+            ViewAreas::PerRow(rows) => Some(self.values[idx] * rows[local_row]),
+            ViewAreas::Exact(areas) => Some(areas[idx]),
+        }
+    }
+
+    /// Covered polygon ground area (m²) at window-local `(local_col, local_row)`, or `None` when
+    /// out of bounds or when areas were not computed.
+    ///
+    /// Indices are 0-indexed from `window.col0, window.row0`, in `(col, row)` order — NOT
+    /// `(row, col)`.
+    #[inline]
+    pub fn get_area(&self, local_col: usize, local_row: usize) -> Option<f64> {
+        if local_col < self.window.width && local_row < self.window.height {
+            self.area_at(local_col, local_row)
+        } else {
+            None
+        }
+    }
+
+    /// Total covered polygon ground area (m²) over the window, or `None` when areas were not
+    /// computed.
+    #[inline]
+    pub fn area_sum(&self) -> Option<f64> {
+        match self.areas {
+            ViewAreas::None => None,
+            ViewAreas::PlanarConstant(cell_area) => {
+                Some(self.values.iter().sum::<f64>() * cell_area)
+            }
+            ViewAreas::PerRow(rows) => {
+                let w = self.window.width;
+                let mut total = 0.0;
+                for (dy, &row_area) in rows.iter().enumerate() {
+                    let row_sum: f64 = self.values[dy * w..(dy + 1) * w].iter().sum();
+                    total += row_sum * row_area;
+                }
+                Some(total)
+            }
+            ViewAreas::Exact(areas) => Some(areas.iter().sum()),
+        }
     }
 
     /// Clone the borrowed values into an owned [`Coverage`].
