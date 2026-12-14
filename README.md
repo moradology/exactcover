@@ -11,9 +11,62 @@ for `wasm32-unknown-unknown`.
 
 Extracted from [cogzilla](https://github.com/moradology/cogzilla).
 
-> **Status:** pre-release. exactcover depends on `pure-proj` (WGS84 geodesy)
-> and `isoline` (ring clipping), which will be published to crates.io before
-> exactcover's first release.
+## Example
+
+Exact sub-pixel coverage, folded over grid coordinates with `cov.cells()`
+(only cells with non-zero coverage are yielded):
+
+```rust
+use exactcover::{Coverage, Window};
+
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+// A 2 x 2 pixel rectangle offset by half a pixel in x.
+let ring = vec![[0.5, 1.0], [2.5, 1.0], [2.5, 3.0], [0.5, 3.0], [0.5, 1.0]];
+let cov = Coverage::rasterize_polygon(&[ring], Window::new(0, 0, 4, 4))?;
+assert_eq!(cov.at(0, 1), 0.5);
+assert_eq!(cov.at(1, 1), 1.0);
+
+// Fold covered cells in grid coordinates: area-weighted centroid.
+let (mut w, mut cx, mut cy) = (0.0, 0.0, 0.0);
+for cell in cov.cells() {
+    w += cell.weight;
+    cx += cell.weight * (cell.col as f64 + 0.5);
+    cy += cell.weight * (cell.row as f64 + 0.5);
+}
+assert!((w - 4.0).abs() < 1e-12);
+assert!((cx / w - 1.5).abs() < 1e-12 && (cy / w - 2.0).abs() < 1e-12);
+# Ok(())
+# }
+```
+
+WGS84 ellipsoidal area-weighted zonal statistics. On a `Geographic` grid, each
+cell is weighted by its coverage fraction times its ellipsoidal ground area by
+default, so high-latitude cells count for less than equatorial ones. These
+reductions are verified differentially against `exactextract` (see
+[Correctness](#correctness)). `from_geojson` accepts a `Geometry`, a `Feature`,
+or a `FeatureCollection`; a `FeatureCollection` is merged into a single zone.
+
+```rust
+use exactcover::{Grid, GridKind, PolygonMask};
+
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+// 1-degree cells covering lon 0..4, lat 60..64.
+let grid = Grid::from_bbox([0.0, 60.0, 4.0, 64.0], 4, 4, GridKind::Geographic)?;
+let band: Vec<f32> = (0..16).map(|i| i as f32).collect();
+
+let zone = PolygonMask::from_lonlat_geojson(&serde_json::json!({
+    "type": "Polygon",
+    "coordinates": [[[0.5, 60.5], [2.5, 60.5], [2.5, 62.5], [0.5, 62.5], [0.5, 60.5]]]
+}))?;
+let stats = zone.zonal_stats(&grid, &band)?;
+println!("area-weighted mean = {:?}, p98 = {:?}", stats.mean, stats.percentile(98.0));
+assert!(stats.mean.is_some());
+# Ok(())
+# }
+```
+
+> **Status:** pre-release. See [RELEASING.md](RELEASING.md) for release
+> verification and publishing.
 
 ## What it does
 
@@ -32,30 +85,6 @@ Extracted from [cogzilla](https://github.com/moradology/cogzilla).
   `numpy.histogram` binning.
 - **Burning** (`Burner`): constant, class-ID, instance-ID, and fractional-coverage
   modes with `last`/`first`/`min`/`max` overlap rules.
-
-## Example
-
-```rust
-use exactcover::{
-    Coverage, Grid, GridKind, PolygonMask, StatsOptions, Window, zonal_stats_band,
-};
-
-let ring = vec![[0.5, 1.0], [2.5, 1.0], [2.5, 3.0], [0.5, 3.0], [0.5, 1.0]];
-let cov = Coverage::rasterize_polygon(&[ring], Window::new(0, 0, 4, 4)).unwrap();
-assert_eq!(cov.at(0, 1), 0.5);
-assert_eq!(cov.at(1, 1), 1.0);
-assert!((cov.sum() - 4.0).abs() < 1e-12);
-
-let mask = PolygonMask::from_geojson(&serde_json::json!({
-    "type": "Polygon",
-    "coordinates": [[[0.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0], [0.0, 0.0]]]
-}))
-.unwrap();
-let grid = Grid::from_bbox([0.0, 0.0, 4.0, 4.0], 4, 4, GridKind::Planar).unwrap();
-let band: Vec<f32> = (0..16).map(|i| i as f32).collect();
-let stats = zonal_stats_band(&grid, &mask, &band, &StatsOptions::default(), None).unwrap();
-assert_eq!(stats.count.as_f64(), 4.0);
-```
 
 ### Bring your own CRS
 
