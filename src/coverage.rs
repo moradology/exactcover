@@ -3865,8 +3865,8 @@ pub(crate) enum TouchedPolicy {
     /// `PolygonMask::rasterize_all_touched` semantics: positive exact coverage for polygons
     /// and `1e-9` edge-clamped point acceptance.
     Mask,
-    /// `burn` discrete `all_touched` semantics: positive exact coverage + ring-edge DDA for
-    /// polygons and strict `[0, width) × [0, height)` point acceptance.
+    /// Discrete burns also include ring edges crossing cell interiors and use strict
+    /// `[0, width) × [0, height)` point acceptance.
     Burn,
 }
 
@@ -3915,12 +3915,24 @@ impl<F: FnMut(usize, usize)> TouchedRasterizer<F> {
             },
         );
         if matches!(self.policy, TouchedPolicy::Burn) {
-            for poly in polys_px {
-                for ring in poly {
-                    let n = ring.len();
-                    for i in 0..n {
-                        self.segment(ring[i], ring[(i + 1) % n]);
+            // Keep slivers below COV_EPS and spikes that enter a cell. PositiveLength
+            // excludes corner-only contacts, but still assigns grid-aligned spans to
+            // their floor cell. Leave those edges entirely to the area pass.
+            for ring in polys_px.iter().flatten() {
+                for (i, &from) in ring.iter().enumerate() {
+                    let to = ring[(i + 1) % ring.len()];
+                    if (from[0] == to[0] && from[0].fract() == 0.0)
+                        || (from[1] == to[1] && from[1].fract() == 0.0)
+                    {
+                        continue;
                     }
+                    traverse_segment(
+                        (c0..c0 + win_w, r0..r0 + win_h),
+                        from,
+                        to,
+                        SegmentBoundary::PositiveLength,
+                        |col, row, _, _| emit(col, row),
+                    );
                 }
             }
         }
