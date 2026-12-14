@@ -1038,3 +1038,40 @@ fn empty_polygons_are_not_retained() {
     let mask = PolygonMask::from_geometry(&multi).unwrap();
     assert!(mask.polygons().is_empty());
 }
+
+#[test]
+fn contains_is_exact_across_extreme_scales_and_orientations() {
+    for scale in [1e-300_f64, 1e-200, 1.0, 1e200, 1e308] {
+        let ccw = ZoneGeometry::Polygon(vec![vec![
+            [0.0, 0.0],
+            [scale, 0.0],
+            [scale, scale],
+            [0.0, 0.0],
+        ]]);
+        let cw = ZoneGeometry::Polygon(vec![vec![
+            [0.0, 0.0],
+            [scale, scale],
+            [scale, 0.0],
+            [0.0, 0.0],
+        ]]);
+        let m_ccw = PolygonMask::from_planar_geometry(&ccw).unwrap();
+        let m_cw = PolygonMask::from_planar_geometry(&cw).unwrap();
+        assert!(m_ccw.contains(0.75 * scale, 0.5 * scale));
+        assert!(m_cw.contains(0.75 * scale, 0.5 * scale));
+        assert!(!m_ccw.contains(0.25 * scale, 0.5 * scale));
+        assert!(!m_cw.contains(0.25 * scale, 0.5 * scale));
+    }
+
+    // Span overflow across [-1e308, 1e308]
+    let huge = ZoneGeometry::Polygon(vec![vec![
+        [-1e308, -1e308],
+        [1e308, 1e308],
+        [1e308, -1e308],
+        [-1e308, -1e308],
+    ]]);
+    let m_huge = PolygonMask::from_planar_geometry(&huge).unwrap();
+    assert!(m_huge.contains(0.5e308, 0.0));
+    assert!(!m_huge.contains(-0.5e308, 0.0));
+    assert!(!m_huge.contains(f64::NAN, 0.0));
+    assert!(!m_huge.contains(0.0, f64::INFINITY));
+}

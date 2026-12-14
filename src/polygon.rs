@@ -659,9 +659,7 @@ impl PolygonMask {
         }
         let mut j = n - 1;
         for i in 0..n {
-            let [xi, yi] = ring[i];
-            let [xj, yj] = ring[j];
-            if ((yi > y) != (yj > y)) && (x < (xj - xi) * (y - yi) / (yj - yi) + xi) {
+            if edge_crosses_right(ring[i], ring[j], x, y) {
                 inside = !inside;
             }
             j = i;
@@ -692,6 +690,9 @@ impl PolygonMask {
     /// Whether `(lon, lat)` lies inside any polygon (inside its outer ring and outside its holes).
     #[inline]
     pub fn contains(&self, lon: f64, lat: f64) -> bool {
+        if !lon.is_finite() || !lat.is_finite() {
+            return false;
+        }
         let Some(b) = self.bbox else {
             return false;
         };
@@ -704,6 +705,155 @@ impl PolygonMask {
                 && !poly[1..].iter().any(|h| Self::ring_contains(h, lon, lat))
         })
     }
+}
+
+/// Knuth's error-free `TwoSum` for `a - b`: returns `(s, e)` with `s + e == a - b` exactly.
+#[inline(always)]
+fn two_diff(a: f64, b: f64) -> (f64, f64) {
+    let s = a - b;
+    let bb = s - a;
+    let e = (a - (s - bb)) - (b + bb);
+    (s, e)
+}
+
+/// Error-free `TwoProd`: returns `(p, e)` with `p + e == a * b` exactly.
+#[inline(always)]
+fn two_prod(a: f64, b: f64) -> (f64, f64) {
+    let p = a * b;
+    let e = a.mul_add(b, -p);
+    (p, e)
+}
+
+/// Exact power-of-two scaling pair `(s1, s2)` such that `|v * s1 * s2| ∈ [0.5, 4.0)` for any
+/// finite non-zero `v`, lifting subnormals before exponent extraction without rounding.
+#[inline(always)]
+fn pow2_scale(v: f64) -> (f64, f64) {
+    const SUBNORMAL_LIFT: f64 = 18_014_398_509_481_984.0; // 2^54
+    let (s1, norm) = if v.abs() < f64::MIN_POSITIVE {
+        (SUBNORMAL_LIFT, v * SUBNORMAL_LIFT)
+    } else {
+        (1.0, v)
+    };
+    let exp = ((norm.to_bits() >> 52) & 0x7ff) as i32 - 1023;
+    let shift = (-exp).clamp(-1022, 1022);
+    let s2 = f64::from_bits(((shift + 1023) as u64) << 52);
+    (s1, s2)
+}
+
+/// Exact sign (`< 0.0`) of `(a.0 + a.1) * (b.0 + b.1) - (c.0 + c.1) * (d.0 + d.1)` via a Shewchuk
+/// non-overlapping expansion (at most 16 terms, stack-only, zero heap allocation).
+#[cold]
+fn exact_cross_lt_zero(a: (f64, f64), b: (f64, f64), c: (f64, f64), d: (f64, f64)) -> bool {
+    let mut exp = [0.0_f64; 16];
+    let mut len = 0usize;
+    let mut grow = |mut q: f64| {
+        if q == 0.0 {
+            return;
+        }
+        let mut out = 0usize;
+        for i in 0..len {
+            let e = exp[i];
+            let s = q + e;
+            let bv = s - q;
+            let err = (q - (s - bv)) + (e - bv);
+            if err != 0.0 {
+                exp[out] = err;
+                out += 1;
+            }
+            q = s;
+        }
+        if q != 0.0 {
+            exp[out] = q;
+            out += 1;
+        }
+        len = out;
+    };
+    for (u, v) in [
+        (a.0, b.0),
+        (a.0, b.1),
+        (a.1, b.0),
+        (a.1, b.1),
+        (-c.0, d.0),
+        (-c.0, d.1),
+        (-c.1, d.0),
+        (-c.1, d.1),
+    ] {
+        if u != 0.0 && v != 0.0 {
+            let (p, e) = two_prod(u, v);
+            grow(e);
+            grow(p);
+        }
+    }
+    len > 0 && exp[len - 1] < 0.0
+}
+
+/// Exact, orientation-invariant, overflow- and underflow-free ray-crossing predicate: returns
+/// `true` iff the horizontal ray from `(x, y)` to `(+inf, y)` crosses the half-open edge `(a, b)`
+/// strictly to the right of `x`.
+#[inline]
+fn edge_crosses_right(a: [f64; 2], b: [f64; 2], mut x: f64, mut y: f64) -> bool {
+    if (a[1] > y) == (b[1] > y) {
+        return false;
+    }
+    // Canonicalize endpoints so `y0 <= y < y1`, guaranteeing exact CCW/CW symmetry.
+    let (mut x0, mut y0, mut x1, mut y1) = if a[1] <= y {
+        (a[0], a[1], b[0], b[1])
+    } else {
+        (b[0], b[1], a[0], a[1])
+    };
+    let x_lo = x0.min(x1);
+    let x_hi = x0.max(x1);
+    if x < x_lo {
+        return true;
+    }
+    if x >= x_hi {
+        return false;
+    }
+    // Now `x_lo <= x < x_hi` and `y0 <= y < y1` with `x0 != x1`.
+    // Halve an axis by an exact power of two if its span overflows `f64::MAX`.
+    if !(x_hi - x_lo).is_finite() {
+        x *= 0.5;
+        x0 *= 0.5;
+        x1 *= 0.5;
+    }
+    if !(y1 - y0).is_finite() {
+        y *= 0.5;
+        y0 *= 0.5;
+        y1 *= 0.5;
+    }
+    let (ax, ax_e) = two_diff(x, x0);
+    let (cx, cx_e) = two_diff(x1, x0);
+    let (dy, dy_e) = two_diff(y, y0);
+    let (by, by_e) = two_diff(y1, y0);
+
+    let (sx1, sx2) = pow2_scale(cx);
+    let (sy1, sy2) = pow2_scale(by);
+    let mut a0 = ax * sx1 * sx2;
+    let mut a1 = ax_e * sx1 * sx2;
+    let c0 = cx * sx1 * sx2;
+    let c1 = cx_e * sx1 * sx2;
+    let mut d0 = dy * sy1 * sy2;
+    let mut d1 = dy_e * sy1 * sy2;
+    let b0 = by * sy1 * sy2;
+    let b1 = by_e * sy1 * sy2;
+
+    // Lift `(a, d)` together if both are tiny so neither product underflows to subnormals.
+    const LIFT_THRESH: f64 = 3.872_591_914_849_318e-121; // 2^-400
+    const LIFT_SCALE: f64 = 1.340_780_792_994_259_7e154; // 2^512
+    if a0.abs().max(d0.abs()) < LIFT_THRESH && (a0 != 0.0 || d0 != 0.0) {
+        a0 *= LIFT_SCALE;
+        a1 *= LIFT_SCALE;
+        d0 *= LIFT_SCALE;
+        d1 *= LIFT_SCALE;
+    }
+
+    let lhs = a0 * b0;
+    let rhs = c0 * d0;
+    let diff = lhs - rhs;
+    if diff.abs() > 16.0 * f64::EPSILON * (lhs.abs() + rhs.abs() + 1.0) {
+        return diff < 0.0;
+    }
+    exact_cross_lt_zero((a0, a1), (b0, b1), (c0, c1), (d0, d1))
 }
 
 impl TryFrom<&ZoneGeometry> for PolygonMask {
