@@ -9,7 +9,7 @@ description = "Exact analytical (exactextract-style) sub-pixel polygon coverage,
 readme = "README.md"
 keywords = ["zonal-stats", "gis", "raster", "exactextract", "rasterize"]
 categories = ["science::geo", "algorithms", "mathematics", "wasm"]
-include = ["/src/**/*.rs", "/examples/**/*.rs", "/Cargo.toml", "/README.md", "/LICENSE"]
+include = ["/src/**/*.rs", "/examples/**/*.rs", "/Cargo.toml", "/README.md", "/LICENSE", "/NOTICE"]
 
 [package.metadata.docs.rs]
 all-features = true
