@@ -848,58 +848,9 @@ fn rasterize_discrete(
 ) {
     if !projected.polys_px.is_empty() && !all_touched {
         // Center-point even-odd scanline fill per polygon across [outer, hole1, ...].
-        let RasterWindow {
-            c0,
-            r0,
-            win_w,
-            win_h,
-            ..
-        } = window;
-        let mut xs = Vec::new();
+        let mut scratch = CenterFillScratch::default();
         for poly in &projected.polys_px {
-            let mut p_min_r = f64::INFINITY;
-            let mut p_max_r = f64::NEG_INFINITY;
-            if let Some(outer) = poly.first() {
-                for &[_, py] in outer {
-                    p_min_r = p_min_r.min(py);
-                    p_max_r = p_max_r.max(py);
-                }
-            }
-            if !p_min_r.is_finite() {
-                continue;
-            }
-            let row_start = (p_min_r.floor() as isize).max(r0 as isize) as usize;
-            let row_end = ((p_max_r.ceil() as isize).min((r0 + win_h) as isize)).max(0) as usize;
-            for row in row_start..row_end {
-                let y = row as f64 + 0.5;
-                xs.clear();
-                for ring in poly {
-                    let n = ring.len();
-                    if n < 3 {
-                        continue;
-                    }
-                    for i in 0..n {
-                        let [x0, y0] = ring[i];
-                        let [x1, y1] = ring[(i + 1) % n];
-                        if (y0 <= y && y1 > y) || (y1 <= y && y0 > y) {
-                            xs.push(edge_x_at_y(x0, y0, x1, y1, y));
-                        }
-                    }
-                }
-                if xs.len() < 2 {
-                    continue;
-                }
-                xs.sort_unstable_by(f64::total_cmp);
-                for &[x_lo, x_hi] in xs.as_chunks::<2>().0 {
-                    // Pixel center c + 0.5 in [x_lo, x_hi) => c >= ceil(x_lo - 0.5), c < ceil(x_hi - 0.5).
-                    let cs = ((x_lo - 0.5).ceil() as isize).max(c0 as isize) as usize;
-                    let ce =
-                        (((x_hi - 0.5).ceil() as isize).min((c0 + win_w) as isize)).max(0) as usize;
-                    for col in cs..ce {
-                        emit(col, row);
-                    }
-                }
-            }
+            fill_polygon_center(poly, window, &mut scratch, emit);
         }
     }
 
@@ -912,6 +863,103 @@ fn rasterize_discrete(
     }
     for &pt in &projected.pts_px {
         rast.point(pt);
+    }
+}
+
+/// Reusable buffers for [`fill_polygon_center`].
+#[derive(Default)]
+struct CenterFillScratch {
+    /// Non-horizontal edges as `(y_lo, y_hi, [x0, y0, x1, y1])`,
+    /// sorted by `y_lo`; an edge is crossed by scanline `y` iff `y_lo <= y < y_hi`.
+    edges: Vec<(f64, f64, [f64; 4])>,
+    /// Indices into `edges` of edges intersecting the current scanline.
+    active: Vec<usize>,
+    xs: Vec<f64>,
+}
+
+/// Center-point even-odd scanline fill of one polygon (`[outer, hole1, ...]`) using an
+/// active-edge sweep: edges are sorted by lower y once, then inserted/retired as rows advance,
+/// so cost is `O(edges log edges + rows * active)` instead of `O(rows * edges)`.
+///
+/// The per-row crossing set is identical to the brute-force "test every edge" rule
+/// (`y_lo <= y < y_hi`, exact comparisons) and crossings are sorted with `total_cmp`, so output
+/// is bit-for-bit the same as the all-edges scan.
+fn fill_polygon_center(
+    poly: &[Vec<[f64; 2]>],
+    window: RasterWindow,
+    scratch: &mut CenterFillScratch,
+    emit: &mut impl FnMut(usize, usize),
+) {
+    let RasterWindow {
+        c0,
+        r0,
+        win_w,
+        win_h,
+        ..
+    } = window;
+    let mut p_min_r = f64::INFINITY;
+    let mut p_max_r = f64::NEG_INFINITY;
+    if let Some(outer) = poly.first() {
+        for &[_, py] in outer {
+            p_min_r = p_min_r.min(py);
+            p_max_r = p_max_r.max(py);
+        }
+    }
+    if !p_min_r.is_finite() {
+        return;
+    }
+    let row_start = (p_min_r.floor() as isize).max(r0 as isize) as usize;
+    let row_end = ((p_max_r.ceil() as isize).min((r0 + win_h) as isize)).max(0) as usize;
+    if row_start >= row_end {
+        return;
+    }
+
+    let CenterFillScratch { edges, active, xs } = scratch;
+    edges.clear();
+    active.clear();
+    for ring in poly {
+        let n = ring.len();
+        if n < 3 {
+            continue;
+        }
+        for i in 0..n {
+            let [x0, y0] = ring[i];
+            let [x1, y1] = ring[(i + 1) % n];
+            // Same predicate as `(y0 <= y && y1 > y) || (y1 <= y && y0 > y)` <=> `lo <= y < hi`
+            // (false for NaN endpoints and horizontal edges).
+            let (lo, hi) = if y0 < y1 { (y0, y1) } else { (y1, y0) };
+            if lo < hi {
+                edges.push((lo, hi, [x0, y0, x1, y1]));
+            }
+        }
+    }
+    edges.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+
+    let mut next = 0;
+    for row in row_start..row_end {
+        let y = row as f64 + 0.5;
+        while next < edges.len() && edges[next].0 <= y {
+            active.push(next);
+            next += 1;
+        }
+        active.retain(|&k| edges[k].1 > y);
+        if active.len() < 2 {
+            continue;
+        }
+        xs.clear();
+        xs.extend(active.iter().map(|&k| {
+            let [x0, y0, x1, y1] = edges[k].2;
+            edge_x_at_y(x0, y0, x1, y1, y)
+        }));
+        xs.sort_unstable_by(f64::total_cmp);
+        for &[x_lo, x_hi] in xs.as_chunks::<2>().0 {
+            // Pixel center c + 0.5 in [x_lo, x_hi) => c >= ceil(x_lo - 0.5), c < ceil(x_hi - 0.5).
+            let cs = ((x_lo - 0.5).ceil() as isize).max(c0 as isize) as usize;
+            let ce = (((x_hi - 0.5).ceil() as isize).min((c0 + win_w) as isize)).max(0) as usize;
+            for col in cs..ce {
+                emit(col, row);
+            }
+        }
     }
 }
 
