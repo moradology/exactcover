@@ -79,6 +79,29 @@ impl Grid {
         self.inverse
     }
 
+    /// Bounding box `[min_x, min_y, max_x, max_y]` of the grid in its coordinates: the exact
+    /// min/max over the four transformed corners, so rotated or sheared affines are handled.
+    ///
+    /// ```
+    /// use exactcover::{Grid, GridKind};
+    /// let grid = Grid::from_bbox([0.0, 10.0, 4.0, 14.0], 8, 8, GridKind::Planar).unwrap();
+    /// assert_eq!(grid.bbox(), [0.0, 10.0, 4.0, 14.0]);
+    /// ```
+    pub fn bbox(&self) -> [f64; 4] {
+        let (w, h) = (f64::from(self.width), f64::from(self.height));
+        let mut b = [
+            f64::INFINITY,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+        ];
+        for (c, r) in [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)] {
+            let (x, y) = self.affine.forward(c, r);
+            b = [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)];
+        }
+        b
+    }
+
     /// Width in pixels (at least 1).
     #[inline]
     pub fn width(&self) -> u32 {

@@ -188,6 +188,33 @@ pub enum LabelData {
     },
 }
 
+impl LabelData {
+    /// Take the `i32` labels, or give `self` back for another variant.
+    pub fn into_i32(self) -> std::result::Result<Vec<i32>, Self> {
+        match self {
+            Self::I32(v) => Ok(v),
+            other => Err(other),
+        }
+    }
+
+    /// Take the `u32` instance ids, or give `self` back for another variant.
+    pub fn into_u32(self) -> std::result::Result<Vec<u32>, Self> {
+        match self {
+            Self::U32(v) => Ok(v),
+            other => Err(other),
+        }
+    }
+
+    /// Take the plane-major fractions and class count `(data, classes)`, or give `self` back
+    /// for another variant.
+    pub fn into_fractions(self) -> std::result::Result<(Vec<f32>, usize), Self> {
+        match self {
+            Self::Fractions { data, classes } => Ok((data, classes)),
+            other => Err(other),
+        }
+    }
+}
+
 /// Compact 1-bit-per-pixel occupied bitset so `BurnMerge::First` (and `MaxClassId`/`MinClassId`)
 /// distinguish "burned with value == background" from "never burned".
 struct OccupiedBits {

@@ -550,6 +550,62 @@ impl From<Vec<u16>> for BandData<'static> {
     }
 }
 
+impl<'a> From<&'a Vec<f32>> for BandData<'a> {
+    #[inline]
+    fn from(data: &'a Vec<f32>) -> Self {
+        Self::from(data.as_slice())
+    }
+}
+
+impl<'a, const N: usize> From<&'a [f32; N]> for BandData<'a> {
+    #[inline]
+    fn from(data: &'a [f32; N]) -> Self {
+        Self::from(data.as_slice())
+    }
+}
+
+impl<'a> From<&'a Vec<f64>> for BandData<'a> {
+    #[inline]
+    fn from(data: &'a Vec<f64>) -> Self {
+        Self::from(data.as_slice())
+    }
+}
+
+impl<'a, const N: usize> From<&'a [f64; N]> for BandData<'a> {
+    #[inline]
+    fn from(data: &'a [f64; N]) -> Self {
+        Self::from(data.as_slice())
+    }
+}
+
+impl<'a> From<&'a Vec<u8>> for BandData<'a> {
+    #[inline]
+    fn from(data: &'a Vec<u8>) -> Self {
+        Self::from(data.as_slice())
+    }
+}
+
+impl<'a, const N: usize> From<&'a [u8; N]> for BandData<'a> {
+    #[inline]
+    fn from(data: &'a [u8; N]) -> Self {
+        Self::from(data.as_slice())
+    }
+}
+
+impl<'a> From<&'a Vec<u16>> for BandData<'a> {
+    #[inline]
+    fn from(data: &'a Vec<u16>) -> Self {
+        Self::from(data.as_slice())
+    }
+}
+
+impl<'a, const N: usize> From<&'a [u16; N]> for BandData<'a> {
+    #[inline]
+    fn from(data: &'a [u16; N]) -> Self {
+        Self::from(data.as_slice())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

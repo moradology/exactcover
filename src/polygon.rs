@@ -300,6 +300,34 @@ impl PolygonMask {
     /// Cap on `GeometryCollection` nesting depth.
     pub const MAX_COLLECTION_DEPTH: usize = MAX_GEOM_COLLECTION_DEPTH;
 
+    /// Exact zonal statistics of one `band` (row-major, covering all of `grid`) inside this mask
+    /// with default [`StatsOptions`](crate::StatsOptions) and no CRS mapping. Shorthand for
+    /// [`zonal_band_stats`](crate::zonal_band_stats).
+    ///
+    /// ```
+    /// use exactcover::{Grid, GridKind, PolygonMask, ZoneGeometry};
+    /// let grid = Grid::from_bbox([0.0, 0.0, 4.0, 4.0], 4, 4, GridKind::Planar).unwrap();
+    /// let sq = ZoneGeometry::Polygon(vec![vec![[0.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0]]]);
+    /// let mask = PolygonMask::from_geometry(&sq).unwrap();
+    /// let band: Vec<f32> = (0..16).map(|i| i as f32).collect();
+    /// let stats = mask.zonal_stats(&grid, &band).unwrap();
+    /// assert_eq!(stats.count, 4.0);
+    /// ```
+    pub fn zonal_stats<'a>(
+        &self,
+        grid: &crate::Grid,
+        band: impl Into<crate::BandData<'a>>,
+    ) -> Result<crate::BandStats> {
+        let mut r = crate::zonal_band_stats(
+            grid,
+            self,
+            &[band.into()],
+            &crate::StatsOptions::default(),
+            None,
+        )?;
+        Ok(r.remove(0))
+    }
+
     /// Empty mask (e.g. RFC 7946 §3.2 Feature with `"geometry": null`). Statistics over it are
     /// the zero-count statistics of a zone outside the raster.
     #[inline]
