@@ -1484,3 +1484,92 @@ fn mixed_line_and_multiple_points_accumulate_without_polygons_and_cap_with_polyg
     let with_poly = Coverage::rasterize(&[sq(0.0, 0.0, 0.5, 0.5)], &[line], &pts, win).unwrap();
     assert_eq!(with_poly.at(0, 0), 1.0);
 }
+
+#[test]
+fn cell_areas_from_mapping_web_mercator_adaptive_lattice() {
+    // ±20° lon, 0..70° lat Web Mercator window on a 512² grid. A fixed 5×5 lattice biased the
+    // area-weighted mean latitude by ~0.44°.
+    const R: f64 = 6_378_137.0;
+    let n = 512usize;
+    let x_max = 20.0_f64.to_radians() * R;
+    let y_max = (70.0_f64.to_radians().tan() + 1.0 / 70.0_f64.to_radians().cos()).ln() * R;
+    let px = 2.0 * x_max / n as f64;
+    let py = y_max / n as f64;
+    let grid = Grid::new(
+        Affine2D::from_matrix([px, 0.0, -x_max, 0.0, -py, y_max]),
+        n as u32,
+        n as u32,
+        GridKind::Planar,
+    )
+    .unwrap();
+    let to_lonlat = |x: f64, y: f64| ((x / R).to_degrees(), (y / R).sinh().atan().to_degrees());
+    let areas = CellAreas::from_mapping(&grid, Window::new(0, 0, n, n), to_lonlat);
+    let t = grid.affine();
+    let (mut tot_est, mut tot_true, mut wl_est, mut wl_true) = (0.0, 0.0, 0.0, 0.0);
+    let mut max_rel = 0.0_f64;
+    for r in 0..n {
+        let lat = to_lonlat(0.0, t.forward(0.0, r as f64 + 0.5).1).1;
+        for c in 0..n {
+            let exact = wgs84_projected_pixel_area_m2(&to_lonlat, &t, c as f64, r as f64);
+            let est = areas.at(c, r);
+            max_rel = max_rel.max((est - exact).abs() / exact);
+            tot_est += est;
+            tot_true += exact;
+            wl_est += est * lat;
+            wl_true += exact * lat;
+        }
+    }
+    let mean_err = (wl_est / tot_est - wl_true / tot_true).abs();
+    assert!(mean_err < 1e-4, "area-weighted mean lat error {mean_err}");
+    assert!(max_rel < 1e-4, "max per-cell relative area error {max_rel}");
+}
+
+#[test]
+fn multipolygon_row_span_parity_and_speed() {
+    // Parity: multi-part MultiPolygon equals the sum of each part rasterized alone.
+    let parts: Vec<Polygon> = vec![
+        sq(2.3, 1.7, 9.1, 4.2),
+        sq(3.0, 20.5, 30.25, 28.75),
+        sq(0.5, 40.0, 3.5, 47.9),
+    ];
+    let win = (0, 0, 40, 48);
+    let all = polys_only(&parts, win);
+    let mut sum = vec![0.0; all.len()];
+    for p in &parts {
+        for (s, v) in sum.iter_mut().zip(polys_only(std::slice::from_ref(p), win)) {
+            *s += v;
+        }
+    }
+    for (a, b) in all.iter().zip(&sum) {
+        assert!((a - b).abs() < 1e-12);
+    }
+    // A window that clips parts vertically still matches per-part sums.
+    let win2 = (1, 5, 20, 40);
+    let clipped = polys_only(&parts, win2);
+    let mut sum2 = vec![0.0; clipped.len()];
+    for p in &parts {
+        for (s, v) in sum2
+            .iter_mut()
+            .zip(polys_only(std::slice::from_ref(p), win2))
+        {
+            *s += v;
+        }
+    }
+    for (a, b) in clipped.iter().zip(&sum2) {
+        assert!((a - b).abs() < 1e-12);
+    }
+
+    // Speed: 500 small parts over a 1024² window.
+    let many: Vec<Polygon> = (0..500)
+        .map(|i| {
+            let x = (i % 25) as f64 * 40.0 + 1.5;
+            let y = (i / 25) as f64 * 50.0 + 2.5;
+            sq(x, y, x + 20.0, y + 30.0)
+        })
+        .collect();
+    let t = std::time::Instant::now();
+    let cov = polys_only(&many, (0, 0, 1024, 1024));
+    let el = t.elapsed();
+    assert!((cov.iter().sum::<f64>() - 500.0 * 600.0).abs() < 1e-6);
+    assert!(el.as_secs_f64() < 5.0, "500-part MultiPolygon took {el:?}");
+}
