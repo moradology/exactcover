@@ -5,15 +5,149 @@ use crate::band_data::{BandData, complex_mag_f32, complex_mag_f64};
 use crate::band_stats::sealed::Sealed;
 use crate::band_stats::{
     BandStats, CategoryStat, GeomMeasure, Histogram, Sample, StatCount, StatScalar, StatsOptions,
-    Weighting,
+    Weighting, weighted_mean_std,
 };
 use crate::coverage::{
-    AreaModel, COV_EPS, CellAreas, Coverage, CoveredAreas, PIXEL_SET_EPS, snap_near_int,
+    AreaModel, COV_EPS, CellAreas, Coverage, CoveredAreas, PIXEL_SET_EPS, f64_ilogb_pos, ldexp_f64,
+    snap_near_int,
 };
 use crate::error::{Error, Result};
 use crate::grid::{Grid, Window};
 use crate::histogram::{HistDtype, sorted_bin_ranges};
 use crate::polygon::{GeomKind, PolygonMask};
+
+/// Error-free transformation: `a + b == s + e` exactly in IEEE 754 `f64`.
+#[inline]
+fn two_sum(a: f64, b: f64) -> (f64, f64) {
+    let s = a + b;
+    let v = s - a;
+    (s, (a - (s - v)) + (b - v))
+}
+
+/// Error-free transformation: `a * b == p + e` exactly in IEEE 754 `f64`.
+#[inline]
+fn two_prod(a: f64, b: f64) -> (f64, f64) {
+    let p = a * b;
+    (p, a.mul_add(b, -p))
+}
+
+/// Exact sum of finite `f64` values as a Shewchuk non-overlapping expansion (ascending magnitude).
+#[derive(Clone, Default)]
+struct ExactSum(Vec<f64>);
+
+impl ExactSum {
+    #[inline]
+    fn is_zero(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn add(&mut self, mut b: f64) {
+        if b == 0.0 {
+            return;
+        }
+        let mut write = 0;
+        for i in 0..self.0.len() {
+            let a = self.0[i];
+            let (q, h) = two_sum(b, a);
+            b = q;
+            if h != 0.0 {
+                self.0[write] = h;
+                write += 1;
+            }
+        }
+        self.0.truncate(write);
+        if b != 0.0 {
+            self.0.push(b);
+        }
+        if self.0.len() > 8 {
+            self.compress();
+        }
+    }
+
+    fn compress(&mut self) {
+        let m = self.0.len();
+        if m <= 1 {
+            return;
+        }
+        let mut q = self.0[m - 1];
+        let mut bottom = m - 1;
+        for i in (0..m - 1).rev() {
+            let (hi, lo) = two_sum(q, self.0[i]);
+            if lo != 0.0 {
+                self.0[bottom] = hi;
+                bottom -= 1;
+                q = lo;
+            } else {
+                q = hi;
+            }
+        }
+        self.0[bottom] = q;
+        let mut top = 0;
+        for i in bottom + 1..m {
+            let (hi, lo) = two_sum(self.0[i], q);
+            if lo != 0.0 {
+                self.0[top] = lo;
+                top += 1;
+            }
+            q = hi;
+        }
+        if q != 0.0 {
+            self.0[top] = q;
+            top += 1;
+        }
+        self.0.truncate(top);
+    }
+
+    fn scale(&self, factor: f64) -> Self {
+        let mut out = Self(Vec::with_capacity(self.0.len() + 2));
+        for &c in &self.0 {
+            let (hi, lo) = two_prod(c, factor);
+            out.add(lo);
+            out.add(hi);
+        }
+        out.compress();
+        out
+    }
+
+    #[inline]
+    fn to_f64(&self) -> f64 {
+        self.0.iter().copied().sum()
+    }
+
+    fn cmp_exact(&self, other: &Self) -> std::cmp::Ordering {
+        let mut diff = self.clone();
+        for &x in &other.0 {
+            diff.add(-x);
+        }
+        diff.compress();
+        match diff.0.last().copied() {
+            None => std::cmp::Ordering::Equal,
+            Some(v) if v < 0.0 => std::cmp::Ordering::Less,
+            Some(v) if v > 0.0 => std::cmp::Ordering::Greater,
+            Some(_) => std::cmp::Ordering::Equal,
+        }
+    }
+}
+
+/// Compare `target` (`= p * w_total`) against `100.0 * cum` with an `f64` fast path and exact
+/// Shewchuk fallback near boundaries.
+#[inline]
+fn cmp_target_vs_cum(
+    target: &ExactSum,
+    target_approx: f64,
+    cum: &ExactSum,
+    cum_approx: f64,
+) -> std::cmp::Ordering {
+    let cum100_approx = 100.0 * cum_approx;
+    if target_approx < cum100_approx * (1.0 - 1e-12) {
+        return std::cmp::Ordering::Less;
+    }
+    if target_approx > cum100_approx * (1.0 + 1e-12) {
+        return std::cmp::Ordering::Greater;
+    }
+    let cum100 = cum.scale(100.0);
+    target.cmp_exact(&cum100)
+}
 
 /// Ordered finite `f64` wrapper for exact categorical keying (normalizing `-0.0` to `+0.0`).
 #[derive(Debug, Clone, Copy)]
@@ -655,8 +789,7 @@ fn weighted_stats_inner<P: PixelReader>(
     let mut sum_cov = 0.0_f64;
     let mut area_valid_m2 = 0.0_f64;
     let mut length_valid_m = 0.0_f64;
-    let mut w_total = 0.0_f64;
-    let mut w_sum = 0.0_f64;
+    let mut max_w = 0.0_f64;
     let (mut weight_min, mut weight_max) = (f64::INFINITY, f64::NEG_INFINITY);
     let mut min_v = f64::INFINITY;
     let mut max_v = f64::NEG_INFINITY;
@@ -738,6 +871,7 @@ fn weighted_stats_inner<P: PixelReader>(
                     let covered_area = areas.covered(dx, dy, c);
                     area_valid_m2 += covered_area;
                     record_valid(vf, c, in_pixel_set, covered_area);
+                    max_w = max_w.max(c);
                     if all_unit {
                         unit_keys.push(vs.to_sort_key());
                     } else {
@@ -765,6 +899,7 @@ fn weighted_stats_inner<P: PixelReader>(
                     const_poly_area.unwrap_or(0.0)
                 };
                 record_valid(vf, 1.0, true, cell_area_m2);
+                max_w = 1.0;
                 unit_keys.push(vs.to_sort_key());
             }
         } else {
@@ -788,11 +923,10 @@ fn weighted_stats_inner<P: PixelReader>(
                     const_poly_area.map_or(0.0, |area| c * area)
                 };
                 record_valid(vf, c, in_pixel_set, cell_area_m2);
+                max_w = max_w.max(c);
                 cov_vals.push((vs.to_sort_key(), c));
             }
         }
-        w_total = count_cov;
-        w_sum = sum_cov;
         (weight_min, weight_max) = (min_v_all, max_v_all);
         if let Some(a_px) = const_poly_area {
             area_valid_m2 = count_cov * a_px;
@@ -828,9 +962,8 @@ fn weighted_stats_inner<P: PixelReader>(
                     }
                     Geom::Point => c,
                 };
-                w_total += w;
-                w_sum += w * vf;
                 if w > 0.0 {
+                    max_w = max_w.max(w);
                     weight_min = weight_min.min(vf);
                     weight_max = weight_max.max(vf);
                 }
@@ -860,84 +993,35 @@ fn weighted_stats_inner<P: PixelReader>(
         return bs;
     }
 
-    // Center before scaling so even offsets smaller than an ulp of the output
-    // mean retain their variance. Zero keeps opposite extremes in range.
-    let approx_mean = w_sum / w_total;
-    let mut origin = if approx_mean.is_finite() {
-        approx_mean
-    } else {
-        weight_min.midpoint(weight_max)
-    };
-    if !(weight_min - origin).is_finite() || !(weight_max - origin).is_finite() {
-        origin = 0.0;
-    }
-    let scale = (weight_max - origin).abs().max((weight_min - origin).abs());
-    fn moments(
-        samples: impl Iterator<Item = (f64, f64)> + Clone,
-        origin: f64,
-        scale: f64,
-        weight: f64,
-    ) -> (f64, f64) {
-        if scale == 0.0 || weight == 0.0 {
-            return (origin, 0.0);
-        }
-        // Avoid 3 FP divisions per element in the normal range while falling back to exact
-        // division near exponent extremes (e.g. `[-1e308, 1e308]`).
-        if (1e-290..=1e290).contains(&scale) && (1e-290..=1e290).contains(&weight) {
-            let inv_scale = 1.0 / scale;
-            let inv_weight = 1.0 / weight;
-            let mut sum_wd = 0.0_f64;
-            for (v, w) in samples.clone() {
-                if w > 0.0 {
-                    sum_wd += w * ((v - origin) * inv_scale);
-                }
-            }
-            let center = sum_wd * inv_weight;
-            let mut sum_wdd = 0.0_f64;
-            for (v, w) in samples {
-                if w > 0.0 {
-                    let d = (v - origin) * inv_scale - center;
-                    sum_wdd += w * (d * d);
-                }
-            }
-            let var = sum_wdd * inv_weight;
-            return (scale.mul_add(center, origin), scale * var.sqrt());
-        }
-        let offsets = samples
-            .filter(|&(_, w)| w > 0.0)
-            .map(|(v, w)| ((v - origin) / scale, w));
-        let center = offsets.clone().map(|(d, w)| w * d).sum::<f64>() / weight;
-        let var = offsets
-            .map(|(d, w)| (w / weight) * (d - center).powi(2))
-            .sum::<f64>();
-        (scale.mul_add(center, origin), scale * var.sqrt())
-    }
-    let (mean, std) = if all_unit {
-        moments(
+    let has_pos_weight = max_w > 0.0;
+    let (mean, std) = if !has_pos_weight {
+        (0.0, 0.0)
+    } else if all_unit {
+        weighted_mean_std(
             unit_keys
                 .iter()
                 .map(|&k| (P::Sample::sort_key_to_f64(k), 1.0)),
-            origin,
-            scale,
-            w_total,
+            weight_min,
+            weight_max,
+            max_w,
         )
     } else if w_eq_c {
-        moments(
+        weighted_mean_std(
             cov_vals
                 .iter()
                 .map(|&(k, c)| (P::Sample::sort_key_to_f64(k), c)),
-            origin,
-            scale,
-            w_total,
+            weight_min,
+            weight_max,
+            max_w,
         )
     } else {
-        moments(
+        weighted_mean_std(
             weighted_vals
                 .iter()
                 .map(|&(k, w, _)| (P::Sample::sort_key_to_f64(k), w)),
-            origin,
-            scale,
-            w_total,
+            weight_min,
+            weight_max,
+            max_w,
         )
     };
 
@@ -958,73 +1042,137 @@ fn weighted_stats_inner<P: PixelReader>(
     }
 
     // Answer all weighted empirical-CDF queries on the same pass that counts distinct values.
-    // A run of equal values keeps a flat plateau (exact jump boundaries take the midpoint),
-    // invariant to splitting a weight across identical samples.
+    // Weights are normalized by an exact power of two (`2^-w_exp`) so arbitrarily large or small
+    // finite weights never overflow or underflow, and accumulated in an exact Shewchuk expansion
+    // (`ExactSum`) comparing `p * w_total` against `100 * cum` so fractional coverages (e.g. 0.1,
+    // 0.2) and extreme integer-weight ratios never misclassify exact quantile midpoints.
     // Endpoint queries (`p <= 0` and `p >= 100`) are pinned directly to the first/last
-    // positive-weight values so extreme weight ratios or FP sum rounding never pull p100 below max.
+    // positive-weight values.
+    let w_exp = if has_pos_weight {
+        f64_ilogb_pos(max_w)
+    } else {
+        0
+    };
+    let mut w_total_exact = ExactSum::default();
+    if has_pos_weight {
+        if all_unit {
+            w_total_exact.add(unit_keys.len() as f64);
+        } else if w_eq_c {
+            for &(_, c) in &cov_vals {
+                if c > 0.0 {
+                    w_total_exact.add(ldexp_f64(c, -w_exp));
+                }
+            }
+        } else {
+            for &(_, w, _) in &weighted_vals {
+                if w > 0.0 {
+                    w_total_exact.add(ldexp_f64(w, -w_exp));
+                }
+            }
+        }
+        w_total_exact.compress();
+    }
     let pcts = opts.percentiles.as_slice();
     let mut quantiles = vec![0.0; pcts.len() + 1];
-    let mut targets: Vec<(f64, usize)> = Vec::with_capacity(pcts.len() + 1);
+    let mut pct_queries: Vec<(f64, usize)> = Vec::with_capacity(pcts.len() + 1);
     let mut min_queries: Vec<usize> = Vec::new();
     let mut max_queries: Vec<usize> = Vec::new();
     for (i, &p) in std::iter::once(&50.0).chain(pcts).enumerate() {
-        let q = (p / 100.0).clamp(0.0, 1.0);
-        if q <= 0.0 {
+        let p_clamped = p.clamp(0.0, 100.0);
+        if p_clamped <= 0.0 {
             min_queries.push(i);
-        } else if q >= 1.0 {
+        } else if p_clamped >= 100.0 {
             max_queries.push(i);
         } else {
-            targets.push((q * w_total, i));
+            pct_queries.push((p_clamped, i));
         }
     }
-    targets.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    pct_queries.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    let targets: Vec<(ExactSum, f64, usize)> = if has_pos_weight {
+        pct_queries
+            .into_iter()
+            .map(|(p, i)| {
+                let t = w_total_exact.scale(p);
+                let approx = t.to_f64();
+                (t, approx, i)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let mut queries = targets.into_iter().peekable();
-    let (mut cum, mut first_v, mut prev_v) = (0.0_f64, None, 0.0_f64);
+    let mut cum_exact = ExactSum::default();
+    let (mut first_v, mut prev_v) = (None, 0.0_f64);
     let set_thresh = if use_set_eps { PIXEL_SET_EPS } else { COV_EPS };
     let mut unique_count = 0usize;
     let (mut maj_val, mut maj_w) = (min_v, -1.0);
     let (mut min_val_freq, mut min_w) = (min_v, f64::INFINITY);
-    let mut record_group = |k, mass: f64, set_cov: f64| {
-        let v = P::Sample::sort_key_to_f64(k);
-        if set_cov > 0.0 {
-            unique_count += 1;
-            if set_cov > maj_w {
-                (maj_val, maj_w) = (v, set_cov);
+    let mut record_group =
+        |k, set_cov: f64, group_has_mass: bool, add_mass: &mut dyn FnMut(&mut ExactSum)| {
+            let v = P::Sample::sort_key_to_f64(k);
+            if set_cov > 0.0 {
+                unique_count += 1;
+                if set_cov > maj_w {
+                    (maj_val, maj_w) = (v, set_cov);
+                }
+                if set_cov < min_w {
+                    (min_val_freq, min_w) = (v, set_cov);
+                }
             }
-            if set_cov < min_w {
-                (min_val_freq, min_w) = (v, set_cov);
+            if group_has_mass {
+                first_v.get_or_insert(v);
+                let cum_is_zero = cum_exact.is_zero();
+                if !cum_is_zero {
+                    let cum_approx_before = cum_exact.to_f64();
+                    while let Some((_, _, i)) = queries.next_if(|(target, target_approx, _)| {
+                        cmp_target_vs_cum(target, *target_approx, &cum_exact, cum_approx_before)
+                            != std::cmp::Ordering::Greater
+                    }) {
+                        quantiles[i] = prev_v.midpoint(v);
+                    }
+                }
+                add_mass(&mut cum_exact);
+                let cum_approx_after = cum_exact.to_f64();
+                while let Some((_, _, i)) = queries.next_if(|(target, target_approx, _)| {
+                    cmp_target_vs_cum(target, *target_approx, &cum_exact, cum_approx_after)
+                        == std::cmp::Ordering::Less
+                }) {
+                    quantiles[i] = v;
+                }
+                prev_v = v;
             }
-        }
-        if mass > 0.0 {
-            first_v.get_or_insert(v);
-            while let Some((_, i)) = queries.next_if(|&(target, _)| target <= cum) {
-                quantiles[i] = if cum == 0.0 { v } else { prev_v.midpoint(v) };
-            }
-            cum += mass;
-            while let Some((_, i)) = queries.next_if(|&(target, _)| target < cum) {
-                quantiles[i] = v;
-            }
-            prev_v = v;
-        }
-    };
+        };
     if all_unit {
         for group in unit_keys.chunk_by(|a, b| a == b) {
-            record_group(group[0], group.len() as f64, group.len() as f64);
+            let n = group.len() as f64;
+            record_group(group[0], n, true, &mut |cum| cum.add(n));
         }
     } else if w_eq_c {
         for group in cov_vals.chunk_by(|a, b| a.0 == b.0) {
-            let mass = group.iter().map(|e| e.1).sum();
             let set_cov = group.iter().map(|e| e.1).filter(|&c| c > set_thresh).sum();
-            record_group(group[0].0, mass, set_cov);
+            let group_has_mass = group.iter().any(|e| e.1 > 0.0);
+            record_group(group[0].0, set_cov, group_has_mass, &mut |cum| {
+                for &(_, c) in group {
+                    if c > 0.0 {
+                        cum.add(ldexp_f64(c, -w_exp));
+                    }
+                }
+            });
         }
     } else {
         for group in weighted_vals.chunk_by(|a, b| a.0 == b.0) {
-            let mass = group.iter().map(|e| e.1).sum();
             let set_cov = group.iter().map(|e| e.2).filter(|&c| c > set_thresh).sum();
-            record_group(group[0].0, mass, set_cov);
+            let group_has_mass = group.iter().any(|e| e.1 > 0.0);
+            record_group(group[0].0, set_cov, group_has_mass, &mut |cum| {
+                for &(_, w, _) in group {
+                    if w > 0.0 {
+                        cum.add(ldexp_f64(w, -w_exp));
+                    }
+                }
+            });
         }
     }
-    for (_, i) in queries {
+    for (_, _, i) in queries {
         quantiles[i] = prev_v;
     }
     if let Some(first_v) = first_v {
@@ -1123,11 +1271,11 @@ fn weighted_stats_inner<P: PixelReader>(
     BandStats {
         min: Some(StatScalar::F64(min_v)),
         max: Some(StatScalar::F64(max_v)),
-        mean: (w_total > 0.0).then_some(mean),
+        mean: has_pos_weight.then_some(mean),
         count: StatCount::Float(count_out),
         sum: sum_cov,
-        std: (w_total > 0.0).then_some(std),
-        median: (w_total > 0.0).then_some(StatScalar::F64(quantiles[0])),
+        std: has_pos_weight.then_some(std),
+        median: has_pos_weight.then_some(StatScalar::F64(quantiles[0])),
         majority: Some(StatScalar::F64(maj_val)),
         minority: Some(StatScalar::F64(min_val_freq)),
         unique: Some(StatCount::Float(unique_count as f64)),
@@ -1137,7 +1285,7 @@ fn weighted_stats_inner<P: PixelReader>(
         percentiles: pcts
             .iter()
             .zip(&quantiles[1..])
-            .map(|(&p, &v)| (p, (w_total > 0.0).then_some(StatScalar::F64(v))))
+            .map(|(&p, &v)| (p, has_pos_weight.then_some(StatScalar::F64(v))))
             .collect(),
         histogram,
         categories,
