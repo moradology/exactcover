@@ -392,6 +392,26 @@ mod tests {
     }
 
     #[test]
+    fn rasterize_skips_polygon_with_single_nan_vertex() {
+        let grid = SampleGrid {
+            cols: 10,
+            rows: 10,
+            mercator_rows: false,
+        };
+        let mut cov = SampleCoverage::new(&[rect(0.0, 0.0, 10.0, 10.0)], grid).unwrap();
+        // One NaN vertex must not be swallowed by min/max bounds and leak into crossings.
+        let bad = vec![vec![
+            [0.0, 0.0],
+            [10.0, 0.0],
+            [10.0, 10.0],
+            [f64::NAN, 10.0],
+            [0.0, 0.0],
+        ]];
+        assert_eq!(cov.rasterize(std::slice::from_ref(&bad), true), None);
+        assert_eq!(cov.remaining(), 100);
+    }
+
+    #[test]
     fn sample_coverage_rejects_non_finite_coordinates() {
         let grid = SampleGrid {
             cols: 10,

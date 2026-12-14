@@ -1456,9 +1456,7 @@ fn tiled_point_coverage_is_partition_invariant_across_seams_and_outer_edges() {
         [0.5, 0.0],
         [2.0, 0.0],
     ]);
-    let projected = PolygonMask::from_planar_geometry(&pts)
-        .unwrap()
-        .project(&grid);
+    let projected = PolygonMask::from_geometry(&pts).unwrap().project(&grid);
     let whole = projected.coverage_in(Window::new(0, 0, 2, 2)).unwrap();
 
     for r in 0..2 {

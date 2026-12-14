@@ -317,8 +317,8 @@ fn polygon_contains_matches_exact_rational_oracle_across_scales_and_orientations
                     ring.reverse();
                 }
                 let poly = vec![ring];
-                let mask = PolygonMask::from_planar_geometry(&ZoneGeometry::Polygon(poly.clone()))
-                    .unwrap();
+                let mask =
+                    PolygonMask::from_geometry(&ZoneGeometry::Polygon(poly.clone())).unwrap();
                 for &(qx, qy) in &query_pts {
                     let (x, y) = (qx * s, qy * s);
                     total += 1;
@@ -362,10 +362,9 @@ fn polygon_contains_matches_exact_rational_oracle_across_scales_and_orientations
             let poly_ccw = vec![ring.clone()];
             let poly_cw = vec![rev_ring];
             let mask_ccw =
-                PolygonMask::from_planar_geometry(&ZoneGeometry::Polygon(poly_ccw.clone()))
-                    .unwrap();
+                PolygonMask::from_geometry(&ZoneGeometry::Polygon(poly_ccw.clone())).unwrap();
             let mask_cw =
-                PolygonMask::from_planar_geometry(&ZoneGeometry::Polygon(poly_cw.clone())).unwrap();
+                PolygonMask::from_geometry(&ZoneGeometry::Polygon(poly_cw.clone())).unwrap();
 
             // Sample points near every edge (including 1-ULP left/right perturbations) + interior.
             for e in 0..5 {

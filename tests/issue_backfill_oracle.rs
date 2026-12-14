@@ -19,7 +19,7 @@ use exactcover::{
 #[test]
 fn issue_60_tiled_point_rasterization_must_match_whole_window() {
     let grid = Grid::from_bbox([0.0, 0.0, 2.0, 1.0], 2, 1, GridKind::Planar).unwrap();
-    let mask = PolygonMask::from_planar_geometry(&ZoneGeometry::Point([1.0, 0.5])).unwrap();
+    let mask = PolygonMask::from_geometry(&ZoneGeometry::Point([1.0, 0.5])).unwrap();
     let projected = mask.project(&grid);
 
     let whole = projected.coverage_in(Window::new(0, 0, 2, 1)).unwrap();
@@ -41,7 +41,7 @@ fn issue_60_mixed_line_and_point_must_accumulate_not_overwrite() {
         ZoneGeometry::LineString(vec![[0.0, 0.0], [1.0, 1.0]]),
         ZoneGeometry::Point([0.5, 0.5]),
     ]);
-    let mask = PolygonMask::from_planar_geometry(&geom).unwrap();
+    let mask = PolygonMask::from_geometry(&geom).unwrap();
     let cov = mask.project(&grid).coverage().unwrap();
     let expected = std::f64::consts::SQRT_2 + 1.0;
     assert!(
@@ -229,7 +229,7 @@ fn issue_65_from_geojson_complexity_limit_must_return_geometry_too_complex() {
     for _ in 0..40 {
         val = serde_json::json!({"type": "GeometryCollection", "geometries": [val]});
     }
-    let err = PolygonMask::from_planar_geojson(&val).unwrap_err();
+    let err = PolygonMask::from_geojson(&val).unwrap_err();
     assert!(
         matches!(err, exactcover::Error::GeometryTooComplex { .. }),
         "exceeding GeoJSON nesting limit must return Error::GeometryTooComplex, got {err:?}"
@@ -238,7 +238,7 @@ fn issue_65_from_geojson_complexity_limit_must_return_geometry_too_complex() {
 
 #[test]
 fn issue_66_bbox_in_grid_must_support_point_and_axis_aligned_line() {
-    let pt_mask = PolygonMask::from_planar_geometry(&ZoneGeometry::Point([1.0, 2.0])).unwrap();
+    let pt_mask = PolygonMask::from_geometry(&ZoneGeometry::Point([1.0, 2.0])).unwrap();
     let pt_bbox = pt_mask.bbox_in_grid(|x, y| Some((x, y)));
     assert_eq!(
         pt_bbox,
@@ -247,7 +247,7 @@ fn issue_66_bbox_in_grid_must_support_point_and_axis_aligned_line() {
     );
 
     let line_mask =
-        PolygonMask::from_planar_geometry(&ZoneGeometry::LineString(vec![[1.0, 2.0], [5.0, 2.0]]))
+        PolygonMask::from_geometry(&ZoneGeometry::LineString(vec![[1.0, 2.0], [5.0, 2.0]]))
             .unwrap();
     let line_bbox = line_mask.bbox_in_grid(|x, y| Some((x, y)));
     assert_eq!(

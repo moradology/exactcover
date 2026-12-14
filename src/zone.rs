@@ -501,7 +501,7 @@ mod geo_types_impls {
 
         fn try_from(g: &Geometry<f64>) -> Result<Self, Error> {
             let zg = ZoneGeometry::from(g);
-            Self::from_planar_geometry(&zg)
+            Self::from_geometry(&zg)
         }
     }
 

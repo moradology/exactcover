@@ -64,7 +64,8 @@ jobs:
       - run: cargo check --target wasm32-unknown-unknown --no-default-features
       - name: no-default-features build is serde_json-free
         run: |
-          if cargo tree --no-default-features -e normal --target wasm32-unknown-unknown | grep -q serde_json; then
+          tree="$(cargo tree --no-default-features -e normal --target wasm32-unknown-unknown)" || exit 1
+          if grep -q serde_json <<< "$tree"; then
             echo "serde_json leaked into the no-default-features build" >&2
             exit 1
           fi

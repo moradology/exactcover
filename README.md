@@ -78,7 +78,7 @@ assert_eq!(labels.data, LabelData::I32(vec![0; 16]));
 
 ## Features and support
 
-- `geojson` *(default)*: GeoJSON parsing (`PolygonMask::from_geojson`, `from_planar_geojson`,
+- `geojson` *(default)*: GeoJSON parsing (`PolygonMask::from_geojson`,
   `from_lonlat_geojson`) and emission (`ZoneGeometry::to_geojson`, `ZoneValue::to_json`) via
   `serde_json`. Build with `default-features = false` for a `serde_json`-free, single-threaded
   crate; everything else is available.
