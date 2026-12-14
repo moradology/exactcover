@@ -99,8 +99,9 @@ pub enum BurnMode<'a> {
         fill_value: i32,
         /// Value of pixels no feature covers.
         background: i32,
-        /// GDAL `ALL_TOUCHED=TRUE`: burn every pixel a geometry touches, not just those whose
-        /// centre it contains.
+        /// With `true`, burn cells covered by the polygon or crossed through their interior
+        /// by a ring edge. Contact only along a grid line or at a corner does not count.
+        /// With `false`, test cell centres. Lines and points use the same rules for both settings.
         all_touched: bool,
     },
     /// Burn the integer class read from feature property `attribute`, as `i32` labels. Features
