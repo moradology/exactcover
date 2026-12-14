@@ -3919,22 +3919,22 @@ impl<F: FnMut(usize, usize)> TouchedRasterizer<F> {
             // excludes corner-only contacts, but still assigns grid-aligned spans to
             // their floor cell. Leave those edges entirely to the area pass.
             for ring in polys_px.iter().flatten() {
-                for (i, mut from) in ring.iter().copied().enumerate() {
-                    let mut to = ring[(i + 1) % ring.len()];
-                    // Decimal grid transforms can move an aligned edge to either
-                    // side of a grid line. Use the area cutoff as a pixel distance
-                    // for a unit span. Also trim roundoff at perpendicular ends.
-                    if from[0] == to[0] || from[1] == to[1] {
-                        let fixed = usize::from(from[0] != to[0]);
-                        let on_grid = |v: f64| (v - v.round()).abs() <= COV_EPS;
-                        if on_grid(from[fixed]) {
-                            continue;
-                        }
-                        for v in [&mut from[1 - fixed], &mut to[1 - fixed]] {
-                            if on_grid(*v) {
-                                *v = v.round();
-                            }
-                        }
+                let snap = |v: f64| {
+                    let r = v.round();
+                    if (v - r).abs() <= COV_EPS { r } else { v }
+                };
+                for (i, from) in ring.iter().copied().enumerate() {
+                    let to = ring[(i + 1) % ring.len()];
+                    // Decimal grid transforms can move grid-aligned vertices or edges to
+                    // either side of a grid line by roundoff. Snap coordinates within
+                    // COV_EPS of an integer so both axis-aligned edges and diagonal
+                    // grid-corner vertices behave identically across origins.
+                    let from = [snap(from[0]), snap(from[1])];
+                    let to = [snap(to[0]), snap(to[1])];
+                    if (from[0] == to[0] && from[0].fract() == 0.0)
+                        || (from[1] == to[1] && from[1].fract() == 0.0)
+                    {
+                        continue;
                     }
                     traverse_segment(
                         (c0..c0 + win_w, r0..r0 + win_h),

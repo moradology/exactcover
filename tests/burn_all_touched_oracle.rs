@@ -353,3 +353,48 @@ fn bowtie() {
         expected.map(i32::from)
     );
 }
+
+#[test]
+fn non_dyadic_diagonal_corner_contacts_and_splits_are_translation_invariant() {
+    // Diagonal triangles with grid-corner vertices on non-dyadic 0.1-resolution grids
+    // must match the exact unit grid regardless of origin roundoff sign.
+    let unit_diag = ZoneGeometry::Polygon(vec![vec![[1., 1.], [5., 1.], [5., 5.], [1., 1.]]]);
+    let unit_split =
+        ZoneGeometry::Polygon(vec![vec![[1., 1.], [5., 1.], [5., 5.], [3., 3.], [1., 1.]]]);
+    let expected_diag = constant(&unit_diag);
+    assert_eq!(constant(&unit_split), expected_diag);
+
+    for (ox, oy) in [(0.0, 0.0), (0.3, 0.7), (100.1, 45.3), (-122.4, 37.7)] {
+        let g = Grid::from_bbox([ox, oy, ox + 0.8, oy + 0.8], 8, 8, GridKind::Planar).unwrap();
+        let pt = |x: f64, y: f64| [ox + 0.1 * x, oy + 0.1 * y];
+        let diag =
+            ZoneGeometry::Polygon(vec![vec![pt(1., 1.), pt(5., 1.), pt(5., 5.), pt(1., 1.)]]);
+        let split = ZoneGeometry::Polygon(vec![vec![
+            pt(1., 1.),
+            pt(5., 1.),
+            pt(5., 5.),
+            pt(3., 3.),
+            pt(1., 1.),
+        ]]);
+        for (label, geom) in [("diag", diag), ("split", split)] {
+            let feature = ZoneFeature::new(geom);
+            let burned = burn_features(
+                &g,
+                [&feature],
+                BurnMode::Constant {
+                    fill_value: 1,
+                    background: 0,
+                    all_touched: true,
+                },
+            )
+            .unwrap()
+            .data
+            .into_i32()
+            .unwrap();
+            assert_eq!(
+                burned, expected_diag,
+                "{label} mismatch at origin ({ox}, {oy})"
+            );
+        }
+    }
+}
