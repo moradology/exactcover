@@ -1,12 +1,216 @@
 //! Physical area of polygon interiors clipped to pixel cells.
 
+use std::ops::Range;
+
 use crate::coverage::{AreaModel, COV_EPS, wgs84_authalic_q};
 use crate::error::{Error, Result};
 use crate::polygon::Polygon;
-use isoline::clip_ring;
 use pure_proj::geodesic::WGS84_B;
 
 type Pt = [f64; 2];
+
+/// Reusable scratch buffers for zero-allocation Sutherland-Hodgman polygon clipping during
+/// exact per-cell area integration.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct AreaClipScratch {
+    /// Stack of clipped ring fragments across the `visit_boundary` recursion tree.
+    pool: Vec<Pt>,
+    /// Ping-pong buffer A for 4-edge Sutherland-Hodgman clipping.
+    tmp_a: Vec<Pt>,
+    /// Ping-pong buffer B for 4-edge Sutherland-Hodgman clipping.
+    tmp_b: Vec<Pt>,
+}
+
+impl AreaClipScratch {
+    #[inline]
+    pub(crate) const fn new() -> Self {
+        Self {
+            pool: Vec::new(),
+            tmp_a: Vec::new(),
+            tmp_b: Vec::new(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.pool.clear();
+        self.tmp_a.clear();
+        self.tmp_b.clear();
+    }
+
+    pub(crate) fn shrink_to(&mut self, min_verts: usize) {
+        self.clear();
+        self.pool.shrink_to(min_verts);
+        self.tmp_a.shrink_to(min_verts);
+        self.tmp_b.shrink_to(min_verts);
+    }
+
+    pub(crate) fn shrink_to_fit(&mut self) {
+        self.pool.shrink_to_fit();
+        self.tmp_a.shrink_to_fit();
+        self.tmp_b.shrink_to_fit();
+    }
+}
+
+/// One half-plane of an axis-aligned clip rectangle.
+#[derive(Clone, Copy)]
+enum ClipEdge {
+    Left(f64),
+    Right(f64),
+    Top(f64),
+    Bottom(f64),
+}
+
+impl ClipEdge {
+    #[inline]
+    fn inside(self, p: Pt) -> bool {
+        match self {
+            Self::Left(x) => p[0] >= x,
+            Self::Right(x) => p[0] <= x,
+            Self::Top(y) => p[1] >= y,
+            Self::Bottom(y) => p[1] <= y,
+        }
+    }
+
+    #[inline]
+    fn intersect(self, a: Pt, b: Pt) -> Pt {
+        match self {
+            Self::Left(x) | Self::Right(x) => [x, intersect_axis(a[0], a[1], b[0], b[1], x)],
+            Self::Top(y) | Self::Bottom(y) => [intersect_axis(a[1], a[0], b[1], b[0], y), y],
+        }
+    }
+}
+
+/// Error-free transformation: `a + b == s + e` exactly in IEEE 754 `f64`.
+#[inline]
+fn two_sum(a: f64, b: f64) -> (f64, f64) {
+    let s = a + b;
+    let v = s - a;
+    (s, (a - (s - v)) + (b - v))
+}
+
+/// Error-free transformation: `a * b == p + e` exactly in IEEE 754 `f64`.
+#[inline]
+fn two_prod(a: f64, b: f64) -> (f64, f64) {
+    let p = a * b;
+    (p, a.mul_add(b, -p))
+}
+
+/// Double-double addition `(a.0 + a.1) + (b.0 + b.1)`.
+#[inline]
+fn dd_add(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
+    let (s, e) = two_sum(a.0, b.0);
+    let (t, f) = two_sum(a.1, b.1);
+    let (s, e) = two_sum(s, e + t);
+    two_sum(s, e + f)
+}
+
+/// Exact power-of-two scaling factor (and its exact inverse) preventing overflow/underflow.
+#[inline]
+fn axis_scale(max_abs: f64) -> (f64, f64) {
+    const SCALE_UP: f64 = f64::from_bits((1023u64 + 600) << 52);
+    const SCALE_DOWN: f64 = f64::from_bits((1023u64 - 600) << 52);
+    if max_abs > 1e100 {
+        (SCALE_DOWN, SCALE_UP)
+    } else if max_abs > 0.0 && max_abs < 1e-100 {
+        (SCALE_UP, SCALE_DOWN)
+    } else {
+        (1.0, 1.0)
+    }
+}
+
+/// Intersect the segment `(ax, ay) -> (bx, by)` with the line `X = x`, returning `y(x)`.
+#[inline]
+fn intersect_axis(ax: f64, ay: f64, bx: f64, by: f64, x: f64) -> f64 {
+    if ax == x {
+        return ay;
+    }
+    if bx == x {
+        return by;
+    }
+    if ay == by {
+        return ay;
+    }
+    if ax == bx {
+        return 0.5 * ay + 0.5 * by;
+    }
+
+    let (sx, _) = axis_scale(ax.abs().max(bx.abs()).max(x.abs()));
+    let (sy, inv_sy) = axis_scale(ay.abs().max(by.abs()));
+
+    let ax_s = ax * sx;
+    let bx_s = bx * sx;
+    let x_s = x * sx;
+    let ay_s = ay * sy;
+    let by_s = by * sy;
+
+    let d1 = dd_add(two_prod(ay_s, bx_s), two_prod(-by_s, ax_s));
+    let d2 = dd_add(two_prod(x_s, by_s), two_prod(-x_s, ay_s));
+    let num = dd_add(d1, d2);
+    let den = two_sum(bx_s, -ax_s);
+
+    let q1 = num.0 / den.0;
+    let p = two_prod(q1, den.0);
+    let r = dd_add(num, (-p.0, -p.1));
+    let r = dd_add(r, (-q1 * den.1, 0.0));
+    let y = (q1 + (r.0 + r.1) / den.0) * inv_sy;
+
+    y.clamp(ay.min(by), ay.max(by))
+}
+
+/// Zero-allocation Sutherland-Hodgman clip of `ring` against `rect = [min_x, min_y, max_x, max_y]`.
+/// Accepts open or closed rings, skips non-finite vertices, and writes the clipped open ring into
+/// `input` (empty when clipped away).
+fn clip_ring_into(ring: &[Pt], rect: [f64; 4], input: &mut Vec<Pt>, output: &mut Vec<Pt>) {
+    input.clear();
+    input.extend(
+        ring.iter()
+            .copied()
+            .filter(|p| p[0].is_finite() && p[1].is_finite()),
+    );
+    if input.len() >= 2 && input.first() == input.last() {
+        input.pop();
+    }
+    if input.len() < 3 {
+        input.clear();
+        return;
+    }
+    for edge in [
+        ClipEdge::Left(rect[0]),
+        ClipEdge::Right(rect[2]),
+        ClipEdge::Top(rect[1]),
+        ClipEdge::Bottom(rect[3]),
+    ] {
+        if input.len() < 3 {
+            input.clear();
+            return;
+        }
+        output.clear();
+        let Some(&last) = input.last() else {
+            input.clear();
+            return;
+        };
+        let mut prev = last;
+        let mut prev_in = edge.inside(prev);
+        for &curr in input.iter() {
+            let curr_in = edge.inside(curr);
+            if curr_in {
+                if !prev_in {
+                    output.push(edge.intersect(prev, curr));
+                }
+                output.push(curr);
+            } else if prev_in {
+                output.push(edge.intersect(prev, curr));
+            }
+            prev = curr;
+            prev_in = curr_in;
+        }
+        std::mem::swap(input, output);
+    }
+    if input.len() < 3 {
+        input.clear();
+    }
+}
 
 #[inline]
 fn shoelace_2x_f64(ring: &[Pt]) -> f64 {
@@ -159,44 +363,74 @@ where
     if width == 0 || !coverage.len().is_multiple_of(width) {
         return Err(Error::invalid("invalid polygon coverage window width"));
     }
-    let partial = |c: f64| c > COV_EPS && c < 1.0;
-    let has_boundary = coverage.iter().any(|&c| partial(c));
+    let has_boundary = coverage.iter().any(|&c| c > COV_EPS && c < 1.0);
     if !mixed && !has_boundary {
         return Ok((None, false));
     }
-    let mut vals: Vec<_> = coverage
-        .iter()
-        .enumerate()
-        .map(|(i, &c)| {
-            if c == 1.0 {
-                model.area_at(i % width, i / width)
+    let mut vals = Vec::with_capacity(coverage.len());
+    let mut scratch = AreaClipScratch::new();
+    covered_areas_into(
+        |dx, dy| model.area_at(dx, dy),
+        polygons,
+        coverage,
+        origin,
+        width,
+        has_boundary,
+        to_lonlat,
+        &mut vals,
+        &mut scratch,
+    )?;
+    Ok((Some(vals), has_boundary))
+}
+
+/// Zero-allocation version of [`covered_areas`] that writes exact per-cell covered ground areas
+/// (m²) into `out` using `scratch` for recursive Sutherland-Hodgman polygon clipping.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn covered_areas_into<F, A>(
+    cell_area: A,
+    polygons: &[Polygon],
+    coverage: &[f64],
+    origin: [usize; 2],
+    width: usize,
+    has_boundary: bool,
+    to_lonlat: F,
+    out: &mut Vec<f64>,
+    scratch: &mut AreaClipScratch,
+) -> Result<()>
+where
+    F: Fn(f64, f64) -> (f64, f64),
+    A: Fn(usize, usize) -> f64,
+{
+    out.clear();
+    if coverage.is_empty() {
+        return Ok(());
+    }
+    if width == 0 || !coverage.len().is_multiple_of(width) {
+        return Err(Error::invalid("invalid polygon coverage window width"));
+    }
+    let height = coverage.len() / width;
+    out.resize(coverage.len(), 0.0);
+    for dy in 0..height {
+        let row_off = dy * width;
+        for dx in 0..width {
+            let idx = row_off + dx;
+            out[idx] = if coverage[idx] == 1.0 {
+                cell_area(dx, dy)
             } else {
                 0.0
-            }
-        })
-        .collect();
+            };
+        }
+    }
+    let partial = |c: f64| c > COV_EPS && c < 1.0;
     if has_boundary {
         let [x, y] = origin;
-        let bounds = [x, y, x + width, y + coverage.len() / width];
+        let bounds = [x, y, x + width, y + height];
         for poly in polygons {
             for (i, ring) in poly.iter().enumerate() {
-                let finite_ring: Vec<Pt>;
-                let eff_ring: &[Pt] = if ring
-                    .iter()
-                    .all(|&[rx, ry]| rx.is_finite() && ry.is_finite())
-                {
-                    ring
-                } else {
-                    finite_ring = ring
-                        .iter()
-                        .copied()
-                        .filter(|&[rx, ry]| rx.is_finite() && ry.is_finite())
-                        .collect();
-                    &finite_ring
-                };
-                visit_boundary(
-                    eff_ring,
+                visit_boundary_ring(
+                    ring,
                     bounds,
+                    scratch,
                     &|x0, y0, x1, y1| {
                         (y0..y1).any(|r| {
                             let off = (r - y) * width;
@@ -207,25 +441,66 @@ where
                     },
                     &mut |c, r, clipped| {
                         let area = ground_area(clipped, &to_lonlat);
-                        vals[(r - y) * width + c - x] += if i == 0 { area } else { -area };
+                        out[(r - y) * width + c - x] += if i == 0 { area } else { -area };
                     },
                 );
             }
         }
     }
-    for area in &mut vals {
+    for area in out.iter_mut() {
         if !area.is_finite() {
             return Err(Error::geometry("non-finite covered polygon area"));
         }
         *area = area.max(0.0);
     }
-    Ok((Some(vals), has_boundary))
+    Ok(())
 }
 
 // Partition the window along grid lines, passing only the surviving ring fragments
-// to each child. This avoids re-clipping a long ring from scratch at every boundary cell.
-fn visit_boundary(
+// to each child via `scratch.pool`. This avoids re-clipping a long ring from scratch
+// at every boundary cell and performs zero heap allocations once `scratch` is warmed up.
+fn visit_boundary_ring(
     ring: &[Pt],
+    [x, y, end_x, end_y]: [usize; 4],
+    scratch: &mut AreaClipScratch,
+    needed: &impl Fn(usize, usize, usize, usize) -> bool,
+    visit: &mut impl FnMut(usize, usize, &[Pt]),
+) {
+    if !needed(x, y, end_x, end_y) {
+        return;
+    }
+    clip_ring_into(
+        ring,
+        [x as f64, y as f64, end_x as f64, end_y as f64],
+        &mut scratch.tmp_a,
+        &mut scratch.tmp_b,
+    );
+    if scratch.tmp_a.len() < 3 {
+        return;
+    }
+    let (w, h) = (end_x - x, end_y - y);
+    if w == 1 && h == 1 {
+        visit(x, y, &scratch.tmp_a);
+        return;
+    }
+    let start = scratch.pool.len();
+    scratch.pool.extend_from_slice(&scratch.tmp_a);
+    let end = scratch.pool.len();
+    if w >= h {
+        let mid = x + w / 2;
+        visit_boundary_from_pool(scratch, start..end, [x, y, mid, end_y], needed, visit);
+        visit_boundary_from_pool(scratch, start..end, [mid, y, end_x, end_y], needed, visit);
+    } else {
+        let mid = y + h / 2;
+        visit_boundary_from_pool(scratch, start..end, [x, y, end_x, mid], needed, visit);
+        visit_boundary_from_pool(scratch, start..end, [x, mid, end_x, end_y], needed, visit);
+    }
+    scratch.pool.truncate(start);
+}
+
+fn visit_boundary_from_pool(
+    scratch: &mut AreaClipScratch,
+    range: Range<usize>,
     [x, y, end_x, end_y]: [usize; 4],
     needed: &impl Fn(usize, usize, usize, usize) -> bool,
     visit: &mut impl FnMut(usize, usize, &[Pt]),
@@ -233,22 +508,44 @@ fn visit_boundary(
     if !needed(x, y, end_x, end_y) {
         return;
     }
-    let clipped = clip_ring(ring, [x as f64, y as f64, end_x as f64, end_y as f64]);
-    if clipped.len() < 3 {
+    clip_ring_into(
+        &scratch.pool[range],
+        [x as f64, y as f64, end_x as f64, end_y as f64],
+        &mut scratch.tmp_a,
+        &mut scratch.tmp_b,
+    );
+    if scratch.tmp_a.len() < 3 {
         return;
     }
     let (w, h) = (end_x - x, end_y - y);
     if w == 1 && h == 1 {
-        visit(x, y, &clipped);
-    } else if w >= h {
+        visit(x, y, &scratch.tmp_a);
+        return;
+    }
+    let start = scratch.pool.len();
+    scratch.pool.extend_from_slice(&scratch.tmp_a);
+    let end = scratch.pool.len();
+    if w >= h {
         let mid = x + w / 2;
-        visit_boundary(&clipped, [x, y, mid, end_y], needed, visit);
-        visit_boundary(&clipped, [mid, y, end_x, end_y], needed, visit);
+        visit_boundary_from_pool(scratch, start..end, [x, y, mid, end_y], needed, visit);
+        visit_boundary_from_pool(scratch, start..end, [mid, y, end_x, end_y], needed, visit);
     } else {
         let mid = y + h / 2;
-        visit_boundary(&clipped, [x, y, end_x, mid], needed, visit);
-        visit_boundary(&clipped, [x, mid, end_x, end_y], needed, visit);
+        visit_boundary_from_pool(scratch, start..end, [x, y, end_x, mid], needed, visit);
+        visit_boundary_from_pool(scratch, start..end, [x, mid, end_x, end_y], needed, visit);
     }
+    scratch.pool.truncate(start);
+}
+
+#[cfg(test)]
+fn visit_boundary(
+    ring: &[Pt],
+    bounds: [usize; 4],
+    needed: &impl Fn(usize, usize, usize, usize) -> bool,
+    visit: &mut impl FnMut(usize, usize, &[Pt]),
+) {
+    let mut scratch = AreaClipScratch::new();
+    visit_boundary_ring(ring, bounds, &mut scratch, needed, visit);
 }
 
 #[cfg(test)]

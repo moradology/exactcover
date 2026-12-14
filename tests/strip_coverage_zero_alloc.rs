@@ -247,4 +247,73 @@ fn strip_coverage_into_zero_alloc_proof() {
     let ch = reg.change();
     assert_eq!(ch.allocations + ch.reallocations, 0);
     assert_eq!(ch.bytes_allocated, 0);
+
+    // 8. Planar `coverage_and_area_into`: zero allocations and zero extra clipping overhead.
+    {
+        let mask = PolygonMask::from_geometry(&concave_big).unwrap();
+        let proj = mask.project(&grid);
+        for &sw in &strips {
+            let view = proj.coverage_and_area_into(sw, &mut scratch).unwrap();
+            assert!(view.has_areas());
+        }
+        let reg = Region::new(GLOBAL);
+        let mut area_sum = 0.0;
+        for &sw in &strips {
+            let view = proj.coverage_and_area_into(sw, &mut scratch).unwrap();
+            area_sum += view.area_sum().unwrap();
+        }
+        let ch = reg.change();
+        assert!(area_sum > 0.0);
+        assert_eq!(
+            ch.allocations + ch.reallocations,
+            0,
+            "planar coverage_and_area_into allocated: {ch:?}"
+        );
+        assert_eq!(ch.bytes_allocated, 0);
+    }
+
+    // 9. High-latitude WGS84 geographic `coverage_and_area_into` with concave polygon + holes +
+    //    fractional boundary cells across out-of-order 16-row & unaligned strips: ZERO allocations!
+    {
+        let geo_grid = Grid::from_bbox(
+            [0.0, 60.0, 32.0, 86.0],
+            w as u32,
+            h as u32,
+            GridKind::Geographic,
+        )
+        .unwrap();
+        let geo_poly = ZoneGeometry::Polygon(vec![
+            star_ring(16.0, 73.0, 11.5, 7.2, 600),
+            star_ring(13.2, 71.8, 3.1, 1.6, 180),
+            star_ring(19.0, 74.5, 2.8, 1.4, 180),
+        ]);
+        let geo_mask = PolygonMask::from_geometry(&geo_poly).unwrap();
+        let geo_proj = geo_mask.project(&geo_grid);
+
+        // Warmup pass over all strips so `covered_areas`, `row_areas`, and `clip_scratch`
+        // reach steady-state capacity.
+        for &sw in &strips {
+            let view = geo_proj.coverage_and_area_into(sw, &mut scratch).unwrap();
+            assert!(view.has_areas());
+        }
+
+        let reg = Region::new(GLOBAL);
+        let mut area_sum = 0.0;
+        for &sw in &strips {
+            let view = geo_proj.coverage_and_area_into(sw, &mut scratch).unwrap();
+            for dy in 0..sw.height {
+                for dx in 0..sw.width {
+                    area_sum += view.area_at(dx, dy).unwrap();
+                }
+            }
+        }
+        let ch = reg.change();
+        assert!(area_sum > 0.0);
+        assert_eq!(
+            ch.allocations + ch.reallocations,
+            0,
+            "geographic coverage_and_area_into allocated: {ch:?}"
+        );
+        assert_eq!(ch.bytes_allocated, 0);
+    }
 }
