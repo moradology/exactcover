@@ -122,28 +122,31 @@ impl Affine2D {
                 f,
             });
         }
-        let scale = self
-            .a
-            .abs()
-            .max(self.b.abs())
-            .max(self.d.abs())
-            .max(self.e.abs());
-        if scale == 0.0 {
+        let r0_max = self.a.abs().max(self.b.abs());
+        let r1_max = self.d.abs().max(self.e.abs());
+        if r0_max == 0.0 || r1_max == 0.0 {
             return None;
         }
-        let na = self.a / scale;
-        let nb = self.b / scale;
-        let nd = self.d / scale;
-        let ne = self.e / scale;
-        let det = na * ne - nb * nd;
-        if !det.is_finite() || det.abs() < 1e-30 {
+        // Normalize each row by an exact power of two so binary ratios are preserved without
+        // rounding error, then evaluate the 2×2 determinant with Kahan's FMA formula so exact
+        // singular matrices yield det == 0.0.
+        let e0 = crate::coverage::f64_ilogb_pos(r0_max);
+        let e1 = crate::coverage::f64_ilogb_pos(r1_max);
+        let na = crate::coverage::ldexp_f64(self.a, -e0);
+        let nb = crate::coverage::ldexp_f64(self.b, -e0);
+        let nd = crate::coverage::ldexp_f64(self.d, -e1);
+        let ne = crate::coverage::ldexp_f64(self.e, -e1);
+        let w = nb * nd;
+        let err = (-nb).mul_add(nd, w);
+        let det = na.mul_add(ne, -w) + err;
+        if !det.is_finite() || det == 0.0 {
             return None;
         }
         let inv = 1.0 / det;
-        let a = (ne * inv) / scale;
-        let b = (-nb * inv) / scale;
-        let d = (-nd * inv) / scale;
-        let e = (na * inv) / scale;
+        let a = crate::coverage::ldexp_f64(ne * inv, -e0);
+        let b = crate::coverage::ldexp_f64(-nb * inv, -e1);
+        let d = crate::coverage::ldexp_f64(-nd * inv, -e0);
+        let e = crate::coverage::ldexp_f64(na * inv, -e1);
         let c = -(a * self.c + b * self.f);
         let f = -(d * self.c + e * self.f);
         [a, b, c, d, e, f]

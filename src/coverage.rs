@@ -46,6 +46,38 @@ pub(crate) fn wgs84_authalic_q(phi_rad: f64) -> f64 {
     s / (1.0 - es * es) + es.atanh() / e
 }
 
+/// Exact cancellation-free difference `q(lat1) - q(lat0)` of the WGS84 authalic zone integral
+/// for geodetic latitudes in degrees (clamped to `[-90, 90]`).
+///
+/// Using `Δs = sin(φ1) - sin(φ0) = 2 · sin((φ1 - φ0)/2) · cos((φ1 + φ0)/2)` (with `cos` evaluated
+/// via colatitude near `±90°`) avoids catastrophic cancellation when both latitudes lie near a pole.
+#[inline]
+fn wgs84_authalic_q_diff(lat0_deg: f64, lat1_deg: f64) -> f64 {
+    let lat0 = lat0_deg.clamp(-90.0, 90.0);
+    let lat1 = lat1_deg.clamp(-90.0, 90.0);
+    let dphi_half = (0.5 * (lat1 - lat0)).to_radians();
+    let mid_lat = 0.5 * (lat0 + lat1);
+    let cos_mid = if mid_lat.abs() > 45.0 {
+        let colat_deg = if mid_lat >= 0.0 {
+            0.5 * ((90.0 - lat0) + (90.0 - lat1))
+        } else {
+            0.5 * ((90.0 + lat0) + (90.0 + lat1))
+        };
+        colat_deg.to_radians().sin()
+    } else {
+        mid_lat.to_radians().cos()
+    };
+    let ds = 2.0 * dphi_half.sin() * cos_mid;
+    let s0 = lat0.to_radians().sin();
+    let s1 = lat1.to_radians().sin();
+    let e2 = WGS84_E2;
+    let e = e2.sqrt();
+    let e2_s0s1 = e2 * s0 * s1;
+    let term1 = ds * (1.0 + e2_s0s1) / ((1.0 - e2 * s0 * s0) * (1.0 - e2 * s1 * s1));
+    let term2 = (e * ds / (1.0 - e2_s0s1)).atanh() / e;
+    term1 + term2
+}
+
 /// Exact WGS84 ellipsoidal area (m²) of a geographic cell `[lon0, lon1] × [lat0, lat1]` in degrees.
 #[inline]
 pub(crate) fn wgs84_geographic_cell_area_m2(
@@ -55,9 +87,56 @@ pub(crate) fn wgs84_geographic_cell_area_m2(
     lat1_deg: f64,
 ) -> f64 {
     let dlam = (lon1_deg - lon0_deg).abs().to_radians();
-    let phi0 = lat0_deg.clamp(-90.0, 90.0).to_radians();
-    let phi1 = lat1_deg.clamp(-90.0, 90.0).to_radians();
-    0.5 * WGS84_B2 * dlam * (wgs84_authalic_q(phi1) - wgs84_authalic_q(phi0)).abs()
+    0.5 * WGS84_B2 * dlam * wgs84_authalic_q_diff(lat0_deg, lat1_deg).abs()
+}
+
+/// Wrap a longitude difference in degrees into `[-180, 180]`, preserving values already in range
+/// without rounding error.
+#[inline]
+fn wrap_dlon_deg(d: f64) -> f64 {
+    if d.abs() > 180.0 {
+        (d + 180.0).rem_euclid(360.0) - 180.0
+    } else {
+        d
+    }
+}
+
+/// Unbiased binary exponent `e` of a positive finite `f64` such that `x = m * 2^e` with
+/// `1.0 <= m < 2.0`, including subnormals (`-1074 <= e <= -1023`).
+#[inline]
+pub(crate) fn f64_ilogb_pos(x: f64) -> i32 {
+    debug_assert!(x > 0.0 && x.is_finite());
+    let bits = x.to_bits();
+    let biased_exp = ((bits >> 52) & 0x7ff) as i32;
+    if biased_exp != 0 {
+        biased_exp - 1023
+    } else {
+        let mantissa = bits & 0x000f_ffff_ffff_ffff;
+        let lz = mantissa.leading_zeros() as i32 - 12;
+        -1023 - lz
+    }
+}
+
+/// Exact normal power of two `2^exp` for `exp` in `-1022..=1022`.
+#[inline]
+fn pow2_normal(exp: i32) -> f64 {
+    debug_assert!((-1022..=1022).contains(&exp));
+    f64::from_bits(((exp + 1023) as u64) << 52)
+}
+
+/// Scale `x` by `2^exp` using exact normal powers of two (no rounding error for normal results).
+#[inline]
+pub(crate) fn ldexp_f64(mut x: f64, exp: i32) -> f64 {
+    let mut rem = exp.clamp(-2100, 2100);
+    while rem > 1022 {
+        x *= pow2_normal(1022);
+        rem -= 1022;
+    }
+    while rem < -1022 {
+        x *= pow2_normal(-1022);
+        rem += 1022;
+    }
+    x * pow2_normal(rem)
 }
 
 /// Minimum per-pixel weight to accumulate into weighted sums (`count`, `sum`, `area`, `mean`).
@@ -256,7 +335,13 @@ impl AreaModel {
             return Self::Constant(0.0);
         }
         if p2c.is_axis_aligned() {
-            return Self::axis_aligned(p2c, c0, r0, win_w, win_h, |x| x, |y| y);
+            let dlon = p2c.a.abs();
+            return Self::build_per_row(win_h, |dy| {
+                let r = r0 as f64 + dy as f64;
+                let (_, y0) = p2c.forward(c0 as f64, r);
+                let (_, y1) = p2c.forward(c0 as f64, r + 1.0);
+                wgs84_geographic_cell_area_m2(0.0, dlon, y0, y1)
+            });
         }
         Self::from_mapping(p2c, c0, r0, win_w, win_h, |x, y| (x, y))
     }
@@ -282,25 +367,17 @@ impl AreaModel {
             });
         }
         let (x0, _) = p2c.forward(c0 as f64, r0 as f64);
-        let (x1, _) = p2c.forward((c0 + 1) as f64, r0 as f64);
+        let (x1, _) = p2c.forward(c0 as f64 + 1.0, r0 as f64);
         let lon0 = x_to_lon(x0);
         let lon_mid = x_to_lon(0.5 * (x0 + x1));
         let lon1 = x_to_lon(x1);
         // Sum two wrapped half-steps so antimeridian-wrapping `x_to_lon` closures (e.g.
         // `+179.5° -> -179.5°`) yield `1.0°` instead of `359.0°`, while wide cells up to `360°`
-        // (e.g. `-180° -> 0° -> +180°`) keep their full span.
-        let wrap_half = |d: f64| -> f64 {
-            if d > 180.0 {
-                d - 360.0
-            } else if d < -180.0 {
-                d + 360.0
-            } else {
-                d
-            }
-        };
-        let dlon = wrap_half(lon_mid - lon0).abs() + wrap_half(lon1 - lon_mid).abs();
+        // (e.g. `-180° -> 0° -> +180°`) keep their full span; wrapping the whole step at once
+        // would collapse a `360°` cell to `0°`.
+        let dlon = wrap_dlon_deg(lon_mid - lon0).abs() + wrap_dlon_deg(lon1 - lon_mid).abs();
         Self::build_per_row(win_h, |dy| {
-            let r = (r0 + dy) as f64;
+            let r = r0 as f64 + dy as f64;
             let (_, y0) = p2c.forward(c0 as f64, r);
             let (_, y1) = p2c.forward(c0 as f64, r + 1.0);
             wgs84_geographic_cell_area_m2(0.0, dlon, y_to_lat(y0), y_to_lat(y1))
@@ -510,9 +587,33 @@ impl CellAreas {
             });
         }
         let t = grid.affine();
-        let det = (t.a * t.e - t.b * t.d).abs();
+        // Condition each row of the linear part and `unit_m` by exact powers of two so
+        // intermediate products (`t.a * t.e`, `unit_m * unit_m`) neither overflow nor underflow
+        // when the true physical area `|det(affine)| * unit_m²` is representable.
+        let r0_max = t.a.abs().max(t.b.abs());
+        let r1_max = t.d.abs().max(t.e.abs());
+        let area = if r0_max == 0.0 || r1_max == 0.0 {
+            0.0
+        } else {
+            let e0 = f64_ilogb_pos(r0_max);
+            let e1 = f64_ilogb_pos(r1_max);
+            let eu = f64_ilogb_pos(unit_m);
+            let na = ldexp_f64(t.a, -e0);
+            let nb = ldexp_f64(t.b, -e0);
+            let nd = ldexp_f64(t.d, -e1);
+            let ne = ldexp_f64(t.e, -e1);
+            let nu = ldexp_f64(unit_m, -eu);
+            let ndet = (na * ne - nb * nd).abs();
+            ldexp_f64(ndet * (nu * nu), e0 + e1 + 2 * eu)
+        };
+        if !area.is_finite() {
+            return Err(Error::InvalidMeasure {
+                what: "equal-area cell area",
+                value: area,
+            });
+        }
         Ok(Self {
-            model: AreaModel::Constant(det * unit_m * unit_m),
+            model: AreaModel::Constant(area),
             window: None,
             source: AreaSource::EqualArea,
         })
@@ -1191,6 +1292,7 @@ pub(crate) fn try_rasterize_exact_coverage_with_limit<P: AsRef<[Ring]>>(
         lines_px,
         points_px,
         !polygons_px.is_empty(),
+        None,
         c0,
         r0,
         win_w,
@@ -1645,14 +1747,19 @@ pub(crate) fn for_each_polygon_coverage_tile(
 /// Rasterize pixel-space polylines and points into an existing `cov` buffer over
 /// `[c0..c0+win_w) × [r0..r0+win_h)`.
 ///
-/// `has_polygons` controls mixed-geometry accumulation semantics: pure lines accumulate
-/// unconstrained pixel-unit length and pure points accumulate counts, whereas when polygons are
-/// present line coverage is capped at `1.0` and points set their pixel to `1.0`.
+/// `has_polygons` controls mixed-geometry accumulation semantics: without polygons, lines
+/// accumulate unconstrained pixel-unit length and points accumulate counts; when polygons are
+/// present, line coverage is capped at `1.0` and points set their pixel to `1.0`.
+///
+/// `grid_dims`, when `Some((grid_w, grid_h))`, enables outer-edge epsilon clamping solely at the
+/// enclosing raster boundaries `[0, grid_w] × [0, grid_h]` while keeping internal tile boundaries
+/// strictly half-open `[c0, c0 + win_w) × [r0, r0 + win_h)`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn rasterize_lines_and_points_into(
     lines_px: &[Ring],
     points_px: &[[f64; 2]],
     has_polygons: bool,
+    grid_dims: Option<(usize, usize)>,
     c0: usize,
     r0: usize,
     win_w: usize,
@@ -1677,31 +1784,47 @@ pub(crate) fn rasterize_lines_and_points_into(
     });
 
     // Point / MultiPoint: weight 1.0 per point at its containing pixel.
-    // A point lying directly on the right (`px == c0 + win_w`) or bottom (`py == r0 + win_h`)
-    // boundary of its own bounding window (e.g. MultiPoint extrema on a `max_size`-capped grid)
-    // belongs to the last column/row of the window rather than being dropped.
-    let c_min_f = c0_i as f64;
-    let r_min_f = r0_i as f64;
-    let c_max_f = (c0_i + win_w as i64) as f64;
-    let r_max_f = (r0_i + win_h as i64) as f64;
+    // Outer-edge epsilon clamping applies only at the full raster extent `[0, grid_w] × [0, grid_h]`
+    // when a grid is known (or the requested window itself for gridless `Coverage::rasterize`).
+    // Internal tile seams use strict half-open `[c0, c0 + win_w) × [r0, r0 + win_h)` ownership so
+    // tiled rasterization matches whole-window rasterization without double-counting.
+    let c_end_i = c0_i + win_w as i64;
+    let r_end_i = r0_i + win_h as i64;
+    let (ext_c0, ext_r0, ext_c1, ext_r1) = match grid_dims {
+        Some((grid_w, grid_h)) => {
+            if grid_w == 0 || grid_h == 0 {
+                return;
+            }
+            (0_i64, 0_i64, grid_w as i64, grid_h as i64)
+        }
+        None => (c0_i, r0_i, c_end_i, r_end_i),
+    };
+    let ext_c0_f = ext_c0 as f64;
+    let ext_r0_f = ext_r0 as f64;
+    let ext_c1_f = ext_c1 as f64;
+    let ext_r1_f = ext_r1 as f64;
     const POINT_EDGE_EPS: f64 = 1e-9;
     for &[px, py] in points_px {
-        if px.is_finite() && py.is_finite() {
-            if px < c_min_f - POINT_EDGE_EPS
-                || px > c_max_f + POINT_EDGE_EPS
-                || py < r_min_f - POINT_EDGE_EPS
-                || py > r_max_f + POINT_EDGE_EPS
-            {
-                continue;
-            }
-            let c = (px.floor() as i64).clamp(c0_i, c0_i + win_w as i64 - 1);
-            let r = (py.floor() as i64).clamp(r0_i, r0_i + win_h as i64 - 1);
-            let idx = (r - r0_i) as usize * win_w + (c - c0_i) as usize;
-            if !has_polygons && lines_px.is_empty() {
-                cov[idx] += 1.0;
-            } else {
-                cov[idx] = 1.0;
-            }
+        if !px.is_finite() || !py.is_finite() {
+            continue;
+        }
+        if px < ext_c0_f - POINT_EDGE_EPS
+            || px > ext_c1_f + POINT_EDGE_EPS
+            || py < ext_r0_f - POINT_EDGE_EPS
+            || py > ext_r1_f + POINT_EDGE_EPS
+        {
+            continue;
+        }
+        let c = (px.floor() as i64).clamp(ext_c0, ext_c1 - 1);
+        let r = (py.floor() as i64).clamp(ext_r0, ext_r1 - 1);
+        if c < c0_i || c >= c_end_i || r < r0_i || r >= r_end_i {
+            continue;
+        }
+        let idx = (r - r0_i) as usize * win_w + (c - c0_i) as usize;
+        if !has_polygons {
+            cov[idx] += 1.0;
+        } else {
+            cov[idx] = 1.0;
         }
     }
 }
@@ -2264,6 +2387,7 @@ impl ProjectedMask {
             &self.lines_px,
             &self.pts_px,
             !self.polys_px.is_empty(),
+            Some((self.grid.width() as usize, self.grid.height() as usize)),
             window.col0,
             window.row0,
             window.width,
@@ -2312,6 +2436,7 @@ impl ProjectedMask {
             &self.lines_px,
             &self.pts_px,
             !self.polys_px.is_empty(),
+            Some((self.grid.width() as usize, self.grid.height() as usize)),
             w.col0,
             w.row0,
             w.width,
@@ -2517,14 +2642,17 @@ impl Coverage {
     /// processed as stitched subwindows, which produce bit-identical results.
     pub const DEFAULT_MAX_CELLS: usize = MAX_COVERAGE_WINDOW_CELLS;
 
-    /// Wrap externally computed coverage (e.g. from a GPU). Fails unless `values` has one finite,
-    /// non-negative value per cell of `window`.
+    /// Wrap externally computed coverage (e.g. from a GPU). Fails unless `window` has valid
+    /// bounds (origin + extent within `2^53`) and `values` has one finite, non-negative value per
+    /// cell of `window`.
     pub fn new(window: Window, values: Vec<f64>) -> Result<Self> {
-        let cells = window.cells().ok_or(Error::WindowTooLarge {
-            width: window.width,
-            height: window.height,
-            max_cells: usize::MAX,
-        })?;
+        let cells = checked_window_cells(
+            window.col0,
+            window.row0,
+            window.width,
+            window.height,
+            usize::MAX,
+        )?;
         if values.len() != cells {
             return Err(Error::LengthMismatch {
                 what: "coverage",

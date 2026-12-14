@@ -746,6 +746,7 @@ fn window_origin_overflow_is_rejected() {
         &[vec![[0.0, 0.5], [4.0, 0.5]]],
         &[[1.5, 1.5]],
         false,
+        None,
         usize::MAX,
         0,
         4,
@@ -1440,4 +1441,48 @@ fn cell_areas_axis_aligned_handles_rotation_and_antimeridian_wrap() {
     let got_am = CellAreas::axis_aligned(&am, win, wrap, |y| y);
     let exp_am = CellAreas::geographic(&am, win);
     assert!((got_am.at(0, 0) - exp_am.at(0, 0)).abs() / exp_am.at(0, 0) < 1e-12);
+}
+
+#[test]
+fn tiled_point_coverage_is_partition_invariant_across_seams_and_outer_edges() {
+    let grid = Grid::from_bbox([0.0, 0.0, 2.0, 2.0], 2, 2, GridKind::Planar).unwrap();
+    // Includes 4-tile interior corner (1, 1), internal seams (1, 0.5) & (0.5, 1),
+    // and outer right/bottom/corner grid boundaries (2, 1.5), (0.5, 0), (2, 0).
+    let pts = ZoneGeometry::MultiPoint(vec![
+        [1.0, 1.0],
+        [1.0, 0.5],
+        [0.5, 1.0],
+        [2.0, 1.5],
+        [0.5, 0.0],
+        [2.0, 0.0],
+    ]);
+    let projected = PolygonMask::from_planar_geometry(&pts)
+        .unwrap()
+        .project(&grid);
+    let whole = projected.coverage_in(Window::new(0, 0, 2, 2)).unwrap();
+
+    for r in 0..2 {
+        for c in 0..2 {
+            let tile = projected.coverage_in(Window::new(c, r, 1, 1)).unwrap();
+            assert_eq!(
+                tile.at(0, 0),
+                whole.at(c, r),
+                "tile ({c}, {r}) disagreed with whole window"
+            );
+        }
+    }
+    assert_eq!(whole.sum(), 6.0);
+}
+
+#[test]
+fn mixed_line_and_multiple_points_accumulate_without_polygons_and_cap_with_polygons() {
+    let win = Window::new(0, 0, 1, 1);
+    let line = vec![[0.0, 0.0], [1.0, 1.0]];
+    let pts = [[0.5, 0.5], [0.25, 0.75]];
+
+    let no_poly = Coverage::rasterize(&[], std::slice::from_ref(&line), &pts, win).unwrap();
+    assert!((no_poly.at(0, 0) - (std::f64::consts::SQRT_2 + 2.0)).abs() < 1e-12);
+
+    let with_poly = Coverage::rasterize(&[sq(0.0, 0.0, 0.5, 0.5)], &[line], &pts, win).unwrap();
+    assert_eq!(with_poly.at(0, 0), 1.0);
 }
