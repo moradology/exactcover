@@ -320,6 +320,11 @@ pub(crate) enum AreaModel {
     },
 }
 
+/// Maximum lattice nodes per axis for [`AreaModel::from_mapping`].
+const MAX_LATTICE_NODES: usize = 1025;
+/// Relative bilinear-vs-direct tolerance that triggers lattice refinement.
+const LATTICE_REL_TOL: f64 = 1e-6;
+
 impl AreaModel {
     /// Exact closed-form model for an axis-aligned WGS84 **geographic** (degrees) grid:
     /// per-row authalic band areas. Rotated grids fall back to [`Self::from_mapping`] with an
@@ -385,7 +390,8 @@ impl AreaModel {
     }
 
     /// General model for any projected / rotated grid: evaluates the exact WGS84 Jacobian on a
-    /// 5×5 lattice of in-window pixel centres.
+    /// adaptively refined lattice (5 nodes per axis, doubling up to 1025 until bilinear
+    /// interpolation matches the direct Jacobian at node midpoints within `1e-6`).
     pub(crate) fn from_mapping(
         p2c: &Affine2D,
         c0: usize,
@@ -397,35 +403,83 @@ impl AreaModel {
         if win_w == 0 || win_h == 0 {
             return Self::Constant(0.0);
         }
-        let nx = if win_w <= 1 { 1 } else { 5 };
-        let ny = if win_h <= 1 { 1 } else { 5 };
-        let mut vals = Vec::with_capacity(nx * ny);
-        let mut min_a = f64::INFINITY;
-        let mut max_a = 0.0_f64;
-        let mut sum_a = 0.0_f64;
-        let mut valid_nodes = 0usize;
-        for iy in 0..ny {
-            let fy = if ny == 1 {
+        let area_at_frac = |fx: f64, fy: f64| -> f64 {
+            let col = c0 as f64 + fx * ((win_w.saturating_sub(1)) as f64);
+            let row = r0 as f64 + fy * ((win_h.saturating_sub(1)) as f64);
+            wgs84_projected_pixel_area_m2(&crs_to_lonlat, p2c, col, row)
+        };
+        let frac = |i: usize, n: usize| {
+            if n <= 1 {
                 0.0
             } else {
-                iy as f64 / (ny - 1) as f64
-            };
-            let row = r0 as f64 + fy * ((win_h - 1) as f64);
-            for ix in 0..nx {
-                let fx = if nx == 1 {
-                    0.0
-                } else {
-                    ix as f64 / (nx - 1) as f64
-                };
-                let col = c0 as f64 + fx * ((win_w - 1) as f64);
-                let a = wgs84_projected_pixel_area_m2(&crs_to_lonlat, p2c, col, row);
-                if a > 0.0 {
-                    min_a = min_a.min(a);
-                    max_a = max_a.max(a);
-                    sum_a += a;
-                    valid_nodes += 1;
+                i as f64 / (n - 1) as f64
+            }
+        };
+        let mut nx = if win_w <= 1 { 1 } else { 5 };
+        let mut ny = if win_h <= 1 { 1 } else { 5 };
+        let mut vals;
+        let mut min_a;
+        let mut max_a;
+        let mut sum_a;
+        let mut valid_nodes;
+        loop {
+            vals = Vec::with_capacity(nx * ny);
+            min_a = f64::INFINITY;
+            max_a = 0.0_f64;
+            sum_a = 0.0_f64;
+            valid_nodes = 0usize;
+            for iy in 0..ny {
+                for ix in 0..nx {
+                    let a = area_at_frac(frac(ix, nx), frac(iy, ny));
+                    if a > 0.0 {
+                        min_a = min_a.min(a);
+                        max_a = max_a.max(a);
+                        sum_a += a;
+                        valid_nodes += 1;
+                    }
+                    vals.push(a);
                 }
-                vals.push(a);
+            }
+            // Compare bilinear interpolation with the direct Jacobian at node midpoints along
+            // each axis; refine (double) only the axes that miss the tolerance.
+            let (mut refine_x, mut refine_y) = (false, false);
+            let can_x = nx > 1 && nx < MAX_LATTICE_NODES && nx <= win_w;
+            let can_y = ny > 1 && ny < MAX_LATTICE_NODES && ny <= win_h;
+            let rel_err = |direct: f64, interp: f64| {
+                direct > 0.0 && interp > 0.0 && (direct - interp).abs() / direct > LATTICE_REL_TOL
+            };
+            if can_x {
+                'x: for iy in 0..ny {
+                    for ix in 0..nx - 1 {
+                        let interp = 0.5 * (vals[iy * nx + ix] + vals[iy * nx + ix + 1]);
+                        let fx = 0.5 * (frac(ix, nx) + frac(ix + 1, nx));
+                        if rel_err(area_at_frac(fx, frac(iy, ny)), interp) {
+                            refine_x = true;
+                            break 'x;
+                        }
+                    }
+                }
+            }
+            if can_y {
+                'y: for iy in 0..ny - 1 {
+                    for ix in 0..nx {
+                        let interp = 0.5 * (vals[iy * nx + ix] + vals[(iy + 1) * nx + ix]);
+                        let fy = 0.5 * (frac(iy, ny) + frac(iy + 1, ny));
+                        if rel_err(area_at_frac(frac(ix, nx), fy), interp) {
+                            refine_y = true;
+                            break 'y;
+                        }
+                    }
+                }
+            }
+            if !refine_x && !refine_y {
+                break;
+            }
+            if refine_x {
+                nx = ((nx - 1) * 2 + 1).min(MAX_LATTICE_NODES);
+            }
+            if refine_y {
+                ny = ((ny - 1) * 2 + 1).min(MAX_LATTICE_NODES);
             }
         }
         if valid_nodes == 0 {
@@ -764,7 +818,7 @@ impl CellAreas {
     }
 
     /// Areas for any projected or rotated grid: the exact WGS84 Jacobian of `to_lonlat` (grid
-    /// coordinates to `(lon, lat)` degrees) on a 5×5 lattice of in-window pixel centres,
+    /// coordinates to `(lon, lat)` degrees) on an adaptively refined lattice of in-window pixel centres,
     /// interpolated bilinearly (constant when the variation is below `1e-6`).
     pub fn from_mapping(
         grid: &Grid,
@@ -1597,6 +1651,25 @@ const THREADED_SCAN_MIN_CELLS: usize = 65_536;
 #[cfg(any(test, all(feature = "parallel", not(target_arch = "wasm32"))))]
 const THREADED_SCAN_MIN_ROWS: usize = 16;
 
+/// Window-relative row span `[lo, hi)` that a polygon's finite vertices can touch.
+fn polygon_row_span(poly: &[Ring], r0: i64, win_h: usize) -> (usize, usize) {
+    let (mut y_min, mut y_max) = (f64::INFINITY, f64::NEG_INFINITY);
+    for &[x, y] in poly.iter().flatten() {
+        if x.is_finite() && y.is_finite() {
+            y_min = y_min.min(y);
+            y_max = y_max.max(y);
+        }
+    }
+    if y_min > y_max {
+        return (0, 0);
+    }
+    let h = win_h as i64;
+    let lo = ((y_min.floor() - r0 as f64).max(0.0) as i64).min(h);
+    // One spare row guards against float rounding at the bottom edge.
+    let hi = ((y_max.ceil() - r0 as f64 + 1.0).max(0.0) as i64).min(h);
+    (lo as usize, hi.max(lo) as usize)
+}
+
 /// Accumulate exact polygon coverage into `cov` (length `win_w * win_h`, already validated).
 fn rasterize_polygons_into<P: AsRef<[Ring]>>(
     polygons_px: &[P],
@@ -1629,8 +1702,13 @@ fn rasterize_polygons_into<P: AsRef<[Ring]>>(
             if !polygon_has_area(poly) {
                 continue;
             }
-            st.area[..n_px].fill(0.0);
-            st.run_delta[..n_delta].fill(0.0);
+            // Only this polygon's own row span (clamped to the window) is zeroed and scanned.
+            let (lo, hi) = polygon_row_span(poly, r0_i, win_h);
+            if lo >= hi {
+                continue;
+            }
+            st.area[lo * win_w..hi * win_w].fill(0.0);
+            st.run_delta[lo * stride_delta..hi * stride_delta].fill(0.0);
 
             for (ring_idx, ring) in poly.iter().enumerate() {
                 if ring.len() < 3 {
@@ -1712,21 +1790,29 @@ fn rasterize_polygons_into<P: AsRef<[Ring]>>(
                 }
             };
             #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-            if n_px >= THREADED_SCAN_MIN_CELLS && win_h >= THREADED_SCAN_MIN_ROWS {
-                let threads = std::thread::available_parallelism()
-                    .map(|p| p.get().clamp(2, 8))
-                    .unwrap_or(4);
-                let rows_per = win_h.div_ceil(threads);
-                std::thread::scope(|s| {
-                    for (ci, cov_chunk) in cov.chunks_mut(rows_per * win_w).enumerate() {
-                        s.spawn(move || scan_rows(ci * rows_per, cov_chunk));
-                    }
-                });
-            } else {
-                scan_rows(0, cov);
+            {
+                let span_rows = hi - lo;
+                if span_rows * win_w >= THREADED_SCAN_MIN_CELLS
+                    && span_rows >= THREADED_SCAN_MIN_ROWS
+                {
+                    let threads = std::thread::available_parallelism()
+                        .map(|p| p.get().clamp(2, 8))
+                        .unwrap_or(4);
+                    let rows_per = span_rows.div_ceil(threads);
+                    std::thread::scope(|s| {
+                        for (ci, cov_chunk) in cov[lo * win_w..hi * win_w]
+                            .chunks_mut(rows_per * win_w)
+                            .enumerate()
+                        {
+                            s.spawn(move || scan_rows(lo + ci * rows_per, cov_chunk));
+                        }
+                    });
+                } else {
+                    scan_rows(lo, &mut cov[lo * win_w..hi * win_w]);
+                }
             }
             #[cfg(not(all(feature = "parallel", not(target_arch = "wasm32"))))]
-            scan_rows(0, cov);
+            scan_rows(lo, &mut cov[lo * win_w..hi * win_w]);
         }
 
         // Shrink oversized thread-local scratch buffers so blocking pool threads never retain
@@ -1806,21 +1892,25 @@ fn rasterize_indexed_polygons_into(
             continue;
         }
 
+        // Only rows inside the polygon's own span can hold deltas/areas; scanning the rest of
+        // the window would make multi-part inputs O(parts × window).
+        let (lo, hi) = poly.row_span(r0_i, r1_i);
         if !cov_initialized {
-            for ((cov_row, delta_row), area_row) in cov
-                .chunks_exact_mut(win_w)
-                .zip(delta_buf.chunks_exact_mut(stride_delta))
-                .zip(area_buf.chunks_exact_mut(win_w))
-            {
+            // First polygon: rows outside its span must still be initialized to zero.
+            cov[..lo * win_w].fill(0.0);
+            cov[hi * win_w..].fill(0.0);
+        }
+        let rows = cov[lo * win_w..hi * win_w]
+            .chunks_exact_mut(win_w)
+            .zip(delta_buf[lo * stride_delta..hi * stride_delta].chunks_exact_mut(stride_delta))
+            .zip(area_buf[lo * win_w..hi * win_w].chunks_exact_mut(win_w));
+        if !cov_initialized {
+            for ((cov_row, delta_row), area_row) in rows {
                 scan_coverage_row_first_and_clear(delta_row, area_row, cov_row);
             }
             cov_initialized = true;
         } else {
-            for ((cov_row, delta_row), area_row) in cov
-                .chunks_exact_mut(win_w)
-                .zip(delta_buf.chunks_exact_mut(stride_delta))
-                .zip(area_buf.chunks_exact_mut(win_w))
-            {
+            for ((cov_row, delta_row), area_row) in rows {
                 scan_coverage_row_add_and_clear(delta_row, area_row, cov_row);
             }
         }

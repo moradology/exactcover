@@ -144,6 +144,17 @@ impl IndexedPolygon {
         true
     }
 
+    /// Window-relative row span `[lo, hi)` (clamped to `[0, r1 - r0)`) that edges of this polygon
+    /// can touch. Rows outside it receive no `area` / `run_delta` writes and need no scan.
+    #[inline]
+    pub(crate) fn row_span(&self, r0: i64, r1: i64) -> (usize, usize) {
+        let h = (r1 - r0).max(0);
+        let lo = ((self.y_min.floor() - r0 as f64).max(0.0) as i64).min(h);
+        // One spare row guards against float rounding at the bottom edge.
+        let hi = ((self.y_max.ceil() - r0 as f64 + 1.0).max(0.0) as i64).min(h);
+        (lo as usize, hi.max(lo) as usize)
+    }
+
     /// Visit every edge overlapping rows `[r0, r1)` in **exact canonical order** (identical to
     /// `rasterize_polygons_into`), preserving bit-identical floating-point accumulation.
     #[inline]
