@@ -1,6 +1,6 @@
 [package]
 name = "exactcover"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
@@ -16,7 +16,7 @@ all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
-isoline = { version = "0.1", default-features = false }
+isoline = { version = "0.1.1", default-features = false }
 pure-proj = { version = "0.1", default-features = false }
 geo-types = { version = "0.7.9", default-features = false, optional = true }
 serde_json = { version = "1", optional = true }
