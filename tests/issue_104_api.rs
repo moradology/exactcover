@@ -269,3 +269,26 @@ fn affine_from_bbox_validates_like_grid_from_bbox() {
         );
     }
 }
+
+#[test]
+fn burner_reproject_keeps_cumulative_dropped_vertices() {
+    let grid = unit_grid(8);
+    let mode = BurnMode::Constant {
+        fill_value: 1,
+        background: 0,
+        all_touched: false,
+    };
+    let mut burner = Burner::new(&grid, mode).unwrap().reproject(partial);
+    burner
+        .push(&ZoneFeature::new(square(-1.0, 1.0, 3.0)))
+        .unwrap();
+    assert_eq!(burner.dropped_vertices(), 2);
+    // Swapping the transform must not reset the documented cumulative count.
+    let mut burner = burner.reproject(partial);
+    assert_eq!(burner.dropped_vertices(), 2);
+    burner
+        .push(&ZoneFeature::new(ZoneGeometry::Point([-3.0, 1.0])))
+        .unwrap();
+    assert_eq!(burner.dropped_vertices(), 3);
+    burner.finish().unwrap();
+}

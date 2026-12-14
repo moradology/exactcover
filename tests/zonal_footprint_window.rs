@@ -2,9 +2,9 @@
 //! never the whole grid.
 
 use exactcover::{
-    AreaWeights, BandData, BandStats, CellAreas, Coverage, Error, Grid, GridKind, Histogram,
-    HistogramSpec, PolygonMask, StatScalar, StatsOptions, Weighting, ZonalWeights, ZoneGeometry,
-    weighted_stats, zonal_band_stats, zonal_stats, zonal_stats_band,
+    AreaWeights, BandData, BandStats, CellAreas, Coverage, Error, GeomMeasure, Grid, GridKind,
+    Histogram, HistogramSpec, PolygonMask, StatScalar, StatsOptions, Weighting, ZonalWeights,
+    ZoneGeometry, weighted_stats, zonal_band_stats, zonal_stats, zonal_stats_band,
 };
 
 /// Axis-aligned rectangle in pixel coordinates (row 0 at the top), as a planar zone for a grid of
@@ -259,6 +259,32 @@ fn assert_stats_match(name: &str, got: &BandStats, want: &BandStats) {
         close(got.valid_pixels.as_f64(), want.valid_pixels.as_f64(), REL),
         "{name}: valid px"
     );
+    match (got.measure, want.measure) {
+        (GeomMeasure::Polygon { area_m2: Some(g) }, GeomMeasure::Polygon { area_m2: Some(w) }) => {
+            assert!(close(g, w, 1e-9), "{name}: area {g} vs {w}")
+        }
+        (GeomMeasure::Line { length_m: g }, GeomMeasure::Line { length_m: w }) => {
+            assert!(close(g, w, 1e-9), "{name}: length {g} vs {w}");
+        }
+        (g, w) => assert_eq!(g, w, "{name}: measure"),
+    }
+    assert_eq!(
+        got.residual_pixel_set, want.residual_pixel_set,
+        "{name}: residual_pixel_set"
+    );
+    match (&got.categories, &want.categories) {
+        (Some(g), Some(w)) => {
+            assert_eq!(g.len(), w.len(), "{name}: categories");
+            for (g, w) in g.iter().zip(w) {
+                assert_eq!(g.value, w.value, "{name}: category value");
+                assert!(
+                    close(g.count, w.count, REL),
+                    "{name}: category {g:?} vs {w:?}"
+                );
+            }
+        }
+        (g, w) => assert_eq!(g, w, "{name}: categories"),
+    }
 }
 
 /// Non-rectangular zones (in grid coordinates) at shifted, edge-touching, partially outside,
@@ -346,15 +372,21 @@ fn windowed_zonal_matches_full_grid_oracle() {
             Grid::from_bbox([10.0, 40.0, 18.0, 46.0], 32, 24, GridKind::Geographic).unwrap(),
         ),
     ];
+    let opts_cat =
+        StatsOptions::rio_tiler().with_histogram(HistogramSpec::Categorical { categories: None });
     for (gname, grid) in &grids {
         let [x0, y0, x1, y1] = grid.bbox();
         let (w, h) = (grid.width() as usize, grid.height() as usize);
         let band = oracle_band(w, h);
         for (cname, geom) in oracle_cases(x0, y0, x1 - x0, y1 - y0) {
             let mask = PolygonMask::from_geometry(&geom).unwrap();
-            for weighting in [Weighting::Area, Weighting::Coverage] {
-                let opts = opts_base.clone().with_weighting(weighting);
-                let name = format!("{gname}/{cname}/{weighting:?}");
+            for (weighting, hist, base) in [
+                (Weighting::Area, "bins", &opts_base),
+                (Weighting::Coverage, "bins", &opts_base),
+                (Weighting::Coverage, "categorical", &opts_cat),
+            ] {
+                let opts = base.clone().with_weighting(weighting);
+                let name = format!("{gname}/{cname}/{weighting:?}/{hist}");
                 let want = full_grid_reference(grid, &mask, &band, &opts);
                 let got = zonal_stats_band(grid, &mask, &band, &opts, None).unwrap();
                 assert_stats_match(&name, &got, &want);
@@ -440,4 +472,99 @@ fn small_polygon_on_8192_grid_uses_footprint_not_grid() {
     let whole = mask(&[[0.0, 0.0, n as f64, n as f64]], n);
     let err = zonal_stats_band(&grid, &whole, &band, &opts, None).unwrap_err();
     assert!(matches!(err, Error::WindowTooLarge { .. }), "{err:?}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Lines and points
+// ---------------------------------------------------------------------------------------------
+
+fn planar(w: usize, h: usize) -> Grid {
+    Grid::from_bbox(
+        [0.0, 0.0, w as f64, h as f64],
+        w as u32,
+        h as u32,
+        GridKind::Planar,
+    )
+    .unwrap()
+}
+
+#[test]
+fn line_footprint_respects_max_cells() {
+    let n = 64;
+    let grid = planar(n, n);
+    let band = vec![2.0_f32; n * n];
+    // A 4-pixel horizontal line through row 40 (y = 23.5): a small (padded) footprint window.
+    let line = ZoneGeometry::LineString(vec![[10.0, 23.5], [14.0, 23.5]]);
+    let m = PolygonMask::from_geometry(&line).unwrap();
+    let probe = StatsOptions::default().with_max_cells(1);
+    let Error::WindowTooLarge { width, height, .. } =
+        zonal_stats_band(&grid, &m, &band, &probe, None).unwrap_err()
+    else {
+        panic!("expected WindowTooLarge");
+    };
+    let cells = width * height;
+    assert!(cells < 16, "footprint {width}x{height} should stay local");
+    let opts = StatsOptions::default().with_max_cells(cells);
+    let stats = zonal_stats_band(&grid, &m, &band, &opts, None).unwrap();
+    assert_eq!(stats.mean, Some(2.0));
+    assert!(
+        matches!(stats.measure, GeomMeasure::Line { length_m } if close(length_m, 4.0, 1e-12)),
+        "{:?}",
+        stats.measure
+    );
+    let err =
+        zonal_stats_band(&grid, &m, &band, &opts.with_max_cells(cells - 1), None).unwrap_err();
+    assert!(matches!(err, Error::WindowTooLarge { .. }), "{err:?}");
+}
+
+/// A raised `max_cells` must reach the line-length rasterizers too, not only coverage.
+#[test]
+fn line_footprint_honours_raised_max_cells() {
+    let w = Coverage::DEFAULT_MAX_CELLS + 1;
+    let grid = planar(w, 1);
+    let band = vec![0.0_f32; w];
+    let line = ZoneGeometry::LineString(vec![[0.0, 0.5], [w as f64, 0.5]]);
+    let m = PolygonMask::from_geometry(&line).unwrap();
+    let err = zonal_stats_band(&grid, &m, &band, &StatsOptions::default(), None).unwrap_err();
+    assert!(matches!(err, Error::WindowTooLarge { .. }), "{err:?}");
+    let opts = StatsOptions::default().with_max_cells(w);
+    let stats = zonal_stats_band(&grid, &m, &band, &opts, None).unwrap();
+    assert!(
+        matches!(stats.measure, GeomMeasure::Line { length_m } if close(length_m, w as f64, 1e-9)),
+        "{:?}",
+        stats.measure
+    );
+}
+
+#[test]
+fn disjoint_points_need_no_cells() {
+    let n = 64;
+    let grid = planar(n, n);
+    let band = vec![1.0_f32; n * n];
+    let opts = StatsOptions::default().with_max_cells(0);
+    for geom in [
+        ZoneGeometry::Point([-5.0, 10.0]),
+        ZoneGeometry::Point([10.0, 100.0]),
+        // Opposite sides of the grid: padded bounds would span the whole grid.
+        ZoneGeometry::MultiPoint(vec![[-5.0, -5.0], [n as f64 + 5.0, n as f64 + 5.0]]),
+    ] {
+        let m = PolygonMask::from_geometry(&geom).unwrap();
+        let stats = zonal_stats_band(&grid, &m, &band, &opts, None).unwrap();
+        assert_eq!(stats.count.as_f64(), 0.0, "{geom:?}");
+        assert_eq!(stats.mean, None, "{geom:?}");
+    }
+}
+
+#[test]
+fn multipoint_with_disjoint_member_uses_inside_footprint() {
+    let n = 64;
+    let grid = planar(n, n);
+    let band: Vec<f32> = (0..n * n).map(|i| i as f32).collect();
+    // One point in cell (col 3, row 60), one far outside on the opposite side.
+    let geom = ZoneGeometry::MultiPoint(vec![[3.5, 3.5], [n as f64 + 50.0, n as f64 + 50.0]]);
+    let m = PolygonMask::from_geometry(&geom).unwrap();
+    let opts = StatsOptions::default().with_max_cells(9);
+    let stats = zonal_stats_band(&grid, &m, &band, &opts, None).unwrap();
+    assert_eq!(stats.count.as_f64(), 1.0);
+    assert_eq!(stats.mean, Some((60 * n + 3) as f64));
 }

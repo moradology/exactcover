@@ -1069,7 +1069,10 @@ fn weighted_stats_inner<P: PixelReader>(
             .hist_dtype()
             .or(P::Sample::HIST_DTYPE)
             .unwrap_or_else(|| {
-                if all_unit {
+                // The dtype only shapes histogram edges: skip inference without one.
+                if opts.histogram.is_none() {
+                    HistDtype::Float64
+                } else if all_unit {
                     HistDtype::infer(
                         unit_keys
                             .iter()
@@ -1658,7 +1661,7 @@ fn zonal_reduce_with(
             }
         }
         Some(GeomKind::Line) => {
-            line_len_m = projected.line_lengths_in(win, to_lonlat)?;
+            line_len_m = projected.line_lengths_in(win, to_lonlat, max_cells)?;
             Geom::Line {
                 line_len_m: &line_len_m,
             }

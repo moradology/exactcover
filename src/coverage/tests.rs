@@ -809,6 +809,7 @@ fn geodesic_line_lengths_reject_hostile_window() {
         0,
         huge,
         huge,
+        MAX_COVERAGE_WINDOW_CELLS,
         |x, y| (x, y),
     );
     assert!(matches!(res, Err(Error::WindowTooLarge { .. })));

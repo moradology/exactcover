@@ -439,7 +439,9 @@ where
     {
         Burner {
             grid: self.grid,
-            projector: GridProjector::with_transform(self.grid, to_grid),
+            // Keep the documented cumulative count across a transform swap.
+            projector: GridProjector::with_transform(self.grid, to_grid)
+                .with_dropped(self.projector.dropped_vertices()),
             mode_name: self.mode_name,
             state: self.state,
             max_bytes: self.max_bytes,

@@ -1822,7 +1822,11 @@ impl BandStatsAcc {
             dtype,
         } = self;
         let unscale = transform.unscale();
+        // The dtype only shapes histogram edges: skip (possibly O(n)) inference without one.
         let rule = |infer: &dyn Fn() -> HistDtype| {
+            if opts.histogram.is_none() {
+                return HistDtype::Float64;
+            }
             opts.hist_dtype().unwrap_or_else(|| match dtype {
                 DtypeRule::Sample(st) => HistDtype::for_sample_type(st, unscale),
                 DtypeRule::Infer => infer(),

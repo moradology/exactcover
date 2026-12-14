@@ -2075,12 +2075,13 @@ pub(crate) fn rasterize_line_geodesic_lengths_m_with<F>(
     r0: usize,
     win_w: usize,
     win_h: usize,
+    max_cells: usize,
     mut pixel_to_lonlat: F,
 ) -> Result<Vec<f64>>
 where
     F: FnMut(f64, f64) -> (f64, f64),
 {
-    let n_px = checked_window_cells(c0, r0, win_w, win_h, MAX_COVERAGE_WINDOW_CELLS)?;
+    let n_px = checked_window_cells(c0, r0, win_w, win_h, max_cells)?;
     let mut len_m = vec![0.0_f64; n_px];
     if win_w == 0 || win_h == 0 || lines_px.is_empty() {
         return Ok(len_m);
@@ -2116,8 +2117,9 @@ pub(crate) fn rasterize_line_planar_lengths(
     lines_px: &[Ring],
     p2c: &Affine2D,
     (c0, r0, win_w, win_h): (usize, usize, usize, usize),
+    max_cells: usize,
 ) -> Result<Vec<f64>> {
-    let n_px = checked_window_cells(c0, r0, win_w, win_h, MAX_COVERAGE_WINDOW_CELLS)?;
+    let n_px = checked_window_cells(c0, r0, win_w, win_h, max_cells)?;
     let mut len = vec![0.0_f64; n_px];
     if n_px == 0 {
         return Ok(len);
@@ -3035,7 +3037,11 @@ impl ProjectedMask {
     /// the planar length in grid units is returned. Use [`Self::line_lengths_m_with`] for
     /// projected grids.
     pub fn line_lengths_m(&self) -> Result<Vec<f64>> {
-        self.line_lengths_in(self.window.unwrap_or_default(), None)
+        self.line_lengths_in(
+            self.window.unwrap_or_default(),
+            None,
+            MAX_COVERAGE_WINDOW_CELLS,
+        )
     }
 
     /// Geodesic WGS84 length (m) of the lines inside each cell, mapping grid coordinates to
@@ -3045,13 +3051,18 @@ impl ProjectedMask {
         &self,
         to_lonlat: impl Fn(f64, f64) -> (f64, f64),
     ) -> Result<Vec<f64>> {
-        self.line_lengths_in(self.window.unwrap_or_default(), Some(&to_lonlat))
+        self.line_lengths_in(
+            self.window.unwrap_or_default(),
+            Some(&to_lonlat),
+            MAX_COVERAGE_WINDOW_CELLS,
+        )
     }
 
     pub(crate) fn line_lengths_in(
         &self,
         w: Window,
         to_lonlat: Option<&dyn Fn(f64, f64) -> (f64, f64)>,
+        max_cells: usize,
     ) -> Result<Vec<f64>> {
         let t = self.grid.affine();
         let lengths = |f: &dyn Fn(f64, f64) -> (f64, f64)| {
@@ -3061,6 +3072,7 @@ impl ProjectedMask {
                 w.row0,
                 w.width,
                 w.height,
+                max_cells,
                 |px, py| {
                     let (x, y) = t.forward(px, py);
                     f(x, y)
@@ -3074,6 +3086,7 @@ impl ProjectedMask {
                 &self.lines_px,
                 &t,
                 (w.col0, w.row0, w.width, w.height),
+                max_cells,
             ),
         }
     }
@@ -3752,6 +3765,13 @@ where
         self.dropped.load(Ordering::Relaxed)
     }
 
+    /// Seed the dropped counter (e.g. to carry a cumulative count across a projector swap).
+    #[must_use]
+    pub(crate) fn with_dropped(self, n: usize) -> Self {
+        self.dropped.store(n, Ordering::Relaxed);
+        self
+    }
+
     /// Record one source vertex or point that could not be placed.
     #[inline]
     fn count_dropped(&self) {
@@ -4267,9 +4287,9 @@ impl PolygonMask {
                     let bc = c.clamp(0.0, (proj.width - 1) as f64);
                     let br = r.clamp(0.0, (proj.height - 1) as f64);
                     bounds.include_padded(bc, br, 1.0);
-                } else {
-                    bounds.include_padded(c, r, 1.0);
                 }
+                // Points outside the accepted tolerance cover no cell: they must not widen
+                // the footprint window.
                 pts_px.push([c, r]);
             } else {
                 proj.count_dropped();

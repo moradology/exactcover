@@ -304,6 +304,7 @@ fn q1_q2_q3_zero_cov_categorical_and_point_line_semantics() {
         0,
         100,
         100,
+        crate::coverage::MAX_COVERAGE_WINDOW_CELLS,
         |px, py| {
             let (x, y) = p2c.forward(px, py);
             to_lonlat(x, y)
@@ -692,7 +693,7 @@ fn streaming_zonal_acc_and_valid_percent_snapping_edge_cases() {
 #[test]
 fn nonfinite_line_cell_edge_propagates_error() {
     let line = vec![[0.0, 0.5], [2.0, 0.5]];
-    let err = rasterize_line_geodesic_lengths_m_with(&[line], 0, 0, 2, 1, |px, py| {
+    let err = rasterize_line_geodesic_lengths_m_with(&[line], 0, 0, 2, 1, usize::MAX, |px, py| {
         if (px - 1.0).abs() < 1e-9 {
             (f64::NAN, f64::NAN)
         } else {
