@@ -59,7 +59,7 @@ let zone = PolygonMask::from_lonlat_geojson(&serde_json::json!({
     "coordinates": [[[0.5, 60.5], [2.5, 60.5], [2.5, 62.5], [0.5, 62.5], [0.5, 60.5]]]
 }))?;
 let stats = zone.zonal_stats(&grid, &band)?;
-println!("area-weighted mean = {:?}, p98 = {:?}", stats.mean, stats.percentile(98.0));
+println!("area-weighted mean = {:?}, median = {:?}", stats.mean, stats.median);
 assert!(stats.mean.is_some());
 # Ok(())
 # }
@@ -80,9 +80,11 @@ assert!(stats.mean.is_some());
   wrapping on geographic grids.
 - **Zonal statistics** (`zonal_stats`, `zonal_stats_band`, `weighted_stats`,
   `BandStatsAcc`, `StreamingZonalAcc`): coverage- and area-weighted count, sum,
-  mean, standard deviation, min/max, and quantiles, with tile and streaming
-  accumulators. Histograms (`HistogramSpec`, `histogram::Binner`) match
-  `numpy.histogram` binning.
+  mean, standard deviation, min/max, and median, with tile and streaming
+  accumulators. Percentiles and histograms (`HistogramSpec`, `histogram::Binner`,
+  matching `numpy.histogram` binning) are opt-in via `StatsOptions::with_percentiles` /
+  `with_histogram`, or `StatsOptions::rio_tiler()` for rio-tiler's defaults. Coverage is
+  rasterized only over each zone's footprint, never the whole grid.
 - **Burning** (`Burner`): constant, class-ID, instance-ID, and fractional-coverage
   modes with `last`/`first`/`min`/`max` overlap rules.
 
@@ -101,9 +103,14 @@ let mut burner = Burner::new(&grid, mode)
 for feature in &features {
     burner.push(feature).unwrap();
 }
+assert_eq!(burner.dropped_vertices(), 0);
 let labels = burner.finish().unwrap();
 assert_eq!(labels.data, LabelData::I32(vec![0; 16]));
 ```
+
+Vertices the closure cannot map (`None` or non-finite) are dropped during projection and
+burning and counted by `ProjectedMask::dropped_vertices` / `Burner::dropped_vertices`; zonal
+statistics with a `CrsMapping` reject such zones with `Error::InvalidGeometry`.
 
 ## Features and support
 

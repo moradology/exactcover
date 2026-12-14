@@ -29,7 +29,8 @@
 //! | Stage | Entry points | Closure signature | Failure signal & effect |
 //! | --- | --- | --- | --- |
 //! | Ingest | [`PolygonMask::from_geometry_with`], [`PolygonMask::from_geojson_with`] | `Fn(f64, f64) -> Option<(f64, f64)>` | `None` or non-finite **fails** with [`Error::InvalidInput`] |
-//! | Project & burn | [`PolygonMask::project_with`], [`PolygonMask::rasterize_all_touched_with`], [`PolygonMask::rasterize_all_touched_bits_with`], [`Burner::reproject`], [`CrsMapping::lonlat_to_grid`] | `Fn(f64, f64) -> Option<(f64, f64)>` | `None` or non-finite **silently drops** the unprojectable vertex/point |
+//! | Project & burn | [`PolygonMask::project_with`], [`PolygonMask::rasterize_all_touched_with`], [`PolygonMask::rasterize_all_touched_bits_with`], [`Burner::reproject`] | `Fn(f64, f64) -> Option<(f64, f64)>` | `None` or non-finite **drops** the unprojectable vertex/point; the count is reported by [`ProjectedMask::dropped_vertices`] (via `project_with`) and [`Burner::dropped_vertices`] |
+//! | Zonal | [`CrsMapping::lonlat_to_grid`] in [`zonal_stats`], [`zonal_stats_band`], [`zonal_band_stats`] | `Fn(f64, f64) -> Option<(f64, f64)>` | `None` or non-finite on any vertex/point **fails** with [`Error::InvalidGeometry`] |
 //! | Area & geodesic | [`CellAreas::from_mapping`], [`ProjectedMask::integrate_area_with`], [`ProjectedMask::integrate_area_for_with`], [`ProjectedMask::line_lengths_m_with`], [`CrsMapping::grid_to_lonlat`] | `Fn(f64, f64) -> (f64, f64)` | Non-finite (`NaN`) signals an unmappable point (`CellAreas` skips invalid lattice nodes; area/length integrators fail with [`Error::InvalidGeometry`]) |
 //!
 //! ## Cargo features

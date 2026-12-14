@@ -304,6 +304,7 @@ fn q1_q2_q3_zero_cov_categorical_and_point_line_semantics() {
         0,
         100,
         100,
+        crate::coverage::MAX_COVERAGE_WINDOW_CELLS,
         |px, py| {
             let (x, y) = p2c.forward(px, py);
             to_lonlat(x, y)
@@ -386,7 +387,7 @@ fn radix_sort_and_unit_fast_path_match_general_weighted_stats() {
         .map(|i| (((i * 7919 + 104729) % 2000) as f32 - 1000.0) * 0.013)
         .collect();
 
-    let opts = StatsOptions::default();
+    let opts = StatsOptions::rio_tiler();
     let a900 = const_areas(900.0);
     // Unit-weight fast path (all c == 1.0, constant area) vs the general variable-area path
     // (the same 900 m² per cell supplied as precomputed covered areas).
@@ -464,11 +465,11 @@ fn radix_sort_and_unit_fast_path_match_general_weighted_stats() {
     // Verify histogram upper edge pinning never drops max_v due to float rounding (Fix #5)
     let a1 = const_areas(1.0);
     let opts_h = StatsOptions {
-        histogram: HistogramSpec::Bins {
+        histogram: Some(HistogramSpec::Bins {
             count: 3,
             range: Some((0.3, 1.0)),
             dtype: None,
-        },
+        }),
         weighting: Weighting::Coverage,
         ..StatsOptions::default()
     };
@@ -494,13 +495,15 @@ fn radix_sort_and_unit_fast_path_match_general_weighted_stats() {
         &[-4.440528e-8_f32, 27.136889_f32],
         &cov(2, 1, &[1.0; 2]),
         poly_weights(&a1, None),
-        &StatsOptions::default().with_weighting(Weighting::Coverage),
+        &StatsOptions::default()
+            .with_histogram(HistogramSpec::bins(10))
+            .with_weighting(Weighting::Coverage),
     )
     .unwrap();
     assert_eq!(
         hist_total(&st_h2),
         2.0,
-        "max_v dropped on default 10 bins: {:?}",
+        "max_v dropped on 10 auto bins: {:?}",
         st_h2.histogram
     );
 }
@@ -690,7 +693,7 @@ fn streaming_zonal_acc_and_valid_percent_snapping_edge_cases() {
 #[test]
 fn nonfinite_line_cell_edge_propagates_error() {
     let line = vec![[0.0, 0.5], [2.0, 0.5]];
-    let err = rasterize_line_geodesic_lengths_m_with(&[line], 0, 0, 2, 1, |px, py| {
+    let err = rasterize_line_geodesic_lengths_m_with(&[line], 0, 0, 2, 1, usize::MAX, |px, py| {
         if (px - 1.0).abs() < 1e-9 {
             (f64::NAN, f64::NAN)
         } else {

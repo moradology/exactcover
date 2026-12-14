@@ -78,19 +78,45 @@ impl Affine2D {
         [self.c, self.a, self.b, self.f, self.d, self.e]
     }
 
-    /// Build a north-up transform from `[min_x, min_y, max_x, max_y]` covering `width × height` pixels.
-    #[inline]
-    pub fn from_bbox(bbox: [f64; 4], width: usize, height: usize) -> Self {
-        let dx = (bbox[2] - bbox[0]) / width.max(1) as f64;
-        let dy = (bbox[3] - bbox[1]) / height.max(1) as f64;
-        Self {
+    /// Build a north-up transform mapping `width × height` pixels onto `[min_x, min_y, max_x,
+    /// max_y]`: pixel `(0, 0)`'s upper-left corner sits at `(min_x, max_y)`.
+    ///
+    /// Validated like [`Grid::from_bbox`](crate::Grid::from_bbox): fails with
+    /// [`Error::InvalidInput`](crate::Error::InvalidInput) when either dimension is zero, any
+    /// bbox value or the resulting pixel size is non-finite, or the bbox does not have
+    /// `min < max` on both axes.
+    ///
+    /// ```
+    /// use exactcover::Affine2D;
+    /// let t = Affine2D::from_bbox([0.0, 0.0, 10.0, 20.0], 5, 10).unwrap();
+    /// assert_eq!(t.to_gdal(), [0.0, 2.0, 0.0, 20.0, 0.0, -2.0]);
+    /// assert!(Affine2D::from_bbox([0.0, 0.0, 10.0, 20.0], 0, 10).is_err());
+    /// ```
+    pub fn from_bbox(bbox: [f64; 4], width: usize, height: usize) -> crate::Result<Self> {
+        use crate::Error;
+        if width == 0 || height == 0 {
+            return Err(Error::invalid(format!(
+                "grid dimensions must be non-zero (got {width}x{height})"
+            )));
+        }
+        let dx = (bbox[2] - bbox[0]) / width as f64;
+        let dy = (bbox[3] - bbox[1]) / height as f64;
+        if !(bbox.iter().all(|v| v.is_finite()) && dx.is_finite() && dy.is_finite()) {
+            return Err(Error::invalid(format!("grid bbox {bbox:?} is not finite")));
+        }
+        if dx <= 0.0 || dy <= 0.0 {
+            return Err(Error::invalid(format!(
+                "grid bbox {bbox:?} must have min < max on both axes"
+            )));
+        }
+        Ok(Self {
             a: dx,
             b: 0.0,
             c: bbox[0],
             d: 0.0,
             e: -dy,
             f: bbox[3],
-        }
+        })
     }
 
     /// Map pixel `(col, row)` to coordinate `(x, y)`.
@@ -230,7 +256,7 @@ mod tests {
         assert_eq!(t.to_gdal(), gt);
         assert!(t.is_axis_aligned());
         assert_eq!(Affine2D::from_matrix(t.to_matrix()), t);
-        let b = Affine2D::from_bbox([0.0, 0.0, 10.0, 20.0], 5, 10);
+        let b = Affine2D::from_bbox([0.0, 0.0, 10.0, 20.0], 5, 10).unwrap();
         assert_eq!(b.forward(0.0, 0.0), (0.0, 20.0));
         assert_eq!(b.forward(5.0, 10.0), (10.0, 0.0));
     }

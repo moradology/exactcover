@@ -32,7 +32,7 @@ fn bench<R>(name: &str, iters: usize, mut f: impl FnMut() -> R) -> Duration {
 }
 
 fn main() {
-    let opts = StatsOptions::default();
+    let opts = StatsOptions::rio_tiler();
 
     // 1024x1024 complex SAR tile (1,048,576 pixels)
     let w = 1024usize;

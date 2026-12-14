@@ -557,7 +557,7 @@ pub fn weighted_stats<T: Sample>(
     weights: ZonalWeights<'_>,
     opts: &StatsOptions,
 ) -> Result<BandStats> {
-    opts.histogram.validate()?;
+    opts.validate()?;
     let w = cov.window();
     let n = cov.as_slice().len();
     if pixels.len() != n {
@@ -592,7 +592,7 @@ pub fn weighted_band_stats(
     weights: ZonalWeights<'_>,
     opts: &StatsOptions,
 ) -> Result<BandStats> {
-    opts.histogram.validate()?;
+    opts.validate()?;
     let w = cov.window();
     let n = cov.as_slice().len();
     data.validate_exact_len("pixels", n)?;
@@ -625,7 +625,7 @@ fn weighted_stats_inner<P: PixelReader>(
         _ => None,
     };
     let w_eq_c = !(use_area_w || (geom_kind == GeomKind::Line && area_weighted));
-    let is_categorical = opts.histogram.is_categorical();
+    let is_categorical = opts.is_categorical();
 
     // Single pass over `cov`: count covered cells and detect whether every covered cell has
     // unit coverage (`c == 1.0`). Knowing `all_unit` up front avoids allocating `unit_keys` and
@@ -641,7 +641,7 @@ fn weighted_stats_inner<P: PixelReader>(
 
     if est_cap == 0 {
         let masked_out = total_geom_area_px.filter(|&a| a > COV_EPS).unwrap_or(0.0);
-        let dtype = opts.histogram.dtype().unwrap_or(HistDtype::Float64);
+        let dtype = opts.hist_dtype().unwrap_or(HistDtype::Float64);
         let mut bs = BandStats::empty(StatCount::Float(masked_out), opts, dtype);
         bs.measure = measure(geom_kind, 0.0, 0.0);
         return bs;
@@ -854,7 +854,7 @@ fn weighted_stats_inner<P: PixelReader>(
         let masked_out = total_geom_area_px
             .filter(|&a| a > COV_EPS)
             .unwrap_or(masked_pixels as f64);
-        let dtype = opts.histogram.dtype().unwrap_or(HistDtype::Float64);
+        let dtype = opts.hist_dtype().unwrap_or(HistDtype::Float64);
         let mut bs = BandStats::empty(StatCount::Float(masked_out), opts, dtype);
         bs.measure = measure(geom_kind, 0.0, 0.0);
         return bs;
@@ -1049,7 +1049,7 @@ fn weighted_stats_inner<P: PixelReader>(
                 area_m2: (geom_kind == GeomKind::Polygon).then_some(area_c),
             });
         };
-        if let Some(requested) = opts.histogram.categories() {
+        if let Some(requested) = opts.categories() {
             for &c_val in requested {
                 let key = OrderedF64::new(c_val);
                 let (cov_c, area_c) = cat_map.get(&key).copied().unwrap_or((0.0, 0.0));
@@ -1066,11 +1066,13 @@ fn weighted_stats_inner<P: PixelReader>(
         // T4: numeric histogram always reports coverage counts summing to `count`, in numpy's
         // bins (the values are sorted, so each bin is a run of them).
         let dtype = opts
-            .histogram
-            .dtype()
+            .hist_dtype()
             .or(P::Sample::HIST_DTYPE)
             .unwrap_or_else(|| {
-                if all_unit {
+                // The dtype only shapes histogram edges: skip inference without one.
+                if opts.histogram.is_none() {
+                    HistDtype::Float64
+                } else if all_unit {
                     HistDtype::infer(
                         unit_keys
                             .iter()
@@ -1090,7 +1092,7 @@ fn weighted_stats_inner<P: PixelReader>(
                     )
                 }
             });
-        let edges = opts.histogram.edges(Some((min_v, max_v)), dtype);
+        let edges = opts.hist_edges(Some((min_v, max_v)), dtype);
         let histogram = edges.map(|edges| {
             let value = |k: <P::Sample as crate::band_stats::sealed::Sealed>::SortKey| {
                 P::Sample::sort_key_to_f64(k)
@@ -1593,16 +1595,28 @@ impl std::fmt::Debug for CrsMapping<'_> {
     }
 }
 
+/// Shared zonal driver: project `mask`, rasterize coverage over its footprint window only (the
+/// projected bounds clamped to `grid`, capped at `max_cells`), then hand `reduce` the
+/// window-local coverage, the window and the weights. A mask that misses the grid reduces over
+/// an empty window without rasterizing anything.
 fn zonal_reduce_with(
     grid: &Grid,
     mask: &PolygonMask,
     crs: Option<CrsMapping<'_>>,
+    max_cells: usize,
     reduce: impl FnOnce(&[f64], Window, Geom<'_>) -> Vec<BandStats>,
 ) -> Result<Vec<BandStats>> {
     let projected = match crs {
         Some(m) => mask.project_with(grid, m.lonlat_to_grid),
         None => mask.project(grid),
     };
+    let dropped = projected.dropped_vertices();
+    if dropped > 0 {
+        return Err(Error::InvalidGeometry(format!(
+            "CrsMapping::lonlat_to_grid could not map {dropped} mask vertex/point(s); \
+             statistics over the distorted zone would be wrong"
+        )));
+    }
     let Some(win) = projected.window() else {
         let empty_area = AreaModel::Constant(0.0);
         let weights = match projected.kind() {
@@ -1615,7 +1629,7 @@ fn zonal_reduce_with(
         };
         return Ok(reduce(&[], Window::default(), weights));
     };
-    let mut cov = projected.polygon_coverage_in(win, Coverage::DEFAULT_MAX_CELLS)?;
+    let mut cov = projected.polygon_coverage_in(win, max_cells)?;
     let t = grid.affine();
     let to_lonlat = crs.map(|m| m.grid_to_lonlat);
     let covered;
@@ -1647,7 +1661,7 @@ fn zonal_reduce_with(
             }
         }
         Some(GeomKind::Line) => {
-            line_len_m = projected.line_lengths_in(win, to_lonlat)?;
+            line_len_m = projected.line_lengths_in(win, to_lonlat, max_cells)?;
             Geom::Line {
                 line_len_m: &line_len_m,
             }
@@ -1690,7 +1704,16 @@ pub fn zonal_stats_band<T: Sample>(
 /// grid, ground areas are exact WGS84 authalic cell areas and line lengths geodesic; on a planar
 /// grid, grid units are treated as metres of an equal-area plane. With a mapping, the mask is
 /// projected through `lonlat_to_grid` (densifying curved edges) and areas and lengths are
-/// measured on the ellipsoid through `grid_to_lonlat`.
+/// measured on the ellipsoid through `grid_to_lonlat`. A mapping that cannot place a mask vertex
+/// (returns `None` or a non-finite coordinate) fails with [`Error::InvalidGeometry`] rather than
+/// silently reducing over a distorted zone; use [`PolygonMask::project_with`] and
+/// [`ProjectedMask::dropped_vertices`](crate::ProjectedMask::dropped_vertices) to inspect such
+/// projections.
+///
+/// Coverage is rasterized only over the mask's footprint (its pixel bounds clamped to the grid),
+/// so a small zone on a huge grid allocates footprint-sized planes, and a zone that misses the
+/// grid allocates nothing. The footprint is capped at [`StatsOptions::max_cells`] (default
+/// [`Coverage::DEFAULT_MAX_CELLS`]); larger footprints fail with [`Error::WindowTooLarge`].
 ///
 /// For a single band, [`zonal_stats_band`] avoids slice wrapping and indexing.
 ///
@@ -1710,7 +1733,7 @@ pub fn zonal_stats<T: Sample>(
     opts: &StatsOptions,
     crs: Option<CrsMapping<'_>>,
 ) -> Result<Vec<BandStats>> {
-    opts.histogram.validate()?;
+    opts.validate()?;
     let full = grid.window();
     let n = full.cells().ok_or(Error::WindowTooLarge {
         width: full.width,
@@ -1726,7 +1749,7 @@ pub fn zonal_stats<T: Sample>(
             });
         }
     }
-    zonal_reduce_with(grid, mask, crs, |cov, win, weights| {
+    zonal_reduce_with(grid, mask, crs, opts.max_cells, |cov, win, weights| {
         bands
             .iter()
             .map(|&band| weighted_stats_in_window(band, full.width, win, cov, weights, opts))
@@ -1758,7 +1781,7 @@ pub fn zonal_band_stats(
     opts: &StatsOptions,
     crs: Option<CrsMapping<'_>>,
 ) -> Result<Vec<BandStats>> {
-    opts.histogram.validate()?;
+    opts.validate()?;
     let full = grid.window();
     let n = full.cells().ok_or(Error::WindowTooLarge {
         width: full.width,
@@ -1768,7 +1791,7 @@ pub fn zonal_band_stats(
     for band in bands {
         band.validate_exact_len("band", n)?;
     }
-    zonal_reduce_with(grid, mask, crs, |cov, win, weights| {
+    zonal_reduce_with(grid, mask, crs, opts.max_cells, |cov, win, weights| {
         bands
             .iter()
             .map(|band| weighted_band_stats_in_window(band, full.width, win, cov, weights, opts))

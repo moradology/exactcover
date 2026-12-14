@@ -439,11 +439,22 @@ where
     {
         Burner {
             grid: self.grid,
-            projector: GridProjector::with_transform(self.grid, to_grid),
+            // Keep the documented cumulative count across a transform swap.
+            projector: GridProjector::with_transform(self.grid, to_grid)
+                .with_dropped(self.projector.dropped_vertices()),
             mode_name: self.mode_name,
             state: self.state,
             max_bytes: self.max_bytes,
         }
+    }
+
+    /// Number of source vertices and points dropped so far because the [`Self::reproject`]
+    /// transform returned `None` or a non-finite coordinate for them (always `0` without a
+    /// transform). Burning never fails on an unmappable vertex; a non-zero count means some
+    /// burned features may be distorted. See [`crate::ProjectedMask::dropped_vertices`].
+    #[inline]
+    pub fn dropped_vertices(&self) -> usize {
+        self.projector.dropped_vertices()
     }
 
     fn pixels(&self) -> Result<usize> {

@@ -128,33 +128,63 @@ impl HistogramSpec {
     }
 }
 
-/// Statistics request options. Start from [`StatsOptions::default`] (percentiles 2 and 98, ten
-/// equal-width bins, area weighting) and adjust fields or use the `with_*` builders.
+/// Statistics request options.
+///
+/// [`StatsOptions::default`] is minimal: area weighting, no percentiles and no histogram, so
+/// every call computes the core moments (`min`, `max`, `mean`, `std`, `sum`, `count`, `median`,
+/// `majority`, `minority`, `unique`) and nothing else. Opt into extras with the `with_*`
+/// builders, or start from [`StatsOptions::rio_tiler`] for rio-tiler's
+/// `get_array_statistics` defaults (percentiles 2 and 98, ten equal-width bins).
+///
+/// ```
+/// use exactcover::{HistogramSpec, StatsOptions};
+/// let minimal = StatsOptions::default();
+/// assert!(minimal.percentiles.is_empty() && minimal.histogram.is_none());
+///
+/// let full = StatsOptions::default()
+///     .with_percentiles([5.0, 95.0])
+///     .with_histogram(HistogramSpec::bins(20));
+/// assert_eq!(full.histogram, Some(HistogramSpec::bins(20)));
+/// assert_eq!(StatsOptions::rio_tiler().percentiles, vec![2.0, 98.0]);
+/// ```
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct StatsOptions {
-    /// Requested percentiles on the `0.0..=100.0` scale.
+    /// Requested percentiles on the `0.0..=100.0` scale (default: none).
     pub percentiles: Vec<f64>,
-    /// Histogram to build.
-    pub histogram: HistogramSpec,
+    /// Histogram to build (default: `None`, no histogram).
+    pub histogram: Option<HistogramSpec>,
     /// Zonal weighting (ignored by unweighted dense statistics).
     pub weighting: Weighting,
+    /// Zonal statistics only: cap, in cells, on the coverage window rasterized for the mask
+    /// (its footprint clamped to the grid, never the whole grid). Larger footprints fail with
+    /// [`Error::WindowTooLarge`]. Default [`crate::Coverage::DEFAULT_MAX_CELLS`].
+    pub max_cells: usize,
 }
 
 impl Default for StatsOptions {
     fn default() -> Self {
         Self {
-            percentiles: vec![2.0, 98.0],
-            histogram: HistogramSpec::default(),
+            percentiles: Vec::new(),
+            histogram: None,
             weighting: Weighting::Area,
+            max_cells: crate::Coverage::DEFAULT_MAX_CELLS,
         }
     }
 }
 
 impl StatsOptions {
-    /// Same as [`StatsOptions::default`].
+    /// Same as [`StatsOptions::default`]: no percentiles, no histogram, area weighting.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// rio-tiler's `get_array_statistics` defaults: percentiles 2 and 98 and ten equal-width
+    /// histogram bins over the observed range (area weighting for zonal statistics).
+    pub fn rio_tiler() -> Self {
+        Self::default()
+            .with_percentiles([2.0, 98.0])
+            .with_histogram(HistogramSpec::default())
     }
 
     /// Builder: set the requested percentiles.
@@ -164,10 +194,10 @@ impl StatsOptions {
         self
     }
 
-    /// Builder: set the histogram request.
+    /// Builder: request a histogram.
     #[must_use]
     pub fn with_histogram(mut self, histogram: HistogramSpec) -> Self {
-        self.histogram = histogram;
+        self.histogram = Some(histogram);
         self
     }
 
@@ -176,6 +206,47 @@ impl StatsOptions {
     pub fn with_weighting(mut self, weighting: Weighting) -> Self {
         self.weighting = weighting;
         self
+    }
+
+    /// Builder: set the zonal coverage-window cap ([`Self::max_cells`]).
+    #[must_use]
+    pub fn with_max_cells(mut self, max_cells: usize) -> Self {
+        self.max_cells = max_cells;
+        self
+    }
+
+    /// Validate the histogram request (if any) without data.
+    pub(crate) fn validate(&self) -> Result<()> {
+        self.histogram
+            .as_ref()
+            .map_or(Ok(()), HistogramSpec::validate)
+    }
+
+    /// Whether a categorical histogram was requested.
+    pub(crate) fn is_categorical(&self) -> bool {
+        self.histogram
+            .as_ref()
+            .is_some_and(HistogramSpec::is_categorical)
+    }
+
+    /// The requested categorical filter, if any.
+    pub(crate) fn categories(&self) -> Option<&[f64]> {
+        self.histogram.as_ref().and_then(HistogramSpec::categories)
+    }
+
+    /// The requested histogram edge precision, if any.
+    pub(crate) fn hist_dtype(&self) -> Option<HistDtype> {
+        self.histogram.as_ref().and_then(HistogramSpec::dtype)
+    }
+
+    /// Numeric histogram edges for data spanning `min_max`; `None` when no numeric histogram
+    /// was requested (or it cannot be represented at `dtype`).
+    pub(crate) fn hist_edges(
+        &self,
+        min_max: Option<(f64, f64)>,
+        dtype: HistDtype,
+    ) -> Option<Vec<f64>> {
+        self.histogram.as_ref()?.edges(min_max, dtype)
     }
 }
 
@@ -397,11 +468,10 @@ impl BandStats {
 
     /// Statistics of a band with no valid values.
     pub(crate) fn empty(masked_pixels: StatCount, opts: &StatsOptions, dtype: HistDtype) -> Self {
-        let histogram = if opts.histogram.is_categorical() {
+        let histogram = if opts.is_categorical() {
             Some(Histogram::Categorical(Vec::new()))
         } else {
-            opts.histogram
-                .edges(None, dtype)
+            opts.hist_edges(None, dtype)
                 .map(|edges| Histogram::Numeric {
                     counts: vec![0.0; edges.len().saturating_sub(1)],
                     edges,
@@ -423,7 +493,7 @@ impl BandStats {
             valid_pixels: StatCount::Int(0),
             percentiles: opts.percentiles.iter().map(|&p| (p, None)).collect(),
             histogram,
-            categories: opts.histogram.is_categorical().then(Vec::new),
+            categories: opts.is_categorical().then(Vec::new),
             measure: GeomMeasure::None,
             residual_pixel_set: false,
         }
@@ -1745,15 +1815,19 @@ impl BandStatsAcc {
     // Runs once per band: keep it out of the caller that holds the per-tile accumulation loops.
     #[inline(never)]
     pub fn finish(self, denom_pixels: usize, opts: &StatsOptions) -> Result<BandStats> {
-        opts.histogram.validate()?;
+        opts.validate()?;
         let Self {
             acc,
             transform,
             dtype,
         } = self;
         let unscale = transform.unscale();
+        // The dtype only shapes histogram edges: skip (possibly O(n)) inference without one.
         let rule = |infer: &dyn Fn() -> HistDtype| {
-            opts.histogram.dtype().unwrap_or_else(|| match dtype {
+            if opts.histogram.is_none() {
+                return HistDtype::Float64;
+            }
+            opts.hist_dtype().unwrap_or_else(|| match dtype {
                 DtypeRule::Sample(st) => HistDtype::for_sample_type(st, unscale),
                 DtypeRule::Infer => infer(),
             })
@@ -1801,7 +1875,7 @@ impl BandStatsAcc {
 /// assert_eq!(stats.valid_percent, 66.67);
 /// ```
 pub fn dense_stats<T: Sample>(pixels: &[T], opts: &StatsOptions) -> Result<BandStats> {
-    opts.histogram.validate()?;
+    opts.validate()?;
     let acc = if T::IS_F64 {
         let mut vals = Vec::with_capacity(pixels.len());
         for &v in pixels {
@@ -1848,7 +1922,7 @@ pub fn dense_stats<T: Sample>(pixels: &[T], opts: &StatsOptions) -> Result<BandS
 /// assert_eq!(stats.valid_percent, 50.0);
 /// ```
 pub fn dense_band_stats(data: &BandData<'_>, opts: &StatsOptions) -> Result<BandStats> {
-    opts.histogram.validate()?;
+    opts.validate()?;
     let n = data.len();
     data.validate_exact_len("band", n)?;
     let (mut acc, dtype) = match data {
@@ -2130,8 +2204,8 @@ impl BandStatsAcc {
         let mut maj_cnt = 0usize;
         let mut min_val = f64::NAN;
         let mut min_cnt = usize::MAX;
-        let filter = opts.histogram.categories();
-        let mut categories = opts.histogram.is_categorical().then(Vec::new);
+        let filter = opts.categories();
+        let mut categories = opts.is_categorical().then(Vec::new);
         let mut cat_observed: Vec<(f64, u64)> = Vec::new();
 
         let mut flush_run = |v: f64, c: usize| {
@@ -2205,7 +2279,7 @@ impl BandStatsAcc {
         let mut sum_d = 0.0f64;
         let mut sum_d2 = 0.0f64;
         // Each distinct value goes to numpy's bin with its whole count.
-        let edges = opts.histogram.edges(Some((min, max)), dtype);
+        let edges = opts.hist_edges(Some((min, max)), dtype);
         let bins = edges.as_deref().unwrap_or_default();
         let mut counts = vec![0; bins.len().saturating_sub(1)];
         let mut ascending = AscendingBins::new(bins);
@@ -2304,8 +2378,8 @@ impl BandStatsAcc {
         let mut min_cnt = usize::MAX;
         let mut run_val = min;
         let mut run_cnt = 0usize;
-        let filter = opts.histogram.categories();
-        let mut categories = opts.histogram.is_categorical().then(Vec::new);
+        let filter = opts.categories();
+        let mut categories = opts.is_categorical().then(Vec::new);
         let mut cat_observed: Vec<(f64, u64)> = Vec::new();
         // Process in L1-resident 256-element blocks (identical sum/variance arithmetic
         // whether `categorical` is true or false):
@@ -2401,7 +2475,7 @@ impl BandStatsAcc {
         flush_run(run_val, run_cnt);
         let n_f = valid_px as f64;
         let (mean, std) = moment_scale.finish(min_f, max_f, n_f, sum_d, sum_d2);
-        let edges = opts.histogram.edges(Some((min_f, max_f)), dtype);
+        let edges = opts.hist_edges(Some((min_f, max_f)), dtype);
         let median = vals[quantile_rank(valid_px, 0.5)];
         let p_vals: Vec<T> = opts
             .percentiles
@@ -2529,7 +2603,7 @@ pub fn weighted_step_stats(
             actual: coverage.len(),
         });
     }
-    opts.histogram.validate()?;
+    opts.validate()?;
     if let Some(&w) = coverage.iter().find(|&&w| !(w.is_finite() && w >= 0.0)) {
         return Err(Error::InvalidMeasure {
             what: "coverage",
@@ -2562,8 +2636,8 @@ pub fn weighted_step_stats(
         }
     }
 
-    let histogram = if opts.histogram.is_categorical() {
-        let wanted: &[f64] = opts.histogram.categories().unwrap_or(&keys);
+    let histogram = if opts.is_categorical() {
+        let wanted: &[f64] = opts.categories().unwrap_or(&keys);
         let pairs: Vec<(f64, f64)> = wanted
             .iter()
             .map(|&c| {
@@ -2577,8 +2651,8 @@ pub fn weighted_step_stats(
         Some(Histogram::Categorical(pairs))
     } else {
         let min_max = pairs.first().zip(pairs.last()).map(|(a, b)| (a.0, b.0));
-        let dtype = opts.histogram.dtype().unwrap_or(HistDtype::Float64);
-        opts.histogram.edges(min_max, dtype).map(|edges| {
+        let dtype = opts.hist_dtype().unwrap_or(HistDtype::Float64);
+        opts.hist_edges(min_max, dtype).map(|edges| {
             let mut counts = vec![0.0; edges.len().saturating_sub(1)];
             let mut binner = AscendingBins::new(&edges);
             for &(v, _) in &pairs {
