@@ -287,11 +287,14 @@ fn measure(kind: GeomKind, area_m2: f64, length_m: f64) -> GeomMeasure {
 /// Monomorphized zero-copy pixel source for [`weighted_stats_inner`].
 trait PixelReader {
     type Sample: Sample;
+    // Integer readers can use f32 storage without rounding requested category labels.
+    const FLOAT32_CATEGORIES: bool = false;
     fn get(&self, idx: usize) -> Self::Sample;
 }
 
 impl<T: Sample> PixelReader for &[T] {
     type Sample = T;
+    const FLOAT32_CATEGORIES: bool = !T::IS_F64;
     #[inline(always)]
     fn get(&self, idx: usize) -> T {
         self[idx]
@@ -309,6 +312,7 @@ struct WindowReader<P> {
 
 impl<P: PixelReader> PixelReader for WindowReader<P> {
     type Sample = P::Sample;
+    const FLOAT32_CATEGORIES: bool = P::FLOAT32_CATEGORIES;
 
     #[inline(always)]
     fn get(&self, idx: usize) -> Self::Sample {
@@ -355,6 +359,7 @@ struct ComplexF32PlanarReader<'a> {
 }
 impl PixelReader for ComplexF32PlanarReader<'_> {
     type Sample = f32;
+    const FLOAT32_CATEGORIES: bool = true;
     #[inline(always)]
     fn get(&self, idx: usize) -> f32 {
         complex_mag_f32(self.re[idx], self.im[idx])
@@ -364,6 +369,7 @@ impl PixelReader for ComplexF32PlanarReader<'_> {
 struct ComplexF32InterleavedReader<'a>(&'a [f32]);
 impl PixelReader for ComplexF32InterleavedReader<'_> {
     type Sample = f32;
+    const FLOAT32_CATEGORIES: bool = true;
     #[inline(always)]
     fn get(&self, idx: usize) -> f32 {
         let base = idx * 2;
@@ -759,6 +765,7 @@ fn weighted_stats_inner<P: PixelReader>(
         _ => None,
     };
     let w_eq_c = !(use_area_w || (geom_kind == GeomKind::Line && area_weighted));
+    let opts = &opts.with_category_precision(P::FLOAT32_CATEGORIES);
     let is_categorical = opts.is_categorical();
 
     // Single pass over `cov`: count covered cells and detect whether every covered cell has
