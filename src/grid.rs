@@ -5,6 +5,7 @@ use crate::error::{Error, Result};
 
 /// How a [`Grid`]'s `x` axis relates to longitude.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum GridKind {
     /// Any projected or local coordinate system. No longitude wrapping.
     Planar,

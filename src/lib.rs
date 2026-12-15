@@ -81,6 +81,8 @@ pub mod histogram;
 mod polygon;
 mod polygon_area;
 mod reducers;
+
+/// These internal helpers are unstable and are not covered by SemVer guarantees.
 #[doc(hidden)]
 pub mod sample_grid;
 pub mod wgs84;
@@ -88,6 +90,8 @@ mod zone;
 
 /// Low-level geometric, segment-traversal, snapping, and quantile primitives shared with
 /// downstream geospatial crates.
+///
+/// These internal helpers are unstable and are not covered by SemVer guarantees.
 #[doc(hidden)]
 pub mod support {
     pub use crate::band_stats::{quantile_linear_type7, quantile_linear_type7_f32, quantile_rank};

@@ -25,6 +25,18 @@ pub struct Affine2D {
     pub f: f64,
 }
 
+impl From<pure_proj::Affine2D> for Affine2D {
+    fn from(transform: pure_proj::Affine2D) -> Self {
+        Self::from_gdal(transform.to_gdal())
+    }
+}
+
+impl From<Affine2D> for pure_proj::Affine2D {
+    fn from(transform: Affine2D) -> Self {
+        Self::from_gdal(transform.to_gdal())
+    }
+}
+
 impl Affine2D {
     /// Identity transform (`x = col`, `y = row`).
     pub const IDENTITY: Self = Self {
@@ -198,6 +210,14 @@ impl Default for Affine2D {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pure_proj_round_trip_preserves_gdal_order() {
+        let transform = Affine2D::from_matrix([2.0, 0.25, 100.0, -0.5, -3.0, 200.0]);
+        let projected = pure_proj::Affine2D::from(transform);
+        assert_eq!(projected.to_gdal(), [100.0, 2.0, 0.25, 200.0, -0.5, -3.0]);
+        assert_eq!(Affine2D::from(projected), transform);
+    }
 
     #[test]
     fn invert_round_trips() {
