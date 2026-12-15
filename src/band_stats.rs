@@ -44,7 +44,10 @@ pub enum HistogramSpec {
     /// Count each distinct value. `categories` restricts the output to these values, in this
     /// order; `None` (or an empty list) reports every observed value in ascending order.
     Categorical {
-        /// Values to report.
+        /// Values to report, including repeats and zero-count bins. For Float32 bands and
+        /// scaled values stored in the Float32 accumulator,
+        /// finite in-range labels are rounded to Float32 before matching and reporting.
+        /// Out-of-range labels and NaN never match.
         categories: Option<Vec<f64>>,
     },
 }
@@ -233,6 +236,25 @@ impl StatsOptions {
     /// The requested categorical filter, if any.
     pub(crate) fn categories(&self) -> Option<&[f64]> {
         self.histogram.as_ref().and_then(HistogramSpec::categories)
+    }
+
+    /// Match and report keys at sample precision, independently of numeric bin edge inference.
+    pub(crate) fn with_category_precision(&self, float32: bool) -> std::borrow::Cow<'_, Self> {
+        let mut opts = std::borrow::Cow::Borrowed(self);
+        if float32
+            && self.categories().is_some()
+            && let Some(HistogramSpec::Categorical {
+                categories: Some(keys),
+            }) = &mut opts.to_mut().histogram
+        {
+            for key in keys {
+                // Leave out-of-range labels unmatched even if a cast would round to f32::MAX.
+                if let Some(v) = finite_f32(*key) {
+                    *key = f64::from(v);
+                }
+            }
+        }
+        opts
     }
 
     /// The requested histogram edge precision, if any.
@@ -470,7 +492,10 @@ impl BandStats {
     /// Statistics of a band with no valid values.
     pub(crate) fn empty(masked_pixels: StatCount, opts: &StatsOptions, dtype: HistDtype) -> Self {
         let histogram = if opts.is_categorical() {
-            Some(Histogram::Categorical(Vec::new()))
+            Some(Histogram::Categorical(categorical_pairs(
+                &[],
+                opts.categories(),
+            )))
         } else {
             opts.hist_edges(None, dtype)
                 .map(|edges| Histogram::Numeric {
@@ -543,9 +568,7 @@ impl ValueTransform {
     }
 
     fn nodata_f32(self) -> Option<f32> {
-        self.nodata
-            .filter(|v| v.is_finite() && v.abs() <= f64::from(f32::MAX))
-            .map(|v| v as f32)
+        self.nodata.and_then(finite_f32)
     }
 
     /// The `(scale, offset)` pair, when set.
@@ -1590,6 +1613,10 @@ fn check_mask_len(mask_bits: &[u8], cols: usize, rows: usize) -> Result<()> {
     Ok(())
 }
 
+fn finite_f32(v: f64) -> Option<f32> {
+    (v.abs() <= f64::from(f32::MAX)).then_some(v as f32)
+}
+
 fn category(value: f64, count: f64) -> CategoryStat {
     CategoryStat {
         value,
@@ -1607,9 +1634,9 @@ fn categorical_pairs(observed: &[(f64, u64)], requested: Option<&[f64]>) -> Vec<
             .map(|&c| {
                 let n = observed
                     .iter()
-                    .find(|(v, _)| (v - c).abs() <= 1e-6)
+                    .find(|(v, _)| *v == c)
                     .map_or(0, |(_, n)| *n);
-                (c, n as f64)
+                (if c == 0.0 { 0.0 } else { c }, n as f64)
             })
             .collect(),
         None => observed.iter().map(|&(v, n)| (v, n as f64)).collect(),
@@ -1617,7 +1644,7 @@ fn categorical_pairs(observed: &[(f64, u64)], requested: Option<&[f64]>) -> Vec<
 }
 
 fn matches_category_filter(v: f64, filter: Option<&[f64]>) -> bool {
-    filter.is_none_or(|list| list.iter().any(|&c| (c - v).abs() <= 1e-6))
+    filter.is_none_or(|list| list.contains(&v))
 }
 
 /// How a [`BandStatsAcc`] picks its histogram edge precision when the request does not.
@@ -1876,7 +1903,15 @@ impl BandStatsAcc {
                         HistDtype::infer(vals.iter().copied())
                     }
                 });
-                Self::finalize_sorted(vals, denom_pixels, opts, dt, sort_f32_radix)
+                // Unscaled small integers are exact, but scaling rounds the result to f32.
+                let float32 = unscale
+                    || matches!(
+                        dtype,
+                        DtypeRule::Infer
+                            | DtypeRule::Sample(SampleType::Float32 | SampleType::ComplexFloat32)
+                    );
+                let opts = opts.with_category_precision(float32);
+                Self::finalize_sorted(vals, denom_pixels, &opts, dt, sort_f32_radix)
             }
             Acc::Floats64(vals) => {
                 let dt = rule(&|| HistDtype::Float64);
@@ -2424,6 +2459,7 @@ impl BandStatsAcc {
             unique += 1;
             if let Some(ref mut cats) = categories {
                 let rf: f64 = val.into();
+                let rf = if rf == 0.0 { 0.0 } else { rf };
                 cat_observed.push((rf, cnt as u64));
                 if matches_category_filter(rf, filter) {
                     cats.push(category(rf, cnt as f64));
