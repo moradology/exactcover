@@ -3987,14 +3987,32 @@ impl<F: FnMut(usize, usize)> TouchedRasterizer<F> {
                     let r = v.round();
                     if (v - r).abs() <= COV_EPS { r } else { v }
                 };
+                // Preserve an axis if snapping would flatten the entire ring onto
+                // one grid line. Ordinary boundary roundoff still snaps as before.
+                let preserve = [0, 1].map(|axis| {
+                    let Some(first) = ring.first() else {
+                        return false;
+                    };
+                    let line = snap(first[axis]);
+                    line.fract() == 0.0 && ring.iter().all(|p| snap(p[axis]) == line)
+                });
+                let vertex = |p: Pt| {
+                    [0, 1].map(|axis| {
+                        if preserve[axis] {
+                            p[axis]
+                        } else {
+                            snap(p[axis])
+                        }
+                    })
+                };
                 for (i, from) in ring.iter().copied().enumerate() {
                     let to = ring[(i + 1) % ring.len()];
                     // Decimal grid transforms can move grid-aligned vertices or edges to
                     // either side of a grid line by roundoff. Snap coordinates within
                     // COV_EPS of an integer so both axis-aligned edges and diagonal
                     // grid-corner vertices behave identically across origins.
-                    let from = [snap(from[0]), snap(from[1])];
-                    let to = [snap(to[0]), snap(to[1])];
+                    let from = vertex(from);
+                    let to = vertex(to);
                     if (from[0] == to[0] && from[0].fract() == 0.0)
                         || (from[1] == to[1] && from[1].fract() == 0.0)
                     {
