@@ -533,11 +533,19 @@ impl ValueTransform {
     }
 
     /// Builder: exclude stored values equal to `nodata` (a `NaN` nodata is ignored, as
-    /// non-finite values are always excluded).
+    /// non-finite values are always excluded). Float32 samples compare against the
+    /// override rounded to Float32 before scaling. Overrides outside the finite
+    /// Float32 range cannot match those samples.
     #[must_use]
     pub fn with_nodata(mut self, nodata: f64) -> Self {
         self.nodata = (!nodata.is_nan()).then_some(nodata);
         self
+    }
+
+    fn nodata_f32(self) -> Option<f32> {
+        self.nodata
+            .filter(|v| v.is_finite() && v.abs() <= f64::from(f32::MAX))
+            .map(|v| v as f32)
     }
 
     /// The `(scale, offset)` pair, when set.
@@ -829,8 +837,8 @@ fn push_hist_masked_slice<T: Copy + PartialEq + Into<usize>>(
 }
 
 #[inline(always)]
-fn push_hist_f32(hist: &mut [u64], max_val: f32, v: f32, nd_ov: Option<f64>) {
-    if v.is_finite() && nd_ov != Some(f64::from(v)) {
+fn push_hist_f32(hist: &mut [u64], max_val: f32, v: f32, nd_ov: Option<f32>) {
+    if v.is_finite() && nd_ov != Some(v) {
         hist[v.clamp(0.0, max_val) as usize] += 1;
     }
 }
@@ -1168,10 +1176,10 @@ fn for_each_f64_from_band(
 fn push_f32_value(
     vals: &mut Vec<f32>,
     v: f32,
-    nd_ov: Option<f64>,
+    nd_ov: Option<f32>,
     scale_offset: Option<(f64, f64)>,
 ) {
-    if v.is_finite() && nd_ov != Some(f64::from(v)) {
+    if v.is_finite() && nd_ov != Some(v) {
         let out = match scale_offset {
             Some((sc, off)) => (f64::from(v) * sc + off) as f32,
             None => v,
@@ -1219,10 +1227,23 @@ impl Acc {
         params: ValueTransform,
         indices: impl PixelIndices,
     ) {
-        let nd_ov = params.nodata;
+        // Integer and Float64 tiles can also pass through the f32 iterator.
+        // Preserve exact override equality for those fallback conversions.
+        let nd_ov = params.nodata_f32().filter(|&nd| {
+            matches!(
+                data,
+                BandData::F32(_)
+                    | BandData::ComplexF32Planar { .. }
+                    | BandData::ComplexF32Interleaved(_)
+            ) || Some(f64::from(nd)) == params.nodata
+        });
+        let nd64 = match data {
+            BandData::F32(_) => nd_ov.map(f64::from),
+            _ => params.nodata,
+        };
         let scale_offset = params.scale_offset;
         match self {
-            Self::Floats64(vals) => match (nd_ov, scale_offset) {
+            Self::Floats64(vals) => match (nd64, scale_offset) {
                 (None, None) => for_each_f64_from_band(data, indices, |v| {
                     if v.is_finite() {
                         vals.push(v);
@@ -1264,7 +1285,7 @@ impl Acc {
             return Ok(());
         }
         validate_tile_rect(data, tw, x_max, y_max)?;
-        let nd_ov = transform.nodata;
+        let nd_ov = transform.nodata_f32();
         let so64 = transform.scale_offset;
         let contiguous = tw == x_max;
         let count = y_max * x_max;
@@ -1366,12 +1387,12 @@ impl Acc {
                 let slice = &slab[..];
                 if contiguous {
                     for &v in &slice[..count] {
-                        push_f64_value(vals, v, nd_ov, so64);
+                        push_f64_value(vals, v, transform.nodata, so64);
                     }
                 } else {
                     for ly in 0..y_max {
                         for &v in &slice[ly * tw..ly * tw + x_max] {
-                            push_f64_value(vals, v, nd_ov, so64);
+                            push_f64_value(vals, v, transform.nodata, so64);
                         }
                     }
                 }
@@ -1380,7 +1401,7 @@ impl Acc {
                 let (re, im) = (&re[..], &im[..]);
                 if contiguous {
                     for (&r, &i) in re[..count].iter().zip(&im[..count]) {
-                        push_f64_value(vals, complex_mag_f64(r, i), nd_ov, so64);
+                        push_f64_value(vals, complex_mag_f64(r, i), transform.nodata, so64);
                     }
                 } else {
                     for ly in 0..y_max {
@@ -1389,7 +1410,7 @@ impl Acc {
                             .iter()
                             .zip(&im[start..start + x_max])
                         {
-                            push_f64_value(vals, complex_mag_f64(r, i), nd_ov, so64);
+                            push_f64_value(vals, complex_mag_f64(r, i), transform.nodata, so64);
                         }
                     }
                 }
@@ -1398,13 +1419,13 @@ impl Acc {
                 let slice = &slab[..];
                 if contiguous {
                     for &[r, i] in slice[..count * 2].as_chunks::<2>().0 {
-                        push_f64_value(vals, complex_mag_f64(r, i), nd_ov, so64);
+                        push_f64_value(vals, complex_mag_f64(r, i), transform.nodata, so64);
                     }
                 } else {
                     for ly in 0..y_max {
                         let start = ly * tw * 2;
                         for &[r, i] in slice[start..start + x_max * 2].as_chunks::<2>().0 {
-                            push_f64_value(vals, complex_mag_f64(r, i), nd_ov, so64);
+                            push_f64_value(vals, complex_mag_f64(r, i), transform.nodata, so64);
                         }
                     }
                 }
@@ -1475,7 +1496,7 @@ impl Acc {
             }
             (Self::Floats(vals), BandData::F32(slab)) => {
                 let slice = &slab[..];
-                let nd_ov = transform.nodata;
+                let nd_ov = transform.nodata_f32();
                 let so64 = transform.scale_offset;
                 for ly in 0..y_max {
                     let mrow = &mask_bits[ly * x_max..(ly + 1) * x_max];
@@ -1664,11 +1685,11 @@ impl BandStatsAcc {
     /// `transform.scale_offset()` is applied in place in `f64` before narrowing back to `f32`;
     /// samples that overflow to non-finite after scaling are also removed.
     pub fn from_f32_vec(mut values: Vec<f32>, transform: ValueTransform) -> Self {
-        let nd_ov = transform.nodata;
+        let nd_ov = transform.nodata_f32();
         match transform.scale_offset {
             Some((sc, off)) => {
                 values.retain_mut(|v| {
-                    if !v.is_finite() || nd_ov == Some(f64::from(*v)) {
+                    if !v.is_finite() || nd_ov == Some(*v) {
                         return false;
                     }
                     let out = (f64::from(*v) * sc + off) as f32;
@@ -1681,7 +1702,7 @@ impl BandStatsAcc {
                 });
             }
             None => {
-                values.retain(|&v| v.is_finite() && nd_ov != Some(f64::from(v)));
+                values.retain(|&v| v.is_finite() && nd_ov != Some(v));
             }
         }
         Self {
