@@ -71,10 +71,13 @@ fn ref_f32_stats(
     scale: f64,
     offset: f64,
 ) -> (Option<f64>, Option<f64>, Option<f64>, usize) {
+    let nd = nd
+        .filter(|n| (f64::from(f32::MIN)..=f64::from(f32::MAX)).contains(n))
+        .map(|n| n as f32);
     let mut kept: Vec<f64> = Vec::new();
     for &v in vals {
         let vf = f64::from(v);
-        if !v.is_finite() || nd == Some(vf) {
+        if !v.is_finite() || nd == Some(v) {
             continue;
         }
         let s = (vf * scale + offset) as f32;
@@ -168,7 +171,14 @@ fn f32_scale_offset_precision_and_overflow_oracle() {
     //      discarded rather than polluting mean/max/std with Inf/NaN.
     //   4. High-precision f64 cancellation: `v * 1e-5 + (-1e-5 * 100_000.0)`.
     type F32Scenario = (&'static str, f64, f64, Option<f64>, Vec<f32>);
-    let scenarios: [F32Scenario; 5] = [
+    let scenarios: [F32Scenario; 6] = [
+        (
+            "decimal_nodata_before_scale",
+            2.0,
+            1.0,
+            Some(-999.9),
+            vec![-999.9, 1.0, 2.0, -999.9, 3.0, 4.0, 5.0, f32::NAN, 6.0],
+        ),
         (
             "large_f64_scale_zero_and_subnormal",
             1e40,
