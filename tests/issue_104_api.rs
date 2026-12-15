@@ -163,7 +163,7 @@ fn burner_reports_dropped_vertices() {
         background: 0,
         all_touched: false,
     };
-    let mut plain = Burner::new(&grid, mode.clone()).unwrap();
+    let mut plain = Burner::new(&grid, mode).unwrap();
     plain
         .push(&ZoneFeature::new(square(-1.0, 1.0, 3.0)))
         .unwrap();
