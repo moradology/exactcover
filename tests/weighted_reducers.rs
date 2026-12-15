@@ -37,6 +37,26 @@ fn typed_histogram_preserves_f64_endpoints_and_explicit_override() {
 }
 
 #[test]
+fn percentile_boundaries_survive_rounding_in_both_directions() {
+    // Dividing by 100 first rounds the target down for P29 and up for P7.
+    for zeros in [29, 7] {
+        let mut values = [100.0; 100];
+        values[..zeros].fill(0.0);
+        let p = zeros as f64;
+        let opts = StatsOptions::default().with_percentiles([p.next_down(), p, p.next_up()]);
+        for weight in [1.0, 0.5] {
+            let stats = weighted(&values, &[weight; 100], &opts);
+            let results: Vec<_> = stats
+                .percentiles
+                .iter()
+                .map(|&(_, v)| v.unwrap().as_f64())
+                .collect();
+            assert_eq!(results, [0.0, 50.0, 100.0], "P{p}, weight {weight}");
+        }
+    }
+}
+
+#[test]
 fn midpoint_quantiles_group_equal_values_before_interpolation() {
     let opts = StatsOptions::default().with_percentiles([50.0]);
     for cov in [[0.25, 0.75, 1.], [0.75, 0.25, 1.]] {
