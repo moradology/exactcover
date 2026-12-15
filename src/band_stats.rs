@@ -44,7 +44,8 @@ pub enum HistogramSpec {
     /// Count each distinct value. `categories` restricts the output to these values, in this
     /// order; `None` (or an empty list) reports every observed value in ascending order.
     Categorical {
-        /// Values to report, including repeats and zero-count bins. On Float32 bands,
+        /// Values to report, including repeats and zero-count bins. For Float32 bands and
+        /// scaled values stored in the Float32 accumulator,
         /// finite in-range labels are rounded to Float32 before matching and reporting.
         /// Out-of-range labels and NaN never match.
         categories: Option<Vec<f64>>,
@@ -1635,7 +1636,7 @@ fn categorical_pairs(observed: &[(f64, u64)], requested: Option<&[f64]>) -> Vec<
                     .iter()
                     .find(|(v, _)| *v == c)
                     .map_or(0, |(_, n)| *n);
-                (c, n as f64)
+                (if c == 0.0 { 0.0 } else { c }, n as f64)
             })
             .collect(),
         None => observed.iter().map(|&(v, n)| (v, n as f64)).collect(),
@@ -1902,12 +1903,13 @@ impl BandStatsAcc {
                         HistDtype::infer(vals.iter().copied())
                     }
                 });
-                // Small signed integers also use the f32 accumulator.
-                let float32 = matches!(
-                    dtype,
-                    DtypeRule::Infer
-                        | DtypeRule::Sample(SampleType::Float32 | SampleType::ComplexFloat32)
-                );
+                // Unscaled small integers are exact, but scaling rounds the result to f32.
+                let float32 = unscale
+                    || matches!(
+                        dtype,
+                        DtypeRule::Infer
+                            | DtypeRule::Sample(SampleType::Float32 | SampleType::ComplexFloat32)
+                    );
                 let opts = opts.with_category_precision(float32);
                 Self::finalize_sorted(vals, denom_pixels, &opts, dt, sort_f32_radix)
             }
@@ -2457,6 +2459,7 @@ impl BandStatsAcc {
             unique += 1;
             if let Some(ref mut cats) = categories {
                 let rf: f64 = val.into();
+                let rf = if rf == 0.0 { 0.0 } else { rf };
                 cat_observed.push((rf, cnt as u64));
                 if matches_category_filter(rf, filter) {
                     cats.push(category(rf, cnt as f64));

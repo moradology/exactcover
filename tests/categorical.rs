@@ -26,17 +26,21 @@ fn both(band: BandData<'_>, categories: Option<Vec<f64>>) -> [BandStats; 2] {
 fn float32_decimal_bins_use_sample_precision() {
     for label in [64.1, 0.1] {
         let sample = label as f32;
-        let key = f64::from(sample);
         for stats in both(BandData::from(&[sample]), Some(vec![label])) {
-            assert_eq!(
-                stats.histogram,
-                Some(Histogram::Categorical(vec![(key, 1.)]))
-            );
-            let cats = stats.categories.unwrap();
-            assert_eq!(cats.len(), 1);
-            assert_eq!((cats[0].value, cats[0].count), (key, 1.));
+            assert_single_bin(stats, sample);
         }
     }
+}
+
+fn assert_single_bin(stats: BandStats, sample: f32) {
+    let key = f64::from(sample);
+    assert_eq!(
+        stats.histogram,
+        Some(Histogram::Categorical(vec![(key, 1.)]))
+    );
+    let cats = stats.categories.unwrap();
+    assert_eq!(cats.len(), 1);
+    assert_eq!((cats[0].value, cats[0].count), (key, 1.));
 }
 
 #[test]
@@ -68,11 +72,20 @@ fn float32_range_and_signed_zero() {
             ]))
         );
     }
-    for stats in both(BandData::from(&[-0_f32]), Some(vec![0., -0.])) {
-        assert_eq!(
-            stats.histogram,
-            Some(Histogram::Categorical(vec![(0., 1.), (-0., 1.)]))
-        );
+    for filter in [None, Some(vec![0., -0.])] {
+        let expected = filter.as_ref().map_or(1, Vec::len);
+        for stats in both(BandData::from(&[-0_f32]), filter) {
+            let Some(Histogram::Categorical(bins)) = stats.histogram else {
+                panic!()
+            };
+            assert_eq!(bins.len(), expected);
+            for (label, count) in bins {
+                assert_eq!((label.to_bits(), count), (0, 1.));
+            }
+            for cat in stats.categories.unwrap() {
+                assert_eq!(cat.value.to_bits(), 0);
+            }
+        }
     }
 }
 
@@ -124,6 +137,27 @@ fn float32_requests_preserve_order_duplicates_and_unmatched_nan() {
             assert!(bins[1].0.is_nan());
             assert_eq!(bins[1].1, 0.);
             assert_eq!(bins[2], (key, count));
+        }
+    }
+}
+
+#[test]
+fn scaled_signed_integer_bins_use_stored_precision() {
+    use exactcover::{BandStatsAcc, SampleType, TileRegion, ValueTransform};
+
+    for sample in [SampleType::Int16, SampleType::Int8] {
+        for (offset, label) in [(0., 0.1), (64., 64.1)] {
+            let transform = ValueTransform::IDENTITY
+                .with_scale_offset(0.1, offset)
+                .unwrap();
+            let mut acc = BandStatsAcc::new(sample, transform, 1);
+            acc.push_tile(&BandData::from(&[1_f32]), TileRegion::dense(1, 1))
+                .unwrap();
+            let opts = StatsOptions::default().with_histogram(HistogramSpec::Categorical {
+                categories: Some(vec![label]),
+            });
+            // The polygon API receives the transformed f32 tested above.
+            assert_single_bin(acc.finish(1, &opts).unwrap(), label as f32);
         }
     }
 }
