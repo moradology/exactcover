@@ -90,7 +90,7 @@ impl std::str::FromStr for BurnMerge {
 }
 
 /// Vector-to-raster label burning mode.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum BurnMode<'a> {
     /// Burn `fill_value` into pixels covered by any feature (binary mask), as `i32` labels.

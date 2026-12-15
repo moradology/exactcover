@@ -158,6 +158,29 @@ fn unwrap_f32(labels: Labels) -> Vec<f32> {
 }
 
 #[test]
+fn burn_modes_are_copy_and_eq() {
+    fn assert_copy_eq<T: Copy + Eq>() {}
+    assert_copy_eq::<BurnMode<'_>>();
+
+    let classes = HashMap::from([("forest".to_owned(), 0)]);
+    let modes = [
+        constant(1, 0, false),
+        class_id("class", 0, BurnMerge::First),
+        BurnMode::InstanceId {
+            all_touched: true,
+            merge: BurnMerge::Last,
+        },
+        BurnMode::FractionalForeground,
+        fractional_classes("class", 1, Some(&classes)),
+    ];
+    for (i, mode) in modes.into_iter().enumerate() {
+        assert_eq!(mode, modes[i]);
+        assert!(!modes[..i].contains(&mode));
+    }
+    assert_ne!(modes[0], constant(2, 0, false));
+}
+
+#[test]
 fn utm_donut_center_vs_all_touched_vs_exact_fractional() {
     let grid = planar(utm_grid(500_000.0, 4_200_100.0, 10.0), 10, 10);
     // 10x10 grid covering [500_000..500_100] x [4_200_000..4_200_100] (10m pixels).
