@@ -2661,11 +2661,8 @@ pub(crate) fn neumaier_add(sum: &mut f64, comp: &mut f64, x: f64) {
 
 /// Overflow- and cancellation-resistant weighted `(mean, std)` over finite `(value, weight)` pairs.
 ///
-/// Uses a Sterbenz-exact origin when all positive-weight values share a sign within a factor of 2
-/// (preserving tiny offsets around huge means), exact power-of-two scaling of both deviations and
-/// weights via `f64_ilogb_pos`/`ldexp_f64` (preventing overflow/underflow for any finite values
-/// and finite positive weights up to `f64::MAX`), and Neumaier compensated summation (preventing
-/// catastrophic cancellation on sorted extremes like `[-1e16, 1.0, 1e16]`).
+/// Shift close values before subtracting their mean. Accumulate the first moment
+/// exactly and scale the second moment by the exponent of each complete term.
 pub(crate) fn weighted_mean_std(
     samples: impl Iterator<Item = (f64, f64)> + Clone,
     min_v: f64,
@@ -2683,46 +2680,58 @@ pub(crate) fn weighted_mean_std(
     } else {
         0.0
     };
-    let max_dev = (max_v - origin).abs().max((min_v - origin).abs());
-    if max_dev == 0.0 {
-        return (origin, 0.0);
-    }
-    let v_exp = f64_ilogb_pos(max_dev);
-    let w_exp = f64_ilogb_pos(max_w);
-
-    let (mut w_sum, mut w_comp) = (0.0_f64, 0.0_f64);
-    let (mut wd_sum, mut wd_comp) = (0.0_f64, 0.0_f64);
+    let mut mass = crate::exact_sum::Mass::default();
+    let mut first = crate::exact_sum::ProductSum::default();
     for (v, w) in samples.clone() {
-        if w > 0.0 {
-            let ws = ldexp_f64(w, -w_exp);
-            let ds = ldexp_f64(v - origin, -v_exp);
-            neumaier_add(&mut w_sum, &mut w_comp, ws);
-            neumaier_add(&mut wd_sum, &mut wd_comp, ws * ds);
+        if w > 0. {
+            mass.add(w);
+            first.add(w, v - origin);
         }
     }
-    let w_total_s = w_sum + w_comp;
-    if w_total_s <= 0.0 {
-        return (origin, 0.0);
-    }
-    let center = (wd_sum + wd_comp) / w_total_s;
+    let (total, w_exp) = mass.total();
+    let (m, e) = first.normalized();
+    // Leave room for opposite-sign subtraction and keep subnormal offsets
+    // precise until after the variance calculation.
+    let max_dev = (max_v - origin).abs().max((min_v - origin).abs());
+    let v_exp = f64_ilogb_pos(max_dev).min(0) + i32::from(max_dev > f64::MAX * 0.5);
+    let center = ldexp_f64(m / total, e - w_exp - v_exp).clamp(
+        ldexp_f64(min_v - origin, -v_exp),
+        ldexp_f64(max_v - origin, -v_exp),
+    );
+    let mean = (origin + ldexp_f64(center, v_exp)).clamp(min_v, max_v);
 
-    let (mut wdd_sum, mut wdd_comp) = (0.0_f64, 0.0_f64);
+    let (mut sum, mut comp) = (0., 0.);
+    let mut scale = i32::MIN;
     for (v, w) in samples {
-        if w > 0.0 {
-            let ws = ldexp_f64(w, -w_exp);
-            let d = ldexp_f64(v - origin, -v_exp) - center;
-            neumaier_add(&mut wdd_sum, &mut wdd_comp, ws * (d * d));
+        if w <= 0. {
+            continue;
         }
+        let d = (ldexp_f64(v - origin, -v_exp) - center).abs();
+        if d == 0. {
+            continue;
+        }
+        let de = f64_ilogb_pos(d);
+        let we = f64_ilogb_pos(w);
+        let dm = ldexp_f64(d, -de);
+        let term = ldexp_f64(w, -we) * dm * dm;
+        let exp = we + 2 * de;
+        if exp > scale {
+            if sum != 0. {
+                sum = ldexp_f64(sum, scale - exp);
+                comp = ldexp_f64(comp, scale - exp);
+            }
+            scale = exp;
+        }
+        neumaier_add(&mut sum, &mut comp, ldexp_f64(term, exp - scale));
     }
-    let var_s = ((wdd_sum + wdd_comp) / w_total_s).max(0.0);
-    let mean = if origin == 0.0 {
-        ldexp_f64(center, v_exp)
-    } else {
-        origin + ldexp_f64(center, v_exp)
+    if sum == 0. {
+        return (mean, 0.);
     }
-    .clamp(min_v, max_v);
-    let std = ldexp_f64(var_s.sqrt(), v_exp);
-    (mean, std)
+    // Halve the exponent before rescaling so even an unrepresentable variance
+    // can have a finite, nonzero standard deviation.
+    let exp = scale - w_exp;
+    let variance = ldexp_f64((sum + comp) / total, exp.rem_euclid(2));
+    (mean, ldexp_f64(variance.sqrt(), v_exp + exp.div_euclid(2)))
 }
 
 /// Coverage-weighted band statistics using rio-tiler's weighted-step quantile rule

@@ -1349,3 +1349,54 @@ fn weighted_stats_finite_weights_do_not_overflow() {
     assert_eq!(st_sub.median, Some(StatScalar::F64(0.5)));
     assert_eq!(st_sub.percentiles[0].1, Some(StatScalar::F64(0.5)));
 }
+
+fn issue_133_line(values: &[f64], weights: &[f64]) -> BandStats {
+    weighted_stats(
+        values,
+        &cov(values.len(), 1, &vec![1.0; values.len()]),
+        ZonalWeights::Line { length_m: weights },
+        &StatsOptions::new()
+            .with_weighting(Weighting::Area)
+            .with_percentiles([50.0]),
+    )
+    .unwrap()
+}
+
+#[test]
+fn issue_133_weighted_moments() {
+    for (values, weights) in [
+        ([0., 1e200], [1e200, 1e-200]),
+        ([1e200, 0.], [1e-200, 1e200]),
+    ] {
+        let st = issue_133_line(&values, &weights);
+        assert_eq!((st.mean, st.std), (Some(1e-200), Some(1.)));
+    }
+    // #122: both products and the weight total overflow in ordinary arithmetic.
+    let st = issue_133_line(&[-1e200, 1e200], &[1e308; 2]);
+    assert_eq!((st.mean, st.std), (Some(0.), Some(1e200)));
+}
+
+#[test]
+fn issue_133_coverage_sum() {
+    for (values, expected) in [
+        ([1e308, 1e308, -1e308], 1e308),
+        ([1e16, 1., -1e16], 1.),
+        ([f64::MAX, f64::from_bits(1), -f64::MAX], f64::from_bits(1)),
+    ] {
+        assert_eq!(issue_133_line(&values, &[1.; 3]).sum, expected);
+    }
+}
+
+#[test]
+fn issue_133_quantile_mass() {
+    for (large, small) in [(1e200, 1e-200), (f64::MAX, f64::from_bits(1))] {
+        for (middle, expected) in [(small, 1.), (0., 1.5)] {
+            let st = issue_133_line(&[0., 1., 3.], &[large, middle, large]);
+            assert_eq!(st.median, Some(StatScalar::F64(expected)));
+            assert_eq!(st.percentiles[0].1, st.median);
+        }
+    }
+    let st = issue_133_line(&[0., 1., 2.], &[1e200, 1e-200, 1e200]);
+    assert_eq!(st.median, Some(StatScalar::F64(1.)));
+    assert_eq!(st.percentiles[0].1, st.median);
+}

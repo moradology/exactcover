@@ -291,7 +291,8 @@ fn near_grid_edges_are_symmetric() {
         }
         assert_eq!(
             constant(&ZoneGeometry::Polygon(vec![rect(1., 2., 5., 2. + d)])),
-            [0; 64]
+            cells(|x, y| d != 0. && (1..5).contains(&x) && y == if d > 0. { 2 } else { 1 })
+                .map(i32::from)
         );
     }
 }
@@ -396,5 +397,23 @@ fn non_dyadic_diagonal_corner_contacts_and_splits_are_translation_invariant() {
                 "{label} mismatch at origin ({ox}, {oy})"
             );
         }
+    }
+}
+
+#[test]
+fn issue_133_grid_line_slivers() {
+    let unit = Grid::from_bbox([0., 0., 1., 1.], 1, 1, GridKind::Planar).unwrap();
+    let h = 2f64.powi(-40);
+    for (ring, expected) in [
+        (rect(0., 0., 0.5, h), 1),
+        (rect(0., 0., h, 0.5), 1),
+        (rect(0., 0., 0.5, 0.), 0),
+        (rect(0., -h, 0.5, 0.), 0),
+        (rect(1., 0., 1. + h, 0.5), 0),
+    ] {
+        assert_eq!(
+            constant_on(&unit, &ZoneGeometry::Polygon(vec![ring])),
+            [expected]
+        );
     }
 }
