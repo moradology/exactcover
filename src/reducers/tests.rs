@@ -68,6 +68,81 @@ fn rect(x0: f64, y0: f64, x1: f64, y1: f64) -> Ring {
 }
 
 #[test]
+fn categorical_sliver_fractions_match_exactextract() {
+    let grid = Grid::from_bbox([0., 0., 2., 1.], 2, 1, GridKind::Planar).unwrap();
+    let small = 2_f64.powi(-20);
+    let large = 2_f64.powi(-19);
+    let zone = ZoneGeometry::Polygon(vec![rect(1. - large, 0., 1. + small, 1.)]);
+    let mask = PolygonMask::from_geometry(&zone).unwrap();
+    let opts =
+        StatsOptions::default().with_histogram(HistogramSpec::Categorical { categories: None });
+    let stats = zonal_stats_band(&grid, &mask, &[1_f64, 3.], &opts, None).unwrap();
+    let count = stats.count.as_f64();
+    assert_eq!(count, 3. * small);
+    assert_eq!(
+        stats.histogram,
+        Some(Histogram::Categorical(vec![(1., large), (3., small)]))
+    );
+    let cats = stats.categories.unwrap();
+    assert_eq!(cats.iter().map(|c| c.count).sum::<f64>(), count);
+    let fractions: Vec<_> = cats.iter().map(|c| (c.value, c.count / count)).collect();
+    // exactextract 0.3.0 unique/frac pairs, sorted by value.
+    assert_eq!(fractions, [(1., 2. / 3.), (3., 1. / 3.)]);
+    assert_eq!(fractions.iter().map(|(_, f)| f).sum::<f64>(), 1.);
+    assert_eq!(cats[0].area_m2, Some(large));
+    assert_eq!(cats[1].area_m2, Some(small));
+    assert_eq!(
+        stats.measure,
+        GeomMeasure::Polygon {
+            area_m2: Some(cats.iter().filter_map(|c| c.area_m2).sum())
+        }
+    );
+
+    // Pixel-set statistics still exclude the smaller intersection.
+    assert!(!stats.residual_pixel_set);
+    assert_eq!(stats.valid_pixels, 1.);
+    assert_eq!(stats.unique.unwrap(), 1.);
+    assert_eq!(stats.min.unwrap(), 1.);
+    assert_eq!(stats.max.unwrap(), 1.);
+    assert_eq!(stats.majority.unwrap(), 1.);
+    assert_eq!(stats.minority.unwrap(), 1.);
+}
+
+#[test]
+fn categorical_slivers_before_a_full_cell_retain_coverage_and_area() {
+    let grid = Grid::from_bbox([0., 0., 1., 3.], 1, 3, GridKind::Geographic).unwrap();
+    let areas = CellAreas::geographic(&grid, grid.window());
+    let small = 2_f64.powi(-21);
+    let coverage = cov(1, 3, &[small, small, 1.]);
+    let band = BandData::from(&[3_u8, 1, 1]);
+    for weighting in [Weighting::Coverage, Weighting::Area] {
+        let weights = poly_weights(&areas, None);
+        let opts = StatsOptions::default().with_weighting(weighting);
+        let plain = weighted_band_stats(&band, &coverage, weights, &opts).unwrap();
+        let opts = opts.with_histogram(HistogramSpec::Categorical {
+            categories: Some(vec![3., 1.]),
+        });
+        let stats = weighted_band_stats(&band, &coverage, weights, &opts).unwrap();
+        assert_eq!(
+            stats.histogram,
+            Some(Histogram::Categorical(vec![(3., small), (1., 1. + small)]))
+        );
+        let cats = stats.categories.unwrap();
+        assert_eq!(stats.count, 1. + 2. * small);
+        assert_eq!(stats.count, plain.count);
+        assert_eq!(
+            cats.iter().map(|c| c.count).sum::<f64>(),
+            stats.count.as_f64()
+        );
+        assert_eq!(cats[0].area_m2, Some(small * areas.at(0, 0)));
+        assert_eq!(
+            cats[1].area_m2,
+            Some(small * areas.at(0, 1) + areas.at(0, 2))
+        );
+    }
+}
+
+#[test]
 fn overlapping_geometry_collection_is_fully_valid_over_valid_data() {
     // 10x10 one-degree grid of valid data; two 5x5 squares sharing a 2x2 corner (union 46).
     let data = vec![1.0f32; 100];

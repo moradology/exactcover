@@ -140,11 +140,11 @@ pub(crate) fn ldexp_f64(mut x: f64, exp: i32) -> f64 {
     x * pow2_normal(rem)
 }
 
-/// Minimum per-pixel weight to accumulate into weighted sums (`count`, `sum`, `area`, `mean`).
+/// Minimum per-pixel weight for weighted sums (`count`, `sum`, `area`, `mean`) and category totals.
 pub const COV_EPS: f64 = 1e-12;
 
 /// Minimum per-pixel weight for pixel-set statistics (`valid_pixels`, `masked_pixels`,
-/// `valid_percent`, `min`, `max`, `unique`, `majority`, `minority`, categorical keys) so
+/// `valid_percent`, `min`, `max`, `unique`, `majority`, `minority`) so
 /// `1e-9..1e-8 px²` CRS round-trip residue on aligned boundaries never admits neighbor pixels.
 pub const PIXEL_SET_EPS: f64 = 1e-6;
 
