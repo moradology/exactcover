@@ -971,6 +971,27 @@ fn weighted_stats_honors_empty_percentiles() {
 }
 
 #[test]
+fn streaming_count_matches_weighted_stats_just_above_an_integer() {
+    let sliver = 2_f64.powi(-20);
+    // Keep both cells above PIXEL_SET_EPS to isolate rounding of the total.
+    let fractions = [0.5, 0.5 + sliver];
+    let values = [1.0, 2.0];
+    let batch = weighted_stats(
+        &values,
+        &cov(2, 1, &fractions),
+        poly_weights(&const_areas(1.0), None),
+        &StatsOptions::default(),
+    )
+    .unwrap();
+    let mut acc = StreamingZonalAcc::new(GeomKind::Polygon);
+    for (value, c) in values.into_iter().zip(fractions) {
+        acc.push_coverage(value, CellWeight::new(c, c)).unwrap();
+    }
+    assert_eq!(batch.count, StatCount::Float(1.0 + sliver));
+    assert_eq!(acc.finish(None).count, batch.count);
+}
+
+#[test]
 fn streaming_zonal_acc_push_coverage_and_push_slice_fast_path() {
     let w1 = ValidCellWeight::new(CellWeight::new(0.25, 0.25).with_area_m2(25.0)).unwrap();
     let w2 = ValidCellWeight::new(CellWeight::new(0.75, 0.75).with_area_m2(75.0)).unwrap();

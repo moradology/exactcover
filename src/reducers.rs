@@ -551,8 +551,8 @@ fn weighted_band_stats_in_window(
 /// * `mean`, `std`, `median`, percentiles: weighted by covered ground area (polygons) or
 ///   physical length (lines) under [`Weighting::Area`], otherwise by coverage. Equal values share
 ///   one midpoint in the weighted quantile CDF.
-/// * `histogram` and `categories`: coverage sums. Unrestricted categorical bins include
-///   every cell contributing to `count`, even below [`PIXEL_SET_EPS`].
+/// * `histogram` and `categories`: coverage sums. Categorical bins (both requested and
+///   unrestricted) include every cell contributing to `count`, even below [`PIXEL_SET_EPS`].
 /// * `min`, `max`, `unique`, `majority`, `minority`, `valid_pixels`, `masked_pixels`,
 ///   `valid_percent`: over cells with coverage above `1e-6` (see
 ///   [`BandStats::residual_pixel_set`]).
@@ -1143,6 +1143,10 @@ fn weighted_stats_inner<P: PixelReader>(
 }
 
 /// Snap near-integer coverage totals while preserving positive subpixel counts.
+///
+/// This utility is exposed through `exactcover::support`. Reducers skip snapping for
+/// [`BandStats::count`] and categorical counts to preserve exact coverage sums,
+/// matching `exactextract`.
 #[inline]
 pub fn snap_count(c: f64) -> f64 {
     if c < 0.5 { c } else { snap_near_int(c) }
@@ -1565,7 +1569,7 @@ impl StreamingZonalAcc {
             stats.mean = Some(mean);
             stats.std = Some(std);
         }
-        stats.count = StatCount::Float(snap_count(set.count_cov));
+        stats.count = StatCount::Float(set.count_cov);
         stats.sum = set.sum_cov;
         stats.valid_percent = valid_percent;
         stats.masked_pixels = StatCount::Float(masked_out);
