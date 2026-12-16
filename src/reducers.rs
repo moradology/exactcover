@@ -551,7 +551,8 @@ fn weighted_band_stats_in_window(
 /// * `mean`, `std`, `median`, percentiles: weighted by covered ground area (polygons) or
 ///   physical length (lines) under [`Weighting::Area`], otherwise by coverage. Equal values share
 ///   one midpoint in the weighted quantile CDF.
-/// * `histogram` and `categories`: coverage sums.
+/// * `histogram` and `categories`: coverage sums. Categorical bins (both requested and
+///   unrestricted) include every cell contributing to `count`, even below [`PIXEL_SET_EPS`].
 /// * `min`, `max`, `unique`, `majority`, `minority`, `valid_pixels`, `masked_pixels`,
 ///   `valid_percent`: over cells with coverage above `1e-6` (see
 ///   [`BandStats::residual_pixel_set`]).
@@ -706,10 +707,8 @@ fn weighted_stats_inner<P: PixelReader>(
             min_v = min_v.min(vf);
             max_v = max_v.max(vf);
         }
-        if is_categorical && (in_pixel_set || valid_pixels == 0) {
-            if in_pixel_set && valid_pixels == 1 {
-                cat_map.clear();
-            }
+        // Categories partition the same coverage as count_cov, including subpixel slivers.
+        if is_categorical {
             let entry = cat_map.entry(OrderedF64::new(vf)).or_default();
             entry.0 += c;
             entry.1 += cell_area_m2;
@@ -1035,16 +1034,14 @@ fn weighted_stats_inner<P: PixelReader>(
         }
     }
 
-    let count_out = snap_count(count_cov);
     let (histogram, categories) = if is_categorical {
-        // T2 + T4: categorical histogram and `categories` always report exact coverage counts
-        // summing to `count` (preserving float keys on float rasters), and `category_areas`
-        // reports per-class ground area in m² (summing to `area`) for polygons.
+        // T2 + T4: unrestricted bins sum to `count` and their polygon areas sum to `area`.
+        // Snapping bins or the total independently to integers can erase real coverage.
         let mut cats: Vec<CategoryStat> = Vec::new();
         let mut push_cat = |val: f64, cov_c: f64, area_c: f64| {
             cats.push(CategoryStat {
                 value: val,
-                count: snap_count(cov_c),
+                count: cov_c,
                 area_m2: (geom_kind == GeomKind::Polygon).then_some(area_c),
             });
         };
@@ -1123,7 +1120,7 @@ fn weighted_stats_inner<P: PixelReader>(
         min: Some(StatScalar::F64(min_v)),
         max: Some(StatScalar::F64(max_v)),
         mean: has_pos_weight.then_some(mean),
-        count: StatCount::Float(count_out),
+        count: StatCount::Float(count_cov),
         sum: sum_cov.value(),
         std: has_pos_weight.then_some(std),
         median: has_pos_weight.then_some(StatScalar::F64(quantiles[0])),
@@ -1146,6 +1143,10 @@ fn weighted_stats_inner<P: PixelReader>(
 }
 
 /// Snap near-integer coverage totals while preserving positive subpixel counts.
+///
+/// This utility is exposed through `exactcover::support`. Reducers skip snapping for
+/// [`BandStats::count`] and categorical counts to preserve exact coverage sums,
+/// matching `exactextract`.
 #[inline]
 pub fn snap_count(c: f64) -> f64 {
     if c < 0.5 { c } else { snap_near_int(c) }
@@ -1568,7 +1569,7 @@ impl StreamingZonalAcc {
             stats.mean = Some(mean);
             stats.std = Some(std);
         }
-        stats.count = StatCount::Float(snap_count(set.count_cov));
+        stats.count = StatCount::Float(set.count_cov);
         stats.sum = set.sum_cov;
         stats.valid_percent = valid_percent;
         stats.masked_pixels = StatCount::Float(masked_out);
