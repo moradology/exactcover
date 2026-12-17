@@ -148,6 +148,8 @@ statistics with a `CrsMapping` reject such zones with `Error::InvalidGeometry`.
 
 ## What this is not
 
+Exactcover uses `pure-proj-core` 0.2 for affine conversions and WGS84 calculations. Only tests depend on the full `pure-proj` engine.
+
 No GeoTIFF reader, no FlatGeobuf/GeoParquet reader, and no built-in CRS database (pair with `pure-proj` or `proj` via the `*_with` closures if you need reprojection). Multi-threaded scanline fan-out is disabled on `wasm32`.
 
 ## Correctness

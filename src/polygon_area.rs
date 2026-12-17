@@ -5,7 +5,7 @@ use std::ops::Range;
 use crate::coverage::{AreaModel, COV_EPS, ring_signed_area, wgs84_authalic_q_diff};
 use crate::error::{Error, Result};
 use crate::even_odd::RasterPolygon;
-use pure_proj::geodesic::WGS84_B;
+use pure_proj_core::geodesic::WGS84_B;
 
 type Pt = [f64; 2];
 

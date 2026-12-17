@@ -14,7 +14,7 @@
 
 use exactcover::{Affine2D, CellAreas, Grid, GridKind, Window};
 use pure_proj::CrsModel;
-use pure_proj::geodesic::WGS84_E2;
+use pure_proj_core::geodesic::WGS84_E2;
 
 struct SplitMix64(u64);
 
@@ -78,7 +78,7 @@ fn single_pixel_grid(cx: f64, cy: f64, px_size: f64, angle_rad: f64) -> Grid {
 
 fn to_lonlat_fn(epsg: u32) -> impl Fn(f64, f64) -> (f64, f64) {
     let model = CrsModel::from_epsg(epsg).unwrap_or_else(|e| panic!("missing EPSG:{epsg}: {e}"));
-    move |x: f64, y: f64| model.to_lonlat_deg(x, y)
+    move |x: f64, y: f64| model.to_lonlat_deg_raw(x, y)
 }
 
 /// Relative tolerance for `CellAreas::from_mapping` against the exact point area.
