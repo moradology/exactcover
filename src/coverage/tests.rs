@@ -1432,7 +1432,7 @@ fn cell_areas_from_mapping_handles_polar_singularity() {
         )
         .unwrap();
         let areas = CellAreas::from_mapping(&grid, Window::new(0, 0, 1, 1), |x, y| {
-            model.to_lonlat_deg(x, y)
+            model.to_lonlat_deg_raw(x, y)
         });
         let got = areas.at(0, 0);
         assert!(

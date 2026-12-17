@@ -28,5 +28,6 @@ A release candidate must pass, on the exact revision being tagged:
 
 ## Dependencies
 
-`pure-proj` is consumed from crates.io (0.1); no path or git
-dependencies may remain in `Cargo.toml` when publishing.
+`pure-proj-core` 0.2 provides affine transforms and geodesic calculations.
+Only tests use `pure-proj` 0.2 for CRS transformations. Both come from crates.io.
+No path or git dependencies may remain in `Cargo.toml` when publishing.
