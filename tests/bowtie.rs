@@ -167,3 +167,18 @@ fn concave_crossing_has_exactly_empty_gap() {
         }
     }
 }
+
+#[test]
+fn crossed_exterior_filters_nonfinite_hole_vertices() {
+    let hole = vec![
+        [1., 2.],
+        [1.5, 2.],
+        [f64::NAN, f64::NAN],
+        [1.5, 4.],
+        [1., 4.],
+    ];
+    let cov = Coverage::rasterize_polygon(&[bow(6.), hole], Window::new(0, 0, 6, 6)).unwrap();
+    assert_eq!(cov.sum(), 17.);
+    assert_eq!(cov.at(1, 2), 0.5);
+    assert_eq!(cov.at(5, 2), 1.);
+}

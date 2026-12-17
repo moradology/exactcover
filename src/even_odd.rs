@@ -3,8 +3,62 @@ use crate::polygon::{Polygon, Ring};
 use std::borrow::Cow;
 type Pt = [f64; 2];
 
-pub(crate) fn polygons(input: &[Polygon]) -> Cow<'_, [Polygon]> {
-    expand(input, |poly| polygon(poly))
+pub(crate) trait RasterPolygon: AsRef<[Ring]> {
+    fn is_hole(&self, index: usize) -> bool {
+        index != 0
+    }
+}
+
+impl RasterPolygon for Polygon {}
+
+/// Slabs already exclude holes. Keep their rings together for one scan and clamp.
+#[derive(Clone, Debug)]
+pub(crate) struct Normalized<'a> {
+    rings: Cow<'a, [Ring]>,
+    additive: bool,
+}
+
+impl AsRef<[Ring]> for Normalized<'_> {
+    fn as_ref(&self) -> &[Ring] {
+        &self.rings
+    }
+}
+
+impl RasterPolygon for Normalized<'_> {
+    fn is_hole(&self, index: usize) -> bool {
+        !self.additive && index != 0
+    }
+}
+
+impl Normalized<'_> {
+    pub(crate) fn repaired(&self) -> bool {
+        matches!(self.rings, Cow::Owned(_))
+    }
+}
+
+pub(crate) fn polygons(input: &[Polygon]) -> Vec<Normalized<'_>> {
+    input.iter().map(|p| polygon(p)).collect()
+}
+
+pub(crate) fn owned(input: Polygon) -> Normalized<'static> {
+    let (rings, additive) = fix(&input).unwrap_or((input, false));
+    Normalized {
+        rings: Cow::Owned(rings),
+        additive,
+    }
+}
+
+pub(crate) fn polygon(input: &[Ring]) -> Normalized<'_> {
+    match fix(input) {
+        Some((rings, additive)) => Normalized {
+            rings: Cow::Owned(rings),
+            additive,
+        },
+        None => Normalized {
+            rings: Cow::Borrowed(input),
+            additive: false,
+        },
+    }
 }
 
 // Borrow entirely simple inputs. Once a repair is needed, append each
@@ -23,20 +77,23 @@ fn expand<T: Clone>(input: &[T], fix: impl Fn(&T) -> Option<Vec<T>>) -> Cow<'_, 
 
 // A simple exterior can keep all hole pieces in the usual subtractive slots.
 // For a split exterior, pair its edges together with the holes before emitting
-// independent polygons: a hole may span several slabs.
-pub(crate) fn polygon(input: &[Ring]) -> Option<Vec<Polygon>> {
+// additive rings: a hole may span several slabs.
+fn fix(input: &[Ring]) -> Option<(Polygon, bool)> {
     let (outer, holes) = input.split_first()?;
     let exterior = repair(outer);
     let inner = expand(holes, |hole| repair(hole));
     if let Some(mut parts) = exterior {
         if !parts.is_empty() && !inner.is_empty() {
-            parts.extend(inner.into_owned());
+            parts.extend(inner.into_owned().into_iter().filter_map(|mut hole| {
+                hole.retain(|p| p.iter().all(|v| v.is_finite()));
+                (hole.len() >= 3).then_some(hole)
+            }));
             parts = slabs(&parts, Vec::new());
         }
-        Some(parts.into_iter().map(|r| vec![r]).collect())
+        Some((parts, true))
     } else if let Cow::Owned(mut fixed) = inner {
         fixed.insert(0, outer.clone());
-        Some(vec![fixed])
+        Some((fixed, false))
     } else {
         None
     }
@@ -146,6 +203,7 @@ pub(crate) fn repair(input: &[Pt]) -> Option<Vec<Ring>> {
     }
     let edge = |i: usize| (ring[i], ring[(i + 1) % n]);
     let mut levels = Vec::new();
+    let mut pinch = None;
     let mut check = |i: usize, j: usize| {
         let diff = i.abs_diff(j);
         if diff == 1 || diff == n - 1 {
@@ -154,6 +212,11 @@ pub(crate) fn repair(input: &[Pt]) -> Option<Vec<Ring>> {
         let (a, b) = edge(i);
         let (c, d) = edge(j);
         if let Some(y) = intersection(a, b, c, d) {
+            if levels.is_empty() {
+                pinch = [a, b].into_iter().find(|&p| p == c || p == d);
+            } else {
+                pinch = pinch.filter(|&p| (p == a || p == b) && (p == c || p == d));
+            }
             levels.push(y);
         }
     };
@@ -168,6 +231,26 @@ pub(crate) fn repair(input: &[Pt]) -> Option<Vec<Ring>> {
     }
     if levels.is_empty() {
         return None;
+    }
+    // A single repeated vertex gives four non-adjacent edge contacts.
+    // Spatially separated lobes can be oriented independently, even when
+    // wound oppositely. Nested lobes still need the parity sweep.
+    if let Some(p) = pinch
+        && levels.len() == 4
+    {
+        let mut visits = ring
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &q)| (p == q).then_some(i));
+        if let (Some(i), Some(j), None) = (visits.next(), visits.next(), visits.next()) {
+            let a = &ring[i..j];
+            let b = ring[j..].iter().chain(&ring[..i]);
+            let [ax0, ay0, ax1, ay1] = crate::coverage::finite_points_bounds(a)?;
+            let [bx0, by0, bx1, by1] = crate::coverage::finite_points_bounds(b.clone())?;
+            if ax1 <= bx0 || bx1 <= ax0 || ay1 <= by0 || by1 <= ay0 {
+                return Some(vec![a.to_vec(), b.copied().collect()]);
+            }
+        }
     }
     // Between consecutive vertex/crossing heights, the left-to-right edge
     // order is fixed. Pair by parity and integrate each trapezoid positively.

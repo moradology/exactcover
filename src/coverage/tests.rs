@@ -1699,3 +1699,60 @@ fn sliver_polygons_are_not_dropped_by_unconditional_snapping() {
         "geographic sliver area mismatch: got {area_m2} m², expected ~2934.64 m²"
     );
 }
+
+#[test]
+fn pinched_staircases_share_one_scan() {
+    // Two raster-derived staircases meet at (256, 256).
+    let mut left = vec![[256., 256.], [0., 256.], [0., 0.]];
+    for y in 0..256 {
+        let y = f64::from(y);
+        left.extend([[y + 1., y], [y + 1., y + 1.]]);
+    }
+    let mut right: Ring = left.iter().map(|[x, y]| [512. - x, 512. - y]).collect();
+    left.pop();
+    let w = Window::new(0, 0, 512, 512);
+    for (reverse, hole) in [(false, false), (true, false), (false, true)] {
+        if reverse {
+            right.reverse();
+        }
+        let mut rings = vec![left.iter().chain(&right).copied().collect()];
+        if hole {
+            rings.push(sq(1., 10., 3., 12.).remove(0));
+        }
+        let start = std::time::Instant::now();
+        let cov = Coverage::rasterize_polygon(&rings, w).unwrap();
+        eprintln!("pinch reverse={reverse} hole={hole} {:?}", start.elapsed());
+        // Guard the work count independent of host speed. With a hole, hundreds
+        // of slabs must still produce just one scan in each rasterizer.
+        let normalized = crate::even_odd::polygons(std::slice::from_ref(&rings));
+        assert_eq!(normalized.len(), 1);
+        assert_eq!(normalized[0].as_ref().len(), if hole { 514 } else { 2 });
+        let index = EdgeIndex::build(&normalized, 512);
+        assert_eq!(index.polygons().len(), 1);
+        let mut indexed = vec![0.; 512 * 512];
+        let mut scratch = CoverageScratch::new();
+        assert!(rasterize_indexed_polygons_into(
+            &index,
+            0,
+            0,
+            512,
+            512,
+            &mut indexed,
+            &mut scratch.area,
+            &mut scratch.run_delta,
+            &mut scratch.t_breaks,
+            &mut scratch.active_edges,
+        ));
+        assert_eq!(indexed, cov.as_slice());
+        for y in 0..512 {
+            for x in 0..512 {
+                let inside = if y < 256 { x <= y } else { x >= y };
+                let cut = hole && (1..3).contains(&x) && (10..12).contains(&y);
+                assert_eq!(cov.at(x, y), f64::from(inside && !cut), "{x},{y}");
+            }
+        }
+        if reverse {
+            right.reverse();
+        }
+    }
+}

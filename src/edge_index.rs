@@ -1,7 +1,7 @@
 //! Y-bucketed spatial edge index for fast, random-access, zero-allocation strip and tile coverage.
 
 use crate::coverage::ring_signed_area;
-use crate::polygon::Polygon;
+use crate::even_odd::RasterPolygon;
 
 /// Minimum number of oriented edges in a polygon before building a CSR y-bucket index.
 /// Smaller polygons scan their flat pre-oriented edge slice directly.
@@ -52,17 +52,17 @@ pub(crate) struct IndexedPolygon {
 }
 
 impl IndexedPolygon {
-    fn build(poly: &Polygon, grid_height: usize) -> Option<Self> {
-        if !poly.iter().any(|ring| ring.len() >= 3) {
+    fn build(poly: &impl RasterPolygon, grid_height: usize) -> Option<Self> {
+        if !poly.as_ref().iter().any(|ring| ring.len() >= 3) {
             return None;
         }
-        let est_edges: usize = poly.iter().map(Vec::len).sum();
+        let est_edges: usize = poly.as_ref().iter().map(Vec::len).sum();
         let mut edges = Vec::with_capacity(est_edges);
         let mut y_min = f64::INFINITY;
         let mut y_max = f64::NEG_INFINITY;
         let mut x_min = f64::INFINITY;
 
-        for (ring_idx, ring) in poly.iter().enumerate() {
+        for (ring_idx, ring) in poly.as_ref().iter().enumerate() {
             if ring.len() < 3 {
                 continue;
             }
@@ -87,7 +87,7 @@ impl IndexedPolygon {
             if !sa.is_finite() || sa == 0.0 {
                 continue;
             }
-            let need_reverse = if ring_idx == 0 { sa < 0.0 } else { sa > 0.0 };
+            let need_reverse = poly.is_hole(ring_idx) == (sa > 0.0);
             let n = eff_ring.len();
             for i in 0..n {
                 let (p0, p1) = if need_reverse {
@@ -409,7 +409,7 @@ pub(crate) struct EdgeIndex {
 }
 
 impl EdgeIndex {
-    pub(crate) fn build(polys_px: &[Polygon], grid_height: usize) -> Self {
+    pub(crate) fn build(polys_px: &[impl RasterPolygon], grid_height: usize) -> Self {
         let polygons = polys_px
             .iter()
             .filter_map(|poly| IndexedPolygon::build(poly, grid_height))

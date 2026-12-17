@@ -9,6 +9,7 @@ use std::sync::{Arc, OnceLock};
 use crate::affine::Affine2D;
 use crate::edge_index::EdgeIndex;
 use crate::error::{Error, Result};
+use crate::even_odd::{Normalized, RasterPolygon};
 use crate::grid::{Grid, Window};
 use crate::polygon::{GeomKind, Polygon, PolygonMask, Ring};
 use pure_proj::geodesic::{WGS84_A, WGS84_E2, geodesic_distance_m};
@@ -1407,7 +1408,7 @@ fn checked_window_cells(
 /// over window `[c0..c0+win_w) × [r0..r0+win_h)`, rejecting windows above
 /// [`MAX_COVERAGE_WINDOW_CELLS`] before allocating. See [`Coverage::rasterize`] for the
 /// semantics.
-pub(crate) fn try_rasterize_exact_coverage<P: AsRef<[Ring]>>(
+pub(crate) fn try_rasterize_exact_coverage<P: RasterPolygon>(
     polygons_px: &[P],
     lines_px: &[Ring],
     points_px: &[[f64; 2]],
@@ -1430,7 +1431,7 @@ pub(crate) fn try_rasterize_exact_coverage<P: AsRef<[Ring]>>(
 
 /// [`try_rasterize_exact_coverage`] with a caller-chosen cap on `win_w × win_h` cells.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn try_rasterize_exact_coverage_with_limit<P: AsRef<[Ring]>>(
+pub(crate) fn try_rasterize_exact_coverage_with_limit<P: RasterPolygon>(
     polygons_px: &[P],
     lines_px: &[Ring],
     points_px: &[[f64; 2]],
@@ -1449,7 +1450,7 @@ pub(crate) fn try_rasterize_exact_coverage_with_limit<P: AsRef<[Ring]>>(
     rasterize_lines_and_points_into(
         lines_px,
         points_px,
-        !polygons_px.is_empty(),
+        polygons_px.iter().any(|p| !p.as_ref().is_empty()),
         None,
         c0,
         r0,
@@ -1656,7 +1657,7 @@ fn polygon_row_span(poly: &[Ring], r0: i64, win_h: usize) -> (usize, usize) {
 }
 
 /// Accumulate exact polygon coverage into `cov` (length `win_w * win_h`, already validated).
-fn rasterize_polygons_into<P: AsRef<[Ring]>>(
+fn rasterize_polygons_into<P: RasterPolygon>(
     polygons_px: &[P],
     c0: usize,
     r0: usize,
@@ -1682,8 +1683,8 @@ fn rasterize_polygons_into<P: AsRef<[Ring]>>(
         st.area.resize(n_px, 0.0);
         st.run_delta.resize(n_delta, 0.0);
 
-        for poly in polygons_px {
-            let poly = poly.as_ref();
+        for source in polygons_px {
+            let poly = source.as_ref();
             if !polygon_has_area(poly) {
                 continue;
             }
@@ -1721,9 +1722,7 @@ fn rasterize_polygons_into<P: AsRef<[Ring]>>(
                 if !sa.is_finite() || sa == 0.0 {
                     continue;
                 }
-                // Outer ring (ring_idx == 0) must be positively oriented (CCW: sa > 0);
-                // Holes (ring_idx > 0) must be negatively oriented (CW: sa < 0) so they subtract.
-                let need_reverse = if ring_idx == 0 { sa < 0.0 } else { sa > 0.0 };
+                let need_reverse = source.is_hole(ring_idx) == (sa > 0.0);
                 let n = eff_ring.len();
                 let window = EdgeGridWindow {
                     c0: c0_i,
@@ -1908,12 +1907,12 @@ fn rasterize_indexed_polygons_into(
 /// burned without one huge coverage plane. `visit(tc0, tr0, tw, th, cov)` receives each tile's
 /// origin, size and coverage. Results are identical to a single whole-window rasterization.
 pub(crate) fn for_each_polygon_coverage_tile(
-    polygons_px: &[Polygon],
+    polygons_px: &[impl RasterPolygon],
     (c0, r0, win_w, win_h): (usize, usize, usize, usize),
     max_tile_cells: usize,
     mut visit: impl FnMut(usize, usize, usize, usize, &[f64]),
 ) -> Result<()> {
-    if win_w == 0 || win_h == 0 || !polygons_px.iter().any(|p| polygon_has_area(p)) {
+    if win_w == 0 || win_h == 0 || !polygons_px.iter().any(|p| polygon_has_area(p.as_ref())) {
         return Ok(());
     }
     let max_tile_cells = max_tile_cells.max(1);
@@ -2147,6 +2146,7 @@ const UNION_AREA_MAX_CELLS: f64 = 4_194_304.0;
 // visiting pixels in the same row-major order as a single full-extent burn.
 fn sum_union_coverage(polys: &[Polygon], width: usize, height: usize) -> f64 {
     const MAX_CELLS: usize = 32 * 1024;
+    let polys = crate::even_odd::polygons(polys);
     let cols = width.clamp(1, MAX_CELLS);
     let rows = MAX_CELLS / cols;
     let mut sum = 0.0;
@@ -2154,7 +2154,7 @@ fn sum_union_coverage(polys: &[Polygon], width: usize, height: usize) -> f64 {
         for x in (0..width).step_by(cols) {
             // Tiles are at most 32K cells at small origins, so the window check cannot fail.
             let coverage = try_rasterize_exact_coverage(
-                polys,
+                &polys,
                 &[],
                 &[],
                 x,
@@ -2335,13 +2335,14 @@ pub(crate) fn polygon_union_area_px(
 
 /// Total unclipped area (in squared native pixels) of a polygon / MultiPolygon in pixel
 /// coordinates, including any portion extending outside the raster extent.
-pub(crate) fn polygon_total_area_px(polys_px: &[Polygon]) -> f64 {
+pub(crate) fn polygon_total_area_px(polys_px: &[impl RasterPolygon]) -> f64 {
     let mut total = 0.0_f64;
     for poly in polys_px {
-        if let Some(outer) = poly.first() {
+        if let Some(outer) = poly.as_ref().first() {
             let mut a = ring_area_px(outer);
-            for hole in poly.iter().skip(1) {
-                a -= ring_area_px(hole);
+            for (i, ring) in poly.as_ref().iter().enumerate().skip(1) {
+                let area = ring_area_px(ring);
+                a += if poly.is_hole(i) { -area } else { area };
             }
             total += a.max(0.0);
         }
@@ -2413,7 +2414,7 @@ impl PlanarParts {
 #[derive(Debug, Clone)]
 pub struct ProjectedMask {
     /// Pixel-space polygons, including antimeridian-shifted copies.
-    polys_px: Vec<Polygon>,
+    polys_px: Vec<Normalized<'static>>,
     planar: PlanarParts,
     /// Exact total area of the polygon parts in squared pixels (one copy per part).
     poly_area_px: f64,
@@ -3203,11 +3204,13 @@ impl Coverage {
     /// assert_eq!(cov.sum(), 4.0);
     /// ```
     pub fn rasterize_polygon(rings: &[Ring], window: Window) -> Result<Self> {
-        if let Some(parts) = crate::even_odd::polygon(rings) {
-            Self::rasterize_normalized(&parts, &[], &[], window, Self::DEFAULT_MAX_CELLS)
-        } else {
-            Self::rasterize_normalized(&[rings], &[], &[], window, Self::DEFAULT_MAX_CELLS)
-        }
+        Self::rasterize_normalized(
+            &[crate::even_odd::polygon(rings)],
+            &[],
+            &[],
+            window,
+            Self::DEFAULT_MAX_CELLS,
+        )
     }
 
     /// [`Self::rasterize`] with a caller-chosen cap on the window's cell count.
@@ -3223,7 +3226,7 @@ impl Coverage {
     }
 
     fn rasterize_normalized(
-        polygons: &[impl AsRef<[Ring]>],
+        polygons: &[impl RasterPolygon],
         lines: &[Ring],
         points: &[[f64; 2]],
         window: Window,
@@ -4027,9 +4030,9 @@ impl<F: FnMut(usize, usize)> TouchedRasterizer<F> {
             // Keep slivers below COV_EPS and spikes that enter a cell. PositiveLength
             // excludes corner-only contacts, but still assigns grid-aligned spans to
             // their floor cell. Leave those edges entirely to the area pass.
+            let repaired = normalized.iter().any(Normalized::repaired);
             for ring in polys_px.iter().flatten() {
-                let crossed = matches!(normalized, std::borrow::Cow::Owned(_))
-                    && crate::even_odd::repair(ring).is_some();
+                let crossed = repaired && crate::even_odd::repair(ring).is_some();
                 let snap = |v: f64| {
                     let r = v.round();
                     if (v - r).abs() <= COV_EPS { r } else { v }
@@ -4361,21 +4364,16 @@ impl PolygonMask {
             }
             planar.add(&copies, project_poly);
             for (i, (_, copy)) in copies.into_iter().enumerate() {
-                let start = polys_px.len();
-                if let Some(parts) = crate::even_odd::polygon(&copy) {
-                    polys_px.extend(parts);
-                } else {
-                    polys_px.push(copy);
-                }
+                let poly = crate::even_odd::owned(copy);
                 if i == 0 {
-                    poly_area_px += polygon_total_area_px(&polys_px[start..]);
+                    poly_area_px += polygon_total_area_px(std::slice::from_ref(&poly));
+                }
+                if !poly.as_ref().is_empty() {
+                    polys_px.push(poly);
                 }
             }
         }
 
-        if let std::borrow::Cow::Owned(parts) = crate::even_odd::polygons(&planar.polys_px) {
-            planar.polys_px = parts;
-        }
         let mut lines_px = Vec::with_capacity(self.lines().len());
         for line in self.lines() {
             for lp in proj.project_shifted(line, false) {
