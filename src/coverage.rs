@@ -3874,19 +3874,34 @@ where
 
     /// Convert a grid-coordinate path to pixels, applying a longitude `shift` (degrees) and
     /// optionally snapping near-integer coordinates onto the grid.
-    pub(crate) fn project_to_pixels(&self, target_path: &[Pt], shift: f64, snap: bool) -> Vec<Pt> {
+    ///
+    /// The snapping floor is 1e-8 pixels to absorb CRS round-trip jitter on aligned
+    /// boundaries, including small protrusions on wider rings. This is well below
+    /// the 2^-21 pixel overlap in #141. Preserve a closed ring's nonzero span on
+    /// either axis if snapping would flatten the entire ring, even below 1e-8.
+    /// Open lines need no area protection and always snap when requested.
+    pub(crate) fn project_to_pixels(
+        &self,
+        target_path: &[Pt],
+        shift: f64,
+        snap: bool,
+        closed: bool,
+    ) -> Vec<Pt> {
         let mut pixels: Vec<_> = target_path
             .iter()
             .map(|&[x, y]| self.target_to_pixel(x + shift, y))
             .collect();
         if snap {
-            // CRS round trips can perturb aligned edges by about 1e-9 pixels.
             // Keep this tolerance separate from the 1e-6 coverage-count snap.
             let round_pixel = |v: f64| {
                 let r = v.round();
                 if (v - r).abs() <= 1e-8 { r } else { v }
             };
-            let preserve = collapsed_axes(&pixels, round_pixel);
+            let preserve = if closed {
+                collapsed_axes(&pixels, round_pixel)
+            } else {
+                [false; 2]
+            };
             for point in &mut pixels {
                 for axis in 0..2 {
                     if !preserve[axis] {
@@ -3905,7 +3920,7 @@ where
         let snap = self.has_transform();
         self.lon_shifts(&t)
             .into_iter()
-            .map(|s| self.project_to_pixels(&t, s, snap))
+            .map(|s| self.project_to_pixels(&t, s, snap, closed))
             .collect()
     }
 }
@@ -4297,7 +4312,7 @@ impl PolygonMask {
             let project_poly = |shift: f64| -> Polygon {
                 targets
                     .iter()
-                    .map(|t| proj.project_to_pixels(t, shift, snap))
+                    .map(|t| proj.project_to_pixels(t, shift, snap, true))
                     .collect()
             };
             let copies: Vec<(f64, Polygon)> = shifts
@@ -4433,10 +4448,15 @@ impl PolygonMask {
                     &mut polys_px,
                     |_| {},
                     |ring_idx, shift| {
-                        proj.project_to_pixels(&targets[ring_idx], shift, proj.has_transform())
-                            .into_iter()
-                            .filter(|&[x, y]| x.is_finite() && y.is_finite())
-                            .collect()
+                        proj.project_to_pixels(
+                            &targets[ring_idx],
+                            shift,
+                            proj.has_transform(),
+                            true,
+                        )
+                        .into_iter()
+                        .filter(|&[x, y]| x.is_finite() && y.is_finite())
+                        .collect()
                     },
                 );
             }
@@ -4446,7 +4466,7 @@ impl PolygonMask {
         for line in self.lines() {
             let t = proj.densify_target(line, false);
             for shift in proj.lon_shifts(&t) {
-                let px = proj.project_to_pixels(&t, shift, false);
+                let px = proj.project_to_pixels(&t, shift, false, false);
                 rast.line(&px);
             }
         }

@@ -784,7 +784,7 @@ fn project_polygon<F>(
             }
         },
         |ring_idx, shift| {
-            proj.project_to_pixels(&targets[ring_idx], shift, snap)
+            proj.project_to_pixels(&targets[ring_idx], shift, snap, true)
                 .into_iter()
                 .filter(|&[px, py]| px.is_finite() && py.is_finite())
                 .collect()
@@ -806,7 +806,7 @@ where
     let snap = proj.has_transform();
     for shift in proj.lon_shifts(&t) {
         let line: Ring = proj
-            .project_to_pixels(&t, shift, snap)
+            .project_to_pixels(&t, shift, snap, false)
             .into_iter()
             .filter(|&[px, py]| px.is_finite() && py.is_finite())
             .collect();

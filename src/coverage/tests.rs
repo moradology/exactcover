@@ -586,10 +586,10 @@ fn densify_target_with_transform_matches_cog_grids() {
     let up = GridProjector::identity(&unit);
     let pts = [[1.0 + 1e-9, 2.0 - 1e-9], [1.25, 2.5]];
     assert_eq!(
-        up.project_to_pixels(&pts, 0.0, true),
+        up.project_to_pixels(&pts, 0.0, true, false),
         [[1.0, 2.0], [1.25, 2.5]]
     );
-    assert_eq!(up.project_to_pixels(&pts, 0.0, false), pts);
+    assert_eq!(up.project_to_pixels(&pts, 0.0, false, false), pts);
 }
 
 #[test]
