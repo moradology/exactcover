@@ -64,9 +64,26 @@ impl Grid {
     }
 
     /// Grid coordinate to pixel `(col, row)` transform.
+    /// For individual points, prefer [`Self::world_to_pixel`] to avoid cancellation
+    /// when the origin is large relative to a pixel.
     #[inline]
     pub fn inverse(&self) -> Affine2D {
         self.inverse
+    }
+
+    /// Map grid coordinates to fractional pixel coordinates, subtracting the
+    /// origin before scaling so that small offsets retain their precision.
+    #[inline]
+    pub fn world_to_pixel(&self, x: f64, y: f64) -> (f64, f64) {
+        let t = self.affine;
+        let (dx, dy) = (x - t.c, y - t.f);
+        if t.is_axis_aligned() {
+            return (dx / t.a, dy / t.e);
+        }
+        // Use only the linear part of the cached inverse. Affine2D::invert
+        // already scales the rows to avoid determinant overflow and underflow.
+        let m = self.inverse;
+        (m.a * dx + m.b * dy, m.d * dx + m.e * dy)
     }
 
     /// Bounding box `[min_x, min_y, max_x, max_y]` of the grid in its coordinates: the exact
