@@ -5,7 +5,9 @@ use exactcover::{
 };
 
 fn both(band: BandData<'_>, categories: Option<Vec<f64>>) -> [BandStats; 2] {
-    let opts = StatsOptions::default().with_histogram(HistogramSpec::Categorical { categories });
+    let opts = StatsOptions::default().with_histogram(HistogramSpec::Categorical {
+        categories: categories.map(|v| v.into_iter().map(Into::into).collect()),
+    });
     let grid = Grid::from_bbox([0., 0., 1., 1.], 1, 1, GridKind::Planar).unwrap();
     let mask = PolygonMask::from_geometry(&ZoneGeometry::Polygon(vec![vec![
         [0., 0.],
@@ -36,11 +38,11 @@ fn assert_single_bin(stats: BandStats, sample: f32) {
     let key = f64::from(sample);
     assert_eq!(
         stats.histogram,
-        Some(Histogram::Categorical(vec![(key, 1.)]))
+        Some(Histogram::Categorical(vec![(key.into(), 1.)]))
     );
     let cats = stats.categories.unwrap();
     assert_eq!(cats.len(), 1);
-    assert_eq!((cats[0].value, cats[0].count), (key, 1.));
+    assert_eq!((cats[0].value, cats[0].count), (key.into(), 1.));
 }
 
 #[test]
@@ -51,10 +53,10 @@ fn adjacent_float32_is_distinct() {
     for stats in results {
         let cats = stats.categories.as_ref().unwrap();
         assert_eq!(cats.len(), 1);
-        assert_eq!((cats[0].value, cats[0].count), (next, 0.));
+        assert_eq!((cats[0].value, cats[0].count), (next.into(), 0.));
         assert_eq!(
             stats.histogram,
-            Some(Histogram::Categorical(vec![(next, 0.)]))
+            Some(Histogram::Categorical(vec![(next.into(), 0.)]))
         );
     }
 }
@@ -69,9 +71,9 @@ fn float32_range_and_signed_zero() {
         assert_eq!(
             stats.histogram,
             Some(Histogram::Categorical(vec![
-                (1e100, 0.),
-                (max.next_up(), 0.),
-                (max, 1.)
+                (1e100.into(), 0.),
+                (max.next_up().into(), 0.),
+                (max.into(), 1.)
             ]))
         );
     }
@@ -83,10 +85,10 @@ fn float32_range_and_signed_zero() {
             };
             assert_eq!(bins.len(), expected);
             for (label, count) in bins {
-                assert_eq!((label.to_bits(), count), (0, 1.));
+                assert_eq!((label.as_f64().to_bits(), count), (0, 1.));
             }
             for cat in stats.categories.unwrap() {
-                assert_eq!(cat.value.to_bits(), 0);
+                assert_eq!(cat.value.as_f64().to_bits(), 0);
             }
         }
     }
@@ -106,7 +108,10 @@ fn float64_and_integer_filters_stay_exact() {
         for stats in both(band, Some(vec![near, 1.])) {
             assert_eq!(
                 stats.histogram,
-                Some(Histogram::Categorical(vec![(near, 0.), (1., 1.)]))
+                Some(Histogram::Categorical(vec![
+                    (near.into(), 0.),
+                    (1.0.into(), 1.)
+                ]))
             );
         }
     }
@@ -118,7 +123,7 @@ fn all_nodata_keeps_only_explicit_bins() {
         let bins = categories
             .iter()
             .flatten()
-            .map(|&v| (v, 0.))
+            .map(|&v| (exactcover::StatScalar::F64(v), 0.))
             .collect::<Vec<_>>();
         for (stats, area) in both(byte(0), categories).into_iter().zip([None, Some(0.)]) {
             let cats = stats.categories.unwrap();
@@ -141,10 +146,10 @@ fn float32_requests_preserve_order_duplicates_and_unmatched_nan() {
                 panic!()
             };
             assert_eq!(bins.len(), 3);
-            assert_eq!(bins[0], (key, count));
-            assert!(bins[1].0.is_nan());
+            assert_eq!(bins[0], (key.into(), count));
+            assert!(bins[1].0.as_f64().is_nan());
             assert_eq!(bins[1].1, 0.);
-            assert_eq!(bins[2], (key, count));
+            assert_eq!(bins[2], (key.into(), count));
         }
     }
 }
@@ -162,7 +167,7 @@ fn scaled_signed_integer_bins_use_stored_precision() {
             acc.push_tile(&BandData::from(&[1_f32]), TileRegion::dense(1, 1))
                 .unwrap();
             let opts = StatsOptions::default().with_histogram(HistogramSpec::Categorical {
-                categories: Some(vec![label]),
+                categories: Some(vec![label.into()]),
             });
             // The polygon API receives the transformed f32 tested above.
             assert_single_bin(acc.finish(1, &opts).unwrap(), label as f32);
@@ -174,7 +179,7 @@ fn scaled_signed_integer_bins_use_stored_precision() {
 fn empty_and_masked_accumulators_retain_requested_category() {
     use exactcover::{BandStatsAcc, SampleType, TileRegion, ValueTransform, weighted_step_stats};
     let opts = StatsOptions::default().with_histogram(HistogramSpec::Categorical {
-        categories: Some(vec![3.]),
+        categories: Some(vec![3.0.into()]),
     });
     let empty = BandStatsAcc::new(SampleType::Uint8, ValueTransform::IDENTITY, 0);
     let mut masked = BandStatsAcc::new(SampleType::Float64, ValueTransform::IDENTITY, 1);
@@ -188,13 +193,13 @@ fn empty_and_masked_accumulators_retain_requested_category() {
     ] {
         assert_eq!(
             stats.histogram,
-            Some(Histogram::Categorical(vec![(3., 0.)]))
+            Some(Histogram::Categorical(vec![(3.0.into(), 0.)]))
         );
         let cats = stats.categories.unwrap();
         assert_eq!(cats.len(), 1);
         assert_eq!(
             (cats[0].value, cats[0].count, cats[0].area_m2),
-            (3., 0., None)
+            (3.0.into(), 0., None)
         );
     }
 }
