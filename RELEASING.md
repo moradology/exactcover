@@ -28,5 +28,5 @@ A release candidate must pass, on the exact revision being tagged:
 
 ## Dependencies
 
-`pure-proj` and `isoline` are consumed from crates.io (0.1); no path or git
+`pure-proj` is consumed from crates.io (0.1); no path or git
 dependencies may remain in `Cargo.toml` when publishing.
