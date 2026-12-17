@@ -107,7 +107,7 @@ fn rasterio_masks() {
 }
 
 #[test]
-fn densified_crossing_uses_chain_sweep() {
+fn densified_crossing_uses_spatial_index() {
     let mut ring = Ring::new();
     for edge in bow(2.).windows(2) {
         for i in 0..17 {
@@ -117,5 +117,53 @@ fn densified_crossing_uses_chain_sweep() {
     let cov = Coverage::rasterize_polygon(&[ring], Window::new(0, 0, 2, 2)).unwrap();
     for &c in cov.as_slice() {
         assert!((c - 0.5).abs() < 1e-12);
+    }
+}
+
+#[test]
+fn fractional_burn_preserves_both_lobes() {
+    for (ring, n, expected) in [
+        (bow(2.), 2, vec![0.5; 4]),
+        (
+            vec![[0., 0.], [3., 3.], [3., 0.], [0., 1.5], [0., 0.]],
+            3,
+            vec![0., 0., 0.5, 0.25, 0.5, 1., 0.5, 0.25, 0.75],
+        ),
+    ] {
+        let f = ZoneFeature::new(ZoneGeometry::Polygon(vec![ring]));
+        let (data, _) = burn_features(&grid(n), [&f], BurnMode::FractionalForeground)
+            .unwrap()
+            .data
+            .into_fractions()
+            .unwrap();
+        assert_eq!(data, expected);
+    }
+}
+
+#[test]
+fn crossed_hole_and_collinear_exterior() {
+    let outer = vec![[0., 0.], [2., 0.], [2., 2.], [0., 2.]];
+    let w = Window::new(0, 0, 2, 2);
+    assert_eq!(
+        Coverage::rasterize_polygon(&[outer, bow(2.)], w)
+            .unwrap()
+            .as_slice(),
+        &[0.5; 4]
+    );
+    let line = vec![[0., 0.], [0.5, 0.5], [1., 1.], [2., 2.], [0., 0.]];
+    assert_eq!(
+        Coverage::rasterize_polygon(&[line], w).unwrap().as_slice(),
+        &[0.; 4]
+    );
+}
+
+#[test]
+fn concave_crossing_has_exactly_empty_gap() {
+    let ring = vec![[0.83, 0.3], [9.7, 9.3], [9.7, 0.3], [0.1, 9.3], [0.8, 5.1]];
+    let cov = Coverage::rasterize_polygon(&[ring], Window::new(0, 0, 10, 10)).unwrap();
+    for x in 3..7 {
+        for y in [0, 1, 8, 9] {
+            assert_eq!(cov.at(x, y), 0., "({x},{y})");
+        }
     }
 }

@@ -3203,17 +3203,11 @@ impl Coverage {
     /// assert_eq!(cov.sum(), 4.0);
     /// ```
     pub fn rasterize_polygon(rings: &[Ring], window: Window) -> Result<Self> {
-        let values = try_rasterize_exact_coverage_with_limit(
-            &[crate::even_odd::polygon(rings)],
-            &[],
-            &[],
-            window.col0,
-            window.row0,
-            window.width,
-            window.height,
-            Self::DEFAULT_MAX_CELLS,
-        )?;
-        Ok(Self { window, values })
+        if let Some(parts) = crate::even_odd::polygon(rings) {
+            Self::rasterize_normalized(&parts, &[], &[], window, Self::DEFAULT_MAX_CELLS)
+        } else {
+            Self::rasterize_normalized(&[rings], &[], &[], window, Self::DEFAULT_MAX_CELLS)
+        }
     }
 
     /// [`Self::rasterize`] with a caller-chosen cap on the window's cell count.
@@ -3225,8 +3219,18 @@ impl Coverage {
         max_cells: usize,
     ) -> Result<Self> {
         let polygons = crate::even_odd::polygons(polygons);
+        Self::rasterize_normalized(&polygons, lines, points, window, max_cells)
+    }
+
+    fn rasterize_normalized(
+        polygons: &[impl AsRef<[Ring]>],
+        lines: &[Ring],
+        points: &[[f64; 2]],
+        window: Window,
+        max_cells: usize,
+    ) -> Result<Self> {
         let values = try_rasterize_exact_coverage_with_limit(
-            &polygons,
+            polygons,
             lines,
             points,
             window.col0,
@@ -4023,8 +4027,9 @@ impl<F: FnMut(usize, usize)> TouchedRasterizer<F> {
             // Keep slivers below COV_EPS and spikes that enter a cell. PositiveLength
             // excludes corner-only contacts, but still assigns grid-aligned spans to
             // their floor cell. Leave those edges entirely to the area pass.
-            for (ring, boundary) in polys_px.iter().flatten().zip(normalized.iter().flatten()) {
-                let crossed = !std::ptr::eq(ring, boundary) && ring != boundary;
+            for ring in polys_px.iter().flatten() {
+                let crossed = matches!(normalized, std::borrow::Cow::Owned(_))
+                    && crate::even_odd::repair(ring).is_some();
                 let snap = |v: f64| {
                     let r = v.round();
                     if (v - r).abs() <= COV_EPS { r } else { v }
@@ -4054,7 +4059,7 @@ impl<F: FnMut(usize, usize)> TouchedRasterizer<F> {
                     }
                     // GDAL steps left to right. On a rising line in world space
                     // it visits the floor cell at a grid corner before moving
-                    // up a row. Use the original edges, never repair connectors.
+                    // up a row. Use the original edges, skipping slab seams.
                     if crossed {
                         let ([x, y], [u, v]) = if from[0] < to[0] {
                             (from, to)
@@ -4236,7 +4241,8 @@ pub(crate) fn collect_shifted_polygon_rings(
             let degenerate = rpx.len() < 3
                 || (require_positive_area
                     && ring_area_px(&rpx) <= 0.0
-                    && crate::even_odd::repair(&rpx).is_none_or(|r| ring_area_px(&r) <= 0.));
+                    && crate::even_odd::repair(&rpx)
+                        .is_none_or(|parts| parts.iter().all(|r| ring_area_px(r) <= 0.)));
             if degenerate {
                 if ring_idx == 0 {
                     // Never promote a hole ring to exterior when outer ring is degenerate/clipped.
@@ -4341,10 +4347,7 @@ impl PolygonMask {
             let project_poly = |shift: f64| -> Polygon {
                 targets
                     .iter()
-                    .map(|t| {
-                        let ring = proj.project_to_pixels(t, shift, snap, true);
-                        crate::even_odd::repair(&ring).unwrap_or(ring)
-                    })
+                    .map(|t| proj.project_to_pixels(t, shift, snap, true))
                     .collect()
             };
             let copies: Vec<(f64, Polygon)> = shifts
@@ -4356,13 +4359,23 @@ impl PolygonMask {
                     bounds.include_pt(c, r);
                 }
             }
-            if let Some((_, first)) = copies.first() {
-                poly_area_px += polygon_total_area_px(std::slice::from_ref(first));
-            }
             planar.add(&copies, project_poly);
-            polys_px.extend(copies.into_iter().map(|(_, copy)| copy));
+            for (i, (_, copy)) in copies.into_iter().enumerate() {
+                let start = polys_px.len();
+                if let Some(parts) = crate::even_odd::polygon(&copy) {
+                    polys_px.extend(parts);
+                } else {
+                    polys_px.push(copy);
+                }
+                if i == 0 {
+                    poly_area_px += polygon_total_area_px(&polys_px[start..]);
+                }
+            }
         }
 
+        if let std::borrow::Cow::Owned(parts) = crate::even_odd::polygons(&planar.polys_px) {
+            planar.polys_px = parts;
+        }
         let mut lines_px = Vec::with_capacity(self.lines().len());
         for line in self.lines() {
             for lp in proj.project_shifted(line, false) {

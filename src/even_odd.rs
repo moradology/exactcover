@@ -1,19 +1,45 @@
-//! Convert a crossed ring to an equivalent signed boundary once, before indexing.
-//! Keeping one boundary per input ring preserves the exterior/hole convention.
+//! Split crossed rings into independent simple boundaries before rasterization.
 use crate::polygon::{Polygon, Ring};
 use std::borrow::Cow;
 type Pt = [f64; 2];
 
 pub(crate) fn polygons(input: &[Polygon]) -> Cow<'_, [Polygon]> {
-    let mut out = Cow::Borrowed(input);
-    for (i, poly) in input.iter().enumerate() {
-        for (j, ring) in poly.iter().enumerate() {
-            if let Some(fixed) = repair(ring) {
-                out.to_mut()[i][j] = fixed;
-            }
+    expand(input, |poly| polygon(poly))
+}
+
+// Borrow entirely simple inputs. Once a repair is needed, append each
+// replacement in order without repeatedly shifting the remaining polygons.
+fn expand<T: Clone>(input: &[T], fix: impl Fn(&T) -> Option<Vec<T>>) -> Cow<'_, [T]> {
+    let mut out = None;
+    for (i, item) in input.iter().enumerate() {
+        if let Some(parts) = fix(item) {
+            out.get_or_insert_with(|| input[..i].to_vec()).extend(parts);
+        } else if let Some(items) = &mut out {
+            items.push(item.clone());
         }
     }
-    out
+    out.map_or(Cow::Borrowed(input), Cow::Owned)
+}
+
+// A simple exterior can keep all hole pieces in the usual subtractive slots.
+// For a split exterior, pair its edges together with the holes before emitting
+// independent polygons: a hole may span several slabs.
+pub(crate) fn polygon(input: &[Ring]) -> Option<Vec<Polygon>> {
+    let (outer, holes) = input.split_first()?;
+    let exterior = repair(outer);
+    let inner = expand(holes, |hole| repair(hole));
+    if let Some(mut parts) = exterior {
+        if !parts.is_empty() && !inner.is_empty() {
+            parts.extend(inner.into_owned());
+            parts = slabs(&parts, Vec::new());
+        }
+        Some(parts.into_iter().map(|r| vec![r]).collect())
+    } else if let Cow::Owned(mut fixed) = inner {
+        fixed.insert(0, outer.clone());
+        Some(vec![fixed])
+    } else {
+        None
+    }
 }
 
 fn cross([x, y]: Pt, [u, v]: Pt) -> f64 {
@@ -46,62 +72,61 @@ fn intersection(a: Pt, b: Pt, c: Pt, d: Pt) -> Option<f64> {
     (t > 0. && t < 1. && u > 0. && u < 1.).then(|| a[1] + t * r[1])
 }
 
-// Each chain is monotone on both axes, so its endpoints bound every
-// subchain. Sweep chains by x, descending only into overlapping boxes.
-#[derive(Clone, Copy)]
-struct Chain(usize, usize);
+// Balanced interval tree over consecutive edge ranges. Bounding both axes
+// prunes long north-south zigzags just as well as east-west ones.
+struct Node {
+    lo: Pt,
+    hi: Pt,
+}
 
 fn sweep(ring: &[Pt], mut check: impl FnMut(usize, usize)) {
-    let point = |i: usize| ring[if i == ring.len() { 0 } else { i }];
-    let direction = |i: usize| {
-        let (a, b) = (point(i), point(i + 1));
-        (a[0] < b[0], a[1] < b[1])
-    };
-    let mut chains = Vec::new();
-    let mut start = 0;
-    for end in 1..=ring.len() {
-        if end == ring.len() || direction(end) != direction(start) {
-            let (x, u) = (point(start)[0], point(end)[0]);
-            chains.push((x.min(u), x.max(u), Chain(start, end)));
-            start = end;
-        }
-    }
-    chains.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-    let mut active = Vec::new();
-    for (left, right, chain) in chains {
-        active.retain(|&(end, other)| {
-            if end < left {
-                return false;
-            }
-            compare(chain, other, &point, &mut check);
-            true
+    let n = ring.len();
+    let mut tree = Vec::with_capacity(2 * n);
+    tree.resize_with(n, || Node {
+        lo: [0.; 2],
+        hi: [0.; 2],
+    });
+    for i in 0..n {
+        let (a, b) = (ring[i], ring[(i + 1) % n]);
+        tree.push(Node {
+            lo: [0, 1].map(|k| a[k].min(b[k])),
+            hi: [0, 1].map(|k| a[k].max(b[k])),
         });
-        active.push((right, chain));
     }
+    for i in (1..n).rev() {
+        let (a, b) = (&tree[2 * i], &tree[2 * i + 1]);
+        tree[i] = Node {
+            lo: [0, 1].map(|k| a.lo[k].min(b.lo[k])),
+            hi: [0, 1].map(|k| a.hi[k].max(b.hi[k])),
+        };
+    }
+    compare(&tree, 1, 1, &mut check);
 }
 
-fn compare(a: Chain, b: Chain, point: &impl Fn(usize) -> Pt, check: &mut impl FnMut(usize, usize)) {
-    let (p, q, r, s) = (point(a.0), point(a.1), point(b.0), point(b.1));
-    for k in 0..2 {
-        if p[k].max(q[k]) < r[k].min(s[k]) || r[k].max(s[k]) < p[k].min(q[k]) {
-            return;
+fn compare(tree: &[Node], i: usize, j: usize, check: &mut impl FnMut(usize, usize)) {
+    let n = tree.len() / 2;
+    if i == j {
+        if i < n {
+            compare(tree, 2 * i, 2 * i, check);
+            compare(tree, 2 * i + 1, 2 * i + 1, check);
+            compare(tree, 2 * i, 2 * i + 1, check);
         }
+        return;
     }
-    let (long, short) = if a.1 - a.0 > b.1 - b.0 {
-        (a, b)
+    let (a, b) = (&tree[i], &tree[j]);
+    if (0..2).any(|k| a.hi[k] < b.lo[k] || b.hi[k] < a.lo[k]) {
+        return;
+    }
+    let (i, j) = (i.min(j), i.max(j));
+    if i >= n {
+        check(i - n, j - n);
     } else {
-        (b, a)
-    };
-    if long.1 - long.0 == 1 {
-        check(a.0, b.0);
-    } else {
-        let mid = long.0 + (long.1 - long.0) / 2;
-        compare(Chain(long.0, mid), short, point, check);
-        compare(Chain(mid, long.1), short, point, check);
+        compare(tree, 2 * i, j, check);
+        compare(tree, 2 * i + 1, j, check);
     }
 }
 
-pub(crate) fn repair(input: &[Pt]) -> Option<Ring> {
+pub(crate) fn repair(input: &[Pt]) -> Option<Vec<Ring>> {
     let mut ring = input;
     while ring.len() > 1 && ring.first() == ring.last() {
         ring = &ring[..ring.len() - 1]
@@ -146,11 +171,19 @@ pub(crate) fn repair(input: &[Pt]) -> Option<Ring> {
     }
     // Between consecutive vertex/crossing heights, the left-to-right edge
     // order is fixed. Pair by parity and integrate each trapezoid positively.
-    levels.extend(ring.iter().map(|p| p[1]));
+    Some(slabs(&[ring], levels))
+}
+
+fn slabs(rings: &[impl AsRef<[Pt]>], mut levels: Vec<f64>) -> Vec<Ring> {
+    levels.extend(rings.iter().flat_map(|r| r.as_ref()).map(|p| p[1]));
     levels.sort_unstable_by(f64::total_cmp);
     levels.dedup();
-    let mut edges: Vec<_> = (0..n)
-        .map(edge)
+    let mut edges: Vec<_> = rings
+        .iter()
+        .flat_map(|r| {
+            let r = r.as_ref();
+            r.iter().copied().zip(r.iter().copied().cycle().skip(1))
+        })
         .filter(|(a, b)| a[1] != b[1])
         .map(|(a, b)| if a[1] < b[1] { (a, b) } else { (b, a) })
         .collect();
@@ -176,26 +209,44 @@ pub(crate) fn repair(input: &[Pt]) -> Option<Ring> {
             spans.push((x(bottom), x(top)));
         }
         spans.sort_unstable_by(|a, b| (a.0 + a.1).total_cmp(&(b.0 + b.1)));
-        for span in spans.chunks_exact(2) {
-            let [(l, u), (r, v)] = [span[0], span[1]];
+        for &[(l, u), (r, v)] in spans.as_chunks::<2>().0 {
+            // At a crossing the two interpolations can round past each
+            // other. Collapse inverted endpoints to keep each slab simple.
+            let r = r.max(l);
+            let v = v.max(u);
             if l == r && u == v {
                 continue;
             }
-            // Retrace the connector so it contributes zero to Green's integral.
-            let start = [l, bottom];
-            let anchor = out.first().copied().unwrap_or(start);
-            out.extend([start, [r, bottom], [v, top], [u, top], start, anchor]);
-        }
-    }
-    Some(out)
-}
-
-pub(crate) fn polygon(input: &[Ring]) -> Cow<'_, [Ring]> {
-    let mut out = Cow::Borrowed(input);
-    for (j, ring) in input.iter().enumerate() {
-        if let Some(fixed) = repair(ring) {
-            out.to_mut()[j] = fixed;
+            let mut piece = vec![[l, bottom], [r, bottom], [v, top], [u, top]];
+            piece.dedup();
+            out.push(piece);
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn large_simple_rings() {
+        for staircase in [false, true] {
+            let mut ring: Ring = (0..9998)
+                .map(|i| {
+                    if staircase {
+                        [(i / 2) as f64, ((i + 1) / 2) as f64]
+                    } else {
+                        [(i % 2) as f64, i as f64]
+                    }
+                })
+                .collect();
+            ring.extend([[-1., ring.last().unwrap()[1]], [-1., 0.]]);
+            let start = std::time::Instant::now();
+            assert!(repair(&ring).is_none());
+            eprintln!("staircase={staircase} 10000 edges {:?}", start.elapsed());
+            let mut pairs = 0;
+            sweep(&ring, |_, _| pairs += 1);
+            assert_eq!(pairs, ring.len());
+        }
+    }
 }
