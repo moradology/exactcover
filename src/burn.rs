@@ -562,7 +562,7 @@ where
                         None => return Ok(()),
                     },
                 };
-                let Some(projected) = prepare(proj, geometry, None)? else {
+                let Some(projected) = prepare(proj, geometry, None, !*all_touched)? else {
                     return Ok(());
                 };
                 if let Some(window) = projected.window(width, height) {
@@ -578,7 +578,7 @@ where
                 bits: Some(merge),
                 ..
             } => {
-                let Some(projected) = prepare(proj, geometry, None)? else {
+                let Some(projected) = prepare(proj, geometry, None, !*all_touched)? else {
                     return Ok(());
                 };
                 // One id per non-empty feature, shared across its parts.
@@ -607,7 +607,7 @@ where
                         }
                     }
                 };
-                let Some(projected) = prepare(proj, geometry, Some(self.mode_name))? else {
+                let Some(projected) = prepare(proj, geometry, Some(self.mode_name), false)? else {
                     return Ok(());
                 };
                 let Some(window) = projected.window(width, height) else {
@@ -682,6 +682,7 @@ fn prepare<F>(
     proj: &GridProjector<F>,
     geometry: &ZoneGeometry,
     polygons_only: Option<&'static str>,
+    center_fill: bool,
 ) -> Result<Option<ProjectedFeature>>
 where
     F: Fn(f64, f64) -> Option<(f64, f64)>,
@@ -701,24 +702,28 @@ where
             mode,
         });
     }
-    let projected = project_leaves(proj, &leaves);
+    let projected = project_leaves(proj, &leaves, center_fill);
     if projected.is_empty() {
         return Ok(None);
     }
     Ok(Some(projected))
 }
 
-fn project_leaves<F>(proj: &GridProjector<F>, leaves: &[&ZoneGeometry]) -> ProjectedFeature
+fn project_leaves<F>(
+    proj: &GridProjector<F>,
+    leaves: &[&ZoneGeometry],
+    center_fill: bool,
+) -> ProjectedFeature
 where
     F: Fn(f64, f64) -> Option<(f64, f64)>,
 {
     let mut out = ProjectedFeature::default();
     for g in leaves {
         match g {
-            ZoneGeometry::Polygon(rings) => project_polygon(proj, rings, &mut out),
+            ZoneGeometry::Polygon(rings) => project_polygon(proj, rings, center_fill, &mut out),
             ZoneGeometry::MultiPolygon(polys) => {
                 for rings in polys {
-                    project_polygon(proj, rings, &mut out);
+                    project_polygon(proj, rings, center_fill, &mut out);
                 }
             }
             ZoneGeometry::LineString(pts) => project_line(proj, pts, &mut out),
@@ -739,18 +744,27 @@ where
     out
 }
 
-fn project_polygon<F>(proj: &GridProjector<F>, rings: &[Vec<[f64; 2]>], out: &mut ProjectedFeature)
-where
+fn project_polygon<F>(
+    proj: &GridProjector<F>,
+    rings: &[Vec<[f64; 2]>],
+    center_fill: bool,
+    out: &mut ProjectedFeature,
+) where
     F: Fn(f64, f64) -> Option<(f64, f64)>,
 {
     let mut targets: Vec<Ring> = Vec::with_capacity(rings.len());
     for (ring_idx, ring) in rings.iter().enumerate() {
-        let t = proj.densify_target(ring, true);
+        let mut t = proj.densify_target(ring, true);
         if t.len() < 3 {
             if ring_idx == 0 {
                 return;
             }
             continue;
+        }
+        // GDALCollectRingsFromGeometry normalizes every ring (including holes)
+        // clockwise in source coordinates. North-up grids reverse that winding.
+        if center_fill && crate::coverage::ring_signed_area(ring) > 0.0 {
+            t.reverse();
         }
         targets.push(t);
     }
@@ -926,6 +940,16 @@ fn fill_polygon_center(
         return;
     }
 
+    // GDALdllImageFilledPolygon rounds both ends with floor(x + 0.5)
+    // and excludes the end column, so centers belong to (x_lo, x_hi].
+    let mut span = |row, x_lo: f64, x_hi: f64| {
+        let start = ((x_lo + 0.5).floor() as usize).max(c0);
+        let end = ((x_hi + 0.5).floor() as usize).min(c0 + win_w);
+        for col in start..end {
+            emit(col, row);
+        }
+    };
+
     let CenterFillScratch { edges, active, xs } = scratch;
     edges.clear();
     active.clear();
@@ -937,8 +961,15 @@ fn fill_polygon_center(
         for i in 0..n {
             let [x0, y0] = ring[i];
             let [x1, y1] = ring[(i + 1) % n];
-            // Same predicate as `(y0 <= y && y1 > y) || (y1 <= y && y0 > y)` <=> `lo <= y < hi`
-            // (false for NaN endpoints and horizontal edges).
+            // Right-to-left horizontal edges contribute independently of
+            // crossing parity, even on the last row with no active edges.
+            if y0 == y1 {
+                let row = y0 as usize;
+                if x0 > x1 && (row_start..row_end).contains(&row) && y0 == row as f64 + 0.5 {
+                    span(row, x1, x0);
+                }
+                continue;
+            }
             let (lo, hi) = if y0 < y1 { (y0, y1) } else { (y1, y0) };
             if lo < hi {
                 edges.push((lo, hi, [x0, y0, x1, y1]));
@@ -965,12 +996,7 @@ fn fill_polygon_center(
         }));
         xs.sort_unstable_by(f64::total_cmp);
         for &[x_lo, x_hi] in xs.as_chunks::<2>().0 {
-            // Pixel center c + 0.5 in [x_lo, x_hi) => c >= ceil(x_lo - 0.5), c < ceil(x_hi - 0.5).
-            let cs = ((x_lo - 0.5).ceil() as isize).max(c0 as isize) as usize;
-            let ce = (((x_hi - 0.5).ceil() as isize).min((c0 + win_w) as isize)).max(0) as usize;
-            for col in cs..ce {
-                emit(col, row);
-            }
+            span(row, x_lo, x_hi);
         }
     }
 }
