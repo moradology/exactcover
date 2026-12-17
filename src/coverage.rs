@@ -3705,7 +3705,7 @@ type Pt = [f64; 2];
 /// zonal statistics. Source coordinates optionally pass through a caller-supplied transform
 /// into the grid's coordinate system, then through the inverse affine into pixel space.
 pub(crate) struct GridProjector<F = IdentityGridFn> {
-    crs_to_pixel: Affine2D,
+    grid: Grid,
     to_grid: Option<F>,
     lon_span: Option<(f64, f64)>,
     lon_span_eps: f64,
@@ -3720,7 +3720,7 @@ impl GridProjector<IdentityGridFn> {
     pub(crate) fn identity(grid: &Grid) -> Self {
         let (width, height) = grid.dims();
         Self {
-            crs_to_pixel: grid.inverse(),
+            grid: *grid,
             to_grid: None,
             lon_span: grid.lon_span(),
             lon_span_eps: grid.lon_span_eps(),
@@ -3738,7 +3738,7 @@ where
     pub(crate) fn with_transform(grid: &Grid, to_grid: F) -> Self {
         let (width, height) = grid.dims();
         Self {
-            crs_to_pixel: grid.inverse(),
+            grid: *grid,
             to_grid: Some(to_grid),
             lon_span: grid.lon_span(),
             lon_span_eps: grid.lon_span_eps(),
@@ -3757,7 +3757,7 @@ where
     /// Map grid-CRS `(x, y)` to pixel `[col, row]`.
     #[inline]
     pub(crate) fn target_to_pixel(&self, x: f64, y: f64) -> Pt {
-        let (c, r) = self.crs_to_pixel.forward(x, y);
+        let (c, r) = self.grid.world_to_pixel(x, y);
         [c, r]
     }
 
