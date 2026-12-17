@@ -56,6 +56,35 @@ For mixed sample types or complex bands, use `zonal_stats_typed`,
 `weighted_stats_typed` and `dense_stats_typed` with `BandData`. Pass
 `Some(mapping)` with a `CrsMapping` to the corresponding zonal `*_with` function for reprojection.
 
+## Why exactcover
+
+Coverage fractions are usually computed one of two ways: burn a binary mask (GDAL `rasterize`,
+optionally on a supersampled grid and averaged), or use an exact algorithm. `exactcover` is the
+exact kind, so the question is what exactness costs. Measured on six real country polygons
+(Natural Earth 1:50m, 1024 px grid) against GEOS cell-by-cell intersection areas, with only the
+core call timed (single thread, geometry already parsed; AMD Threadripper 3960X):
+
+| Method | Mean abs. error per boundary cell | Time, 6 polygons |
+| --- | ---: | ---: |
+| GDAL rasterize, cell centre | 0.20 | **11.5 ms** |
+| GDAL `all_touched` | 0.50 | 13.8 ms |
+| GDAL 2x2 supersample | 0.074 | 27.3 ms |
+| GDAL 4x4 supersample | 0.026 | 112 ms |
+| GDAL 8x8 supersample | 0.009 | 308 ms |
+| `exactextract` 0.3.0 (C++) | 9e-9 | 46 ms |
+| **`exactcover`** | **1.6e-14** | **27.8 ms** |
+
+![Coverage accuracy vs time: exactcover, exactextract and GDAL](https://raw.githubusercontent.com/moradology/exactcover/main/benchmarks/coverage_pareto.png)
+
+`exactcover` costs about 2.4x the time of a cell-centre burn here and is more than ten orders of
+magnitude more accurate. Every supersampled GDAL variant is slower and less accurate than the exact
+result, and `exactextract` is about 1.7x slower; its 9e-9 error comes from storing coverage as
+`f32`. On a 256 px grid `exactcover` took 3.5 ms against 8.9 ms for `exactextract`. If you only
+need a rough mask and speed matters most, a binary burn is still the cheaper choice.
+
+These numbers come from one machine and six shapes. See
+[`benchmarks/coverage`](benchmarks/coverage) to reproduce them.
+
 ## What it does
 
 - **Coverage** (`Coverage::rasterize`, `ProjectedMask::coverage`): per-cell

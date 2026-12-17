@@ -1,0 +1,81 @@
+{
+ "256": {
+  "exactcover (1 thread)": {
+   "mae_per_boundary_cell": 2.409856187393239e-15,
+   "max_abs": 5.684341886080802e-14,
+   "us_total": 3516
+  },
+  "exactextract 0.3.0 (C++ core)": {
+   "mae_per_boundary_cell": 9.40889496368088e-09,
+   "max_abs": 6.007992758849667e-08,
+   "us_total": 8911
+  },
+  "GDAL rasterize (cell centre)": {
+   "mae_per_boundary_cell": 0.21148760667716587,
+   "max_abs": 0.9346176449207522,
+   "us_total": 1842
+  },
+  "GDAL 2x2 supersample": {
+   "mae_per_boundary_cell": 0.07708315445216557,
+   "max_abs": 0.520070635805491,
+   "us_total": 3860
+  },
+  "GDAL 4x4 supersample": {
+   "mae_per_boundary_cell": 0.02738770233305362,
+   "max_abs": 0.20359323088679193,
+   "us_total": 9171
+  },
+  "GDAL 8x8 supersample": {
+   "mae_per_boundary_cell": 0.009717648074557682,
+   "max_abs": 0.12182191443128465,
+   "us_total": 21978
+  },
+  "GDAL 16x16 supersample": {
+   "mae_per_boundary_cell": 0.00327055251825971,
+   "max_abs": 0.0376832499336002,
+   "us_total": 57248
+  },
+  "GDAL all_touched": {
+   "mae_per_boundary_cell": 0.4979919644293964,
+   "max_abs": 0.9999999981085085,
+   "us_total": 2864
+  }
+ },
+ "1024": {
+  "exactcover (1 thread)": {
+   "mae_per_boundary_cell": 1.5764976231122816e-14,
+   "max_abs": 3.410605131648481e-13,
+   "us_total": 27771
+  },
+  "exactextract 0.3.0 (C++ core)": {
+   "mae_per_boundary_cell": 9.395019513535944e-09,
+   "max_abs": 5.382268930542722e-08,
+   "us_total": 46143
+  },
+  "GDAL rasterize (cell centre)": {
+   "mae_per_boundary_cell": 0.20205267618033715,
+   "max_abs": 0.924213416394758,
+   "us_total": 11472
+  },
+  "GDAL 2x2 supersample": {
+   "mae_per_boundary_cell": 0.07389346227852278,
+   "max_abs": 0.4080611205122511,
+   "us_total": 27331
+  },
+  "GDAL 4x4 supersample": {
+   "mae_per_boundary_cell": 0.025931282187569443,
+   "max_abs": 0.1943527207367879,
+   "us_total": 111614
+  },
+  "GDAL 8x8 supersample": {
+   "mae_per_boundary_cell": 0.008861175099489976,
+   "max_abs": 0.09387464779879995,
+   "us_total": 308323
+  },
+  "GDAL all_touched": {
+   "mae_per_boundary_cell": 0.5004205887690092,
+   "max_abs": 0.9999999929415332,
+   "us_total": 13779
+  }
+ }
+}
