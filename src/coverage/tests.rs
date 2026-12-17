@@ -1719,14 +1719,11 @@ fn pinched_staircases_share_one_scan() {
         if hole {
             rings.push(sq(1., 10., 3., 12.).remove(0));
         }
-        let start = std::time::Instant::now();
         let cov = Coverage::rasterize_polygon(&rings, w).unwrap();
-        eprintln!("pinch reverse={reverse} hole={hole} {:?}", start.elapsed());
-        // Guard the work count independent of host speed. With a hole, hundreds
-        // of slabs must still produce just one scan in each rasterizer.
+        // Both staircases and the optional hole share one scan in each rasterizer.
         let normalized = crate::even_odd::polygons(std::slice::from_ref(&rings));
         assert_eq!(normalized.len(), 1);
-        assert_eq!(normalized[0].as_ref().len(), if hole { 514 } else { 2 });
+        assert_eq!(normalized[0].as_ref().len(), 2 + usize::from(hole));
         let index = EdgeIndex::build(&normalized, 512);
         assert_eq!(index.polygons().len(), 1);
         let mut indexed = vec![0.; 512 * 512];

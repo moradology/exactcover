@@ -182,3 +182,56 @@ fn crossed_exterior_filters_nonfinite_hole_vertices() {
     assert_eq!(cov.at(1, 2), 0.5);
     assert_eq!(cov.at(5, 2), 1.);
 }
+
+#[test]
+fn hole_crossing_lobe_is_invariant_to_edge_splits() {
+    let coverage =
+        |hole| Coverage::rasterize_polygon(&[bow(6.), hole], Window::new(0, 0, 6, 6)).unwrap();
+    let original = coverage(vec![[-1., 2.], [1., 3.], [-1., 5.]]);
+    let split = coverage(vec![[-1., 2.], [0., 2.5], [1., 3.], [0., 4.], [-1., 5.]]);
+    assert_eq!(original.sum(), 17.25);
+    assert_eq!(original.at(0, 3), 0.5);
+    assert_eq!(original.as_slice(), split.as_slice());
+}
+
+#[test]
+fn outside_hole_cannot_fill_gap_between_lobes() {
+    let w = Window::new(0, 0, 6, 6);
+    let hole = vec![[2., 0.], [3., 0.], [2., 1.]];
+    let rings = vec![bow(6.), hole];
+    let cov = Coverage::rasterize_polygon(&rings, w).unwrap();
+    let geometry = ZoneGeometry::Polygon(rings);
+    let mask = PolygonMask::from_geometry(&geometry).unwrap();
+    let g = grid(6);
+    // Total area subtracts the full hole, while coverage clamps per cell.
+    assert_eq!(mask.project(&g).area_px(), 17.5);
+    let feature = ZoneFeature::new(geometry);
+    let (data, _) = burn_features(&g, [&feature], BurnMode::FractionalForeground)
+        .unwrap()
+        .data
+        .into_fractions()
+        .unwrap();
+    assert_eq!(data.iter().sum::<f32>(), 18.);
+    assert_eq!(cov.at(2, 0), 0.);
+    assert_eq!(
+        cov.as_slice(),
+        Coverage::rasterize_polygon(&[bow(6.)], w)
+            .unwrap()
+            .as_slice()
+    );
+}
+
+#[test]
+fn bowtie_hole_subtracts_both_lobes() {
+    let square = vec![[0., 0.], [6., 0.], [6., 6.], [0., 6.]];
+    for (outer, area) in [(square, 36.), (bow(6.), 18.)] {
+        let hole = bow(1.)
+            .into_iter()
+            .map(|[x, y]| [x + 0.5, y + 2.])
+            .collect();
+        let cov = Coverage::rasterize_polygon(&[outer, hole], Window::new(0, 0, 6, 6)).unwrap();
+        assert_eq!(cov.sum(), area - 0.5);
+        assert_eq!(cov.at(0, 2), 0.75);
+        assert_eq!(cov.at(1, 2), 0.75);
+    }
+}

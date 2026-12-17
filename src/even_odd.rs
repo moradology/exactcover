@@ -11,11 +11,11 @@ pub(crate) trait RasterPolygon: AsRef<[Ring]> {
 
 impl RasterPolygon for Polygon {}
 
-/// Slabs already exclude holes. Keep their rings together for one scan and clamp.
+/// Leading exterior pieces add coverage. All remaining pieces subtract before clamping.
 #[derive(Clone, Debug)]
 pub(crate) struct Normalized<'a> {
     rings: Cow<'a, [Ring]>,
-    additive: bool,
+    additive: usize,
 }
 
 impl AsRef<[Ring]> for Normalized<'_> {
@@ -26,7 +26,7 @@ impl AsRef<[Ring]> for Normalized<'_> {
 
 impl RasterPolygon for Normalized<'_> {
     fn is_hole(&self, index: usize) -> bool {
-        !self.additive && index != 0
+        index >= self.additive
     }
 }
 
@@ -41,7 +41,7 @@ pub(crate) fn polygons(input: &[Polygon]) -> Vec<Normalized<'_>> {
 }
 
 pub(crate) fn owned(input: Polygon) -> Normalized<'static> {
-    let (rings, additive) = fix(&input).unwrap_or((input, false));
+    let (rings, additive) = fix(&input).unwrap_or((input, 1));
     Normalized {
         rings: Cow::Owned(rings),
         additive,
@@ -56,7 +56,7 @@ pub(crate) fn polygon(input: &[Ring]) -> Normalized<'_> {
         },
         None => Normalized {
             rings: Cow::Borrowed(input),
-            additive: false,
+            additive: 1,
         },
     }
 }
@@ -75,25 +75,23 @@ fn expand<T: Clone>(input: &[T], fix: impl Fn(&T) -> Option<Vec<T>>) -> Cow<'_, 
     out.map_or(Cow::Borrowed(input), Cow::Owned)
 }
 
-// A simple exterior can keep all hole pieces in the usual subtractive slots.
-// For a split exterior, pair its edges together with the holes before emitting
-// additive rings: a hole may span several slabs.
-fn fix(input: &[Ring]) -> Option<(Polygon, bool)> {
+// Repair each ring independently so a hole stays subtractive across slab boundaries.
+fn fix(input: &[Ring]) -> Option<(Polygon, usize)> {
     let (outer, holes) = input.split_first()?;
     let exterior = repair(outer);
     let inner = expand(holes, |hole| repair(hole));
     if let Some(mut parts) = exterior {
-        if !parts.is_empty() && !inner.is_empty() {
+        let additive = parts.len();
+        if additive > 0 {
             parts.extend(inner.into_owned().into_iter().filter_map(|mut hole| {
                 hole.retain(|p| p.iter().all(|v| v.is_finite()));
                 (hole.len() >= 3).then_some(hole)
             }));
-            parts = slabs(&parts, Vec::new());
         }
-        Some((parts, true))
+        Some((parts, additive))
     } else if let Cow::Owned(mut fixed) = inner {
         fixed.insert(0, outer.clone());
-        Some((fixed, false))
+        Some((fixed, 1))
     } else {
         None
     }
@@ -254,19 +252,17 @@ pub(crate) fn repair(input: &[Pt]) -> Option<Vec<Ring>> {
     }
     // Between consecutive vertex/crossing heights, the left-to-right edge
     // order is fixed. Pair by parity and integrate each trapezoid positively.
-    Some(slabs(&[ring], levels))
+    Some(slabs(ring, levels))
 }
 
-fn slabs(rings: &[impl AsRef<[Pt]>], mut levels: Vec<f64>) -> Vec<Ring> {
-    levels.extend(rings.iter().flat_map(|r| r.as_ref()).map(|p| p[1]));
+fn slabs(ring: &[Pt], mut levels: Vec<f64>) -> Vec<Ring> {
+    levels.extend(ring.iter().map(|p| p[1]));
     levels.sort_unstable_by(f64::total_cmp);
     levels.dedup();
-    let mut edges: Vec<_> = rings
+    let mut edges: Vec<_> = ring
         .iter()
-        .flat_map(|r| {
-            let r = r.as_ref();
-            r.iter().copied().zip(r.iter().copied().cycle().skip(1))
-        })
+        .copied()
+        .zip(ring.iter().copied().cycle().skip(1))
         .filter(|(a, b)| a[1] != b[1])
         .map(|(a, b)| if a[1] < b[1] { (a, b) } else { (b, a) })
         .collect();
