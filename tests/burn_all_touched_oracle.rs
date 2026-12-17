@@ -340,10 +340,15 @@ fn bowtie() {
         [6.75, 1.375],
         [1.25, 1.375],
     ];
-    // Exactcover discards a zero signed-area exterior. Rasterio burns 32 cells.
-    assert_eq!(constant(&ZoneGeometry::Polygon(vec![ring])), [0; 64]);
-    // Rasterio comparison for a crossing ring with unequal lobes. Burn
-    // walks the edges even where signed coverage cancels.
+    let expected = rows([
+        "........", ".######.", ".######.", "..####..", "..####..", ".######.", ".######.",
+        "........",
+    ]);
+    assert_eq!(
+        constant(&ZoneGeometry::Polygon(vec![ring])),
+        expected.map(i32::from)
+    );
+    // Rasterio comparison for a crossing ring with unequal lobes.
     let ring = vec![[2.2, 2.3], [5.8, 5.7], [2.2, 5.7], [5.4, 2.3], [2.2, 2.3]];
     let expected = rows([
         "........", "........", "..####..", "..####..", "..###...", "..####..", "........",

@@ -3204,7 +3204,7 @@ impl Coverage {
     /// ```
     pub fn rasterize_polygon(rings: &[Ring], window: Window) -> Result<Self> {
         let values = try_rasterize_exact_coverage_with_limit(
-            &[rings],
+            &[crate::even_odd::polygon(rings)],
             &[],
             &[],
             window.col0,
@@ -3224,8 +3224,9 @@ impl Coverage {
         window: Window,
         max_cells: usize,
     ) -> Result<Self> {
+        let polygons = crate::even_odd::polygons(polygons);
         let values = try_rasterize_exact_coverage_with_limit(
-            polygons,
+            &polygons,
             lines,
             points,
             window.col0,
@@ -4003,8 +4004,9 @@ impl<F: FnMut(usize, usize)> TouchedRasterizer<F> {
         let emit = &mut self.emit;
         // Tiling keeps each coverage plane under the cap; tiles stitch to the whole-window result.
         // Ignore sub-`COV_EPS` floating-point residue along aligned boundaries.
+        let normalized = crate::even_odd::polygons(polys_px);
         let _ = for_each_polygon_coverage_tile(
-            polys_px,
+            &normalized,
             (c0, r0, win_w, win_h),
             MAX_COVERAGE_WINDOW_CELLS,
             |tc0, tr0, tw, _th, cov| {
@@ -4021,7 +4023,8 @@ impl<F: FnMut(usize, usize)> TouchedRasterizer<F> {
             // Keep slivers below COV_EPS and spikes that enter a cell. PositiveLength
             // excludes corner-only contacts, but still assigns grid-aligned spans to
             // their floor cell. Leave those edges entirely to the area pass.
-            for ring in polys_px.iter().flatten() {
+            for (ring, boundary) in polys_px.iter().flatten().zip(normalized.iter().flatten()) {
+                let crossed = !std::ptr::eq(ring, boundary) && ring != boundary;
                 let snap = |v: f64| {
                     let r = v.round();
                     if (v - r).abs() <= COV_EPS { r } else { v }
@@ -4048,6 +4051,29 @@ impl<F: FnMut(usize, usize)> TouchedRasterizer<F> {
                         || (from[1] == to[1] && from[1].fract() == 0.0)
                     {
                         continue;
+                    }
+                    // GDAL steps left to right. On a rising line in world space
+                    // it visits the floor cell at a grid corner before moving
+                    // up a row. Use the original edges, never repair connectors.
+                    if crossed {
+                        let ([x, y], [u, v]) = if from[0] < to[0] {
+                            (from, to)
+                        } else {
+                            (to, from)
+                        };
+                        if x < u && y > v {
+                            for col in
+                                (x.ceil() as usize).max(c0)..(u.ceil() as usize).min(c0 + win_w)
+                            {
+                                let row = y + (col as f64 - x) * ((v - y) / (u - x));
+                                if row.fract() == 0.
+                                    && row >= r0 as f64
+                                    && row < (r0 + win_h) as f64
+                                {
+                                    emit(col, row as usize);
+                                }
+                            }
+                        }
                     }
                     traverse_segment(
                         (c0..c0 + win_w, r0..r0 + win_h),
@@ -4207,7 +4233,10 @@ pub(crate) fn collect_shifted_polygon_rings(
         let mut outer_ok = true;
         for ring_idx in 0..ring_count {
             let rpx = project_ring(ring_idx, shift);
-            let degenerate = rpx.len() < 3 || (require_positive_area && ring_area_px(&rpx) <= 0.0);
+            let degenerate = rpx.len() < 3
+                || (require_positive_area
+                    && ring_area_px(&rpx) <= 0.0
+                    && crate::even_odd::repair(&rpx).is_none_or(|r| ring_area_px(&r) <= 0.));
             if degenerate {
                 if ring_idx == 0 {
                     // Never promote a hole ring to exterior when outer ring is degenerate/clipped.
@@ -4312,7 +4341,10 @@ impl PolygonMask {
             let project_poly = |shift: f64| -> Polygon {
                 targets
                     .iter()
-                    .map(|t| proj.project_to_pixels(t, shift, snap, true))
+                    .map(|t| {
+                        let ring = proj.project_to_pixels(t, shift, snap, true);
+                        crate::even_odd::repair(&ring).unwrap_or(ring)
+                    })
                     .collect()
             };
             let copies: Vec<(f64, Polygon)> = shifts
