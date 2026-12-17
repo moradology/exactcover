@@ -47,8 +47,11 @@ fn assert_single_bin(stats: BandStats, sample: f32) {
 fn adjacent_float32_is_distinct() {
     let next = f64::from(1_f32.next_up());
     let results = both(BandData::from(&[1_f32]), Some(vec![next]));
-    assert!(results[0].categories.as_ref().unwrap().is_empty());
+
     for stats in results {
+        let cats = stats.categories.as_ref().unwrap();
+        assert_eq!(cats.len(), 1);
+        assert_eq!((cats[0].value, cats[0].count), (next, 0.));
         assert_eq!(
             stats.histogram,
             Some(Histogram::Categorical(vec![(next, 0.)]))
@@ -117,7 +120,12 @@ fn all_nodata_keeps_only_explicit_bins() {
             .flatten()
             .map(|&v| (v, 0.))
             .collect::<Vec<_>>();
-        for stats in both(byte(0), categories) {
+        for (stats, area) in both(byte(0), categories).into_iter().zip([None, Some(0.)]) {
+            let cats = stats.categories.unwrap();
+            assert_eq!(cats.len(), bins.len());
+            for (cat, &(value, count)) in cats.iter().zip(&bins) {
+                assert_eq!((cat.value, cat.count, cat.area_m2), (value, count, area));
+            }
             assert_eq!(stats.count.as_f64(), 0.);
             assert_eq!(stats.histogram, Some(Histogram::Categorical(bins.clone())));
         }
@@ -159,5 +167,34 @@ fn scaled_signed_integer_bins_use_stored_precision() {
             // The polygon API receives the transformed f32 tested above.
             assert_single_bin(acc.finish(1, &opts).unwrap(), label as f32);
         }
+    }
+}
+
+#[test]
+fn empty_and_masked_accumulators_retain_requested_category() {
+    use exactcover::{BandStatsAcc, SampleType, TileRegion, ValueTransform, weighted_step_stats};
+    let opts = StatsOptions::default().with_histogram(HistogramSpec::Categorical {
+        categories: Some(vec![3.]),
+    });
+    let empty = BandStatsAcc::new(SampleType::Uint8, ValueTransform::IDENTITY, 0);
+    let mut masked = BandStatsAcc::new(SampleType::Float64, ValueTransform::IDENTITY, 1);
+    masked
+        .push_tile(&BandData::from(&[f64::NAN]), TileRegion::new(1, 1, 1))
+        .unwrap();
+    for stats in [
+        empty.finish(0, &opts).unwrap(),
+        masked.finish(1, &opts).unwrap(),
+        weighted_step_stats(&[3.], &[0.], &opts).unwrap(),
+    ] {
+        assert_eq!(
+            stats.histogram,
+            Some(Histogram::Categorical(vec![(3., 0.)]))
+        );
+        let cats = stats.categories.unwrap();
+        assert_eq!(cats.len(), 1);
+        assert_eq!(
+            (cats[0].value, cats[0].count, cats[0].area_m2),
+            (3., 0., None)
+        );
     }
 }

@@ -1496,3 +1496,127 @@ fn issue_133_quantile_mass() {
     assert_eq!(st.median, Some(StatScalar::F64(1.)));
     assert_eq!(st.percentiles[0].1, st.median);
 }
+
+#[test]
+fn streaming_mixed_slivers_match_batch_across_partitions() {
+    let q = 2_f64.powi(-20);
+    let values = [1., 3., 5., 7., f64::NAN, f64::NAN];
+    let fractions = [2. * q, q, PIXEL_SET_EPS, 4. * q, q, 2. * q];
+    let weights =
+        fractions.map(|c| ValidCellWeight::new(CellWeight::new(c, c).with_area_m2(c)).unwrap());
+    for n in [2, 6] {
+        let total = Some(fractions[..n].iter().sum());
+        let batch = weighted_stats(
+            &values[..n],
+            &cov(n, 1, &fractions[..n]),
+            poly_weights(&const_areas(1.), total),
+            &StatsOptions::default(),
+        )
+        .unwrap();
+        let check = |acc: &StreamingZonalAcc| {
+            let s = acc.finish(total);
+            assert_eq!(s.count, batch.count);
+            assert_eq!(s.sum, batch.sum);
+            assert_eq!(s.measure, batch.measure);
+            assert_eq!((s.min, s.max), (batch.min, batch.max));
+            assert_eq!(s.valid_pixels, batch.valid_pixels);
+            assert_eq!(s.masked_pixels, batch.masked_pixels);
+            assert_eq!(s.valid_percent, batch.valid_percent);
+            assert!(!s.residual_pixel_set);
+            assert!((s.mean.unwrap() - batch.mean.unwrap()).abs() < 1e-14);
+            assert!((s.std.unwrap() - batch.std.unwrap()).abs() < 1e-14);
+            if n == 2 {
+                assert_eq!(s.count, 3. * q);
+                assert_eq!(s.sum, 5. * q);
+                assert_eq!(
+                    s.measure,
+                    GeomMeasure::Polygon {
+                        area_m2: Some(3. * q)
+                    }
+                );
+                assert_eq!(s.max.unwrap(), 1.);
+                assert!((s.mean.unwrap() - 5. / 3.).abs() < 1e-14);
+                assert!((s.std.unwrap() - 8_f64.sqrt() / 3.).abs() < 1e-14);
+            }
+        };
+        for split in 0..=n {
+            let mut left = StreamingZonalAcc::new(GeomKind::Polygon);
+            let mut right = left.clone();
+            for i in 0..split {
+                left.push(values[i], weights[i].get(), weights[i].in_pixel_set())
+                    .unwrap();
+            }
+            right
+                .push_slice(&values[split..n], &weights[split..n])
+                .unwrap();
+            let mut merged = left.clone();
+            merged.merge(&right).unwrap();
+            check(&merged);
+            right.merge(&left).unwrap();
+            check(&right);
+        }
+    }
+}
+
+#[test]
+fn streaming_cutoff_precedes_masking_on_every_push_path() {
+    for c in [0., 2_f64.powi(-45), COV_EPS, COV_EPS.next_up()] {
+        let w = ValidCellWeight::new(CellWeight::new(c, c).with_area_m2(c)).unwrap();
+        for v in [3., f64::NAN] {
+            let batch = weighted_stats(
+                &[v],
+                &cov(1, 1, &[c]),
+                poly_weights(&const_areas(1.), None),
+                &StatsOptions::default(),
+            )
+            .unwrap();
+            let mut acc = StreamingZonalAcc::new(GeomKind::Polygon);
+            acc.push_slice(&[v], &[w]).unwrap();
+            let expected = acc.finish(None);
+            assert_eq!(expected.count.as_f64(), batch.count.as_f64());
+            assert_eq!(
+                expected.masked_pixels.as_f64(),
+                batch.masked_pixels.as_f64()
+            );
+            assert_eq!(expected.residual_pixel_set, c > COV_EPS && v.is_finite());
+            for path in 0..4 {
+                acc.reset();
+                match path {
+                    0 => acc.push_coverage(v, w.get()).unwrap(),
+                    1 => acc.push_valid_coverage(v, w),
+                    2 => acc.push(v, w.get(), false).unwrap(),
+                    _ => acc.push_valid(v, w, false),
+                }
+                assert_eq!(acc.finish(None), expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn empty_polygon_category_has_zero_area() {
+    let opts = StatsOptions::default().with_histogram(HistogramSpec::Categorical {
+        categories: Some(vec![3.]),
+    });
+    for (v, c) in [(3., 0.), (f64::NAN, 1.), (1., 1.)] {
+        let stats = weighted_stats(
+            &[v],
+            &cov(1, 1, &[c]),
+            poly_weights(&const_areas(1.), None),
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(
+            stats.histogram,
+            Some(Histogram::Categorical(vec![(3., 0.)]))
+        );
+        assert_eq!(
+            stats.categories.unwrap(),
+            [CategoryStat {
+                value: 3.,
+                count: 0.,
+                area_m2: Some(0.)
+            }]
+        );
+    }
+}
