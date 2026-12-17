@@ -632,6 +632,88 @@ fn concave_l_shape_center_rasterization() {
     assert_eq!(data, expected);
 }
 
+// #143. Row masks from Rasterio 1.5.2 / GDAL 3.12.2, all_touched=False.
+// Burn each polygon separately so merge order cannot hide shared-edge overlap.
+fn check_center_mask(grid: &Grid, mut rings: Polygon, rows: [&str; 4]) {
+    let expected: Vec<_> = rows
+        .iter()
+        .flat_map(|row| row.bytes().map(|b| i32::from(b - b'0')))
+        .collect();
+    for _ in 0..2 {
+        let f = ZoneFeature::new(ZoneGeometry::Polygon(rings.clone()));
+        assert_eq!(
+            unwrap_i32(burn(grid, &[f], constant(1, 0, false)).unwrap()),
+            expected
+        );
+        for ring in &mut rings {
+            ring.reverse();
+        }
+    }
+}
+
+#[test]
+fn center_square_depends_on_grid_orientation() {
+    let square = vec![rect(0.5, 0.5, 3.5, 3.5)];
+    let north = planar(utm_grid(0.0, 4.0, 1.0), 4, 4);
+    check_center_mask(&north, square.clone(), ["0111"; 4]);
+    let south = planar(Affine2D::from_matrix([1., 0., 0., 0., 1., 0.]), 4, 4);
+    check_center_mask(&south, square, ["0111", "0111", "0111", "0000"]);
+}
+
+#[test]
+fn center_shared_diagonal_belongs_to_left_triangle() {
+    let g = planar(utm_grid(0.0, 4.0, 1.0), 4, 4);
+    check_center_mask(
+        &g,
+        vec![vec![[0., 0.], [4., 0.], [0., 4.], [0., 0.]]],
+        ["1000", "1100", "1110", "1111"],
+    );
+    check_center_mask(
+        &g,
+        vec![vec![[4., 4.], [0., 4.], [4., 0.], [4., 4.]]],
+        ["0111", "0011", "0001", "0000"],
+    );
+}
+
+#[test]
+fn center_shared_vertical_is_exclusive_but_horizontal_overlaps() {
+    let g = planar(utm_grid(0.0, 4.0, 1.0), 4, 4);
+    check_center_mask(&g, vec![rect(0., 0., 1.5, 4.)], ["1100"; 4]);
+    check_center_mask(&g, vec![rect(1.5, 0., 4., 4.)], ["0011"; 4]);
+    check_center_mask(
+        &g,
+        vec![rect(0., 0., 4., 1.5)],
+        ["0000", "0000", "1111", "1111"],
+    );
+    check_center_mask(
+        &g,
+        vec![rect(0., 1.5, 4., 4.)],
+        ["1111", "1111", "1111", "0000"],
+    );
+}
+
+#[test]
+fn center_hole_and_clipped_concave_step() {
+    let g = planar(utm_grid(0.0, 4.0, 1.0), 4, 4);
+    let mut hole = rect(0.5, 0.5, 2.5, 2.5);
+    hole.reverse();
+    check_center_mask(
+        &g,
+        vec![rect(0., 0., 4., 4.), hole],
+        ["1111", "1001", "1001", "1111"],
+    );
+    let step = vec![
+        [-1., 0.5],
+        [5., 0.5],
+        [5., 1.5],
+        [1.5, 1.5],
+        [1.5, 4.],
+        [-1., 4.],
+        [-1., 0.5],
+    ];
+    check_center_mask(&g, vec![step], ["1100", "1100", "1111", "1111"]);
+}
+
 #[test]
 fn right_triangle_center_rasterization() {
     let grid = planar(utm_grid(0.0, 4.0, 1.0), 5, 4);
@@ -1484,7 +1566,8 @@ fn edge_x_at_y_is_orientation_invariant_and_accurate_on_asymmetric_long_edge() {
     );
 }
 
-/// Brute-force reference: the original `O(rows * edges)` centre-rule scanline fill.
+/// Independent per-center reference for #143. The old ceil(x - 0.5)
+/// bounds assigned ties to the opposite side and ignored horizontal spans.
 fn center_fill_bruteforce(poly: &[Vec<[f64; 2]>], window: RasterWindow) -> Vec<(usize, usize)> {
     let RasterWindow {
         c0,
@@ -1516,6 +1599,14 @@ fn center_fill_bruteforce(poly: &[Vec<[f64; 2]>], window: RasterWindow) -> Vec<(
             for i in 0..n {
                 let [x0, y0] = ring[i];
                 let [x1, y1] = ring[(i + 1) % n];
+                if y0 == y && y1 == y && x1 < x0 {
+                    for col in c0..c0 + win_w {
+                        let x = col as f64 + 0.5;
+                        if x1 < x && x <= x0 {
+                            out.push((col, row));
+                        }
+                    }
+                }
                 if (y0 <= y && y1 > y) || (y1 <= y && y0 > y) {
                     xs.push(edge_x_at_y(x0, y0, x1, y1, y));
                 }
@@ -1526,13 +1617,16 @@ fn center_fill_bruteforce(poly: &[Vec<[f64; 2]>], window: RasterWindow) -> Vec<(
         }
         xs.sort_unstable_by(f64::total_cmp);
         for &[x_lo, x_hi] in xs.as_chunks::<2>().0 {
-            let cs = ((x_lo - 0.5).ceil() as isize).max(c0 as isize) as usize;
-            let ce = (((x_hi - 0.5).ceil() as isize).min((c0 + win_w) as isize)).max(0) as usize;
-            for col in cs..ce {
-                out.push((col, row));
+            for col in c0..c0 + win_w {
+                let x = col as f64 + 0.5;
+                if x_lo < x && x <= x_hi {
+                    out.push((col, row));
+                }
             }
         }
     }
+    out.sort_unstable_by_key(|&(c, r)| (r, c));
+    out.dedup();
     out
 }
 
@@ -1540,6 +1634,9 @@ fn assert_center_fill_parity(name: &str, poly: &[Vec<[f64; 2]>], window: RasterW
     let mut got = Vec::new();
     let mut scratch = CenterFillScratch::default();
     fill_polygon_center(poly, window, &mut scratch, &mut |c, r| got.push((c, r)));
+    // A horizontal span can overlap the parity fill. Compare pixel sets.
+    got.sort_unstable_by_key(|&(c, r)| (r, c));
+    got.dedup();
     assert_eq!(got, center_fill_bruteforce(poly, window), "{name}");
 }
 
@@ -1609,6 +1706,7 @@ fn center_fill_active_edge_sweep_matches_bruteforce() {
             [3.0, 12.5],
         ]],
     ));
+    cases.push(("clipped horizontal", vec![rect(-2.5, 4.5, 49.5, 20.5)]));
     // Tall thin sliver, and a tall thin zig-zag.
     cases.push((
         "tall thin",
