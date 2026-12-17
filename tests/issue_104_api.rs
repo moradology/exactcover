@@ -99,7 +99,10 @@ fn quantiles_and_histograms_are_opt_in() {
     assert!(cat_only.percentiles.is_empty());
     assert_eq!(
         cat_only.histogram,
-        Some(Histogram::Categorical(vec![(1.0, 2.0), (2.0, 1.0)]))
+        Some(Histogram::Categorical(vec![
+            (1.0.into(), 2.0),
+            (2.0.into(), 1.0)
+        ]))
     );
 
     // Invalid histogram requests are still rejected when opted in.

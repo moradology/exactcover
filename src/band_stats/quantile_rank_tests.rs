@@ -261,7 +261,7 @@ fn weighted_step_stats_edge_cases() {
 
     // 4. Categorical mode with explicit categories (including unseen category 99 and zero-weight cells).
     let cat_opts = StatsOptions::default().with_histogram(HistogramSpec::Categorical {
-        categories: Some(vec![1.0, 2.0, 99.0]),
+        categories: Some(vec![1.0.into(), 2.0.into(), 99.0.into()]),
     });
     let cat = weighted_step_stats(
         &[2.0, 1.0, 2.0, 2.0, 3.0, 99.0],
@@ -272,9 +272,9 @@ fn weighted_step_stats_edge_cases() {
     assert_eq!(
         cat.histogram,
         Some(Histogram::Categorical(vec![
-            (1.0, 1.0),
-            (2.0, 3.0),
-            (99.0, 0.0)
+            (1.0.into(), 1.0),
+            (2.0.into(), 3.0),
+            (99.0.into(), 0.0)
         ]))
     );
     assert_eq!(cat.majority, Some(StatScalar::F64(2.0)));
@@ -343,7 +343,7 @@ fn band_stats_acc_finish_all_nan_single_pixel_extreme_and_categorical() {
     h[9] = 4; // excluded via nodata = 9.0
     let cat_opts = StatsOptions::default()
         .with_histogram(HistogramSpec::Categorical {
-            categories: Some(vec![4.0, 6.0]),
+            categories: Some(vec![4.0.into(), 6.0.into()]),
         })
         .with_percentiles([0.0, 50.0, 100.0]);
     let neg_scale = scaled(-2.0, 10.0).with_nodata(9.0);

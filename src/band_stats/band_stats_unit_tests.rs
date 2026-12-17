@@ -47,7 +47,9 @@ fn scaled(scale: f64, offset: f64) -> ValueTransform {
 }
 
 fn categorical(categories: Option<Vec<f64>>) -> StatsOptions {
-    StatsOptions::default().with_histogram(HistogramSpec::Categorical { categories })
+    StatsOptions::default().with_histogram(HistogramSpec::Categorical {
+        categories: categories.map(|v| v.into_iter().map(Into::into).collect()),
+    })
 }
 
 fn bins(count: usize, range: Option<(f64, f64)>, dtype: Option<HistDtype>) -> StatsOptions {
@@ -164,7 +166,7 @@ fn band_stats_json_emits_optional_zonal_fields() {
         area_m2: Some(500.0),
     };
     stats.categories = Some(vec![CategoryStat {
-        value: 1.0,
+        value: 1.0.into(),
         count: 2.0,
         area_m2: Some(250.0),
     }]);
@@ -449,7 +451,10 @@ fn categorical_weighted_step_unfiltered_uses_sorted_observed_keys() {
 
     assert_eq!(
         stats.histogram,
-        Some(Histogram::Categorical(vec![(1.0, 1.0), (3.0, 2.0)]))
+        Some(Histogram::Categorical(vec![
+            (1.0.into(), 1.0),
+            (3.0.into(), 2.0)
+        ]))
     );
 }
 
@@ -949,7 +954,7 @@ fn dense_and_weighted_stats_handle_underflow_categorical_midpoint_and_p100() {
     let Some(Histogram::Categorical(v)) = ws_zero.histogram else {
         panic!("expected categorical")
     };
-    assert_eq!(v, [(0.0, 2.0)]);
+    assert_eq!(v, [(0.0.into(), 2.0)]);
 }
 
 #[test]
@@ -1414,4 +1419,62 @@ fn weighted_step_stats_handles_extreme_values_and_cancellation() {
     assert_eq!(st_quad.sum, 0.0);
     assert_eq!(st_quad.mean, Some(0.0));
     assert!((st_quad.std.unwrap() - 1e308).abs() / 1e308 < 1e-12);
+}
+
+#[test]
+fn integer_tiles_compare_nodata_before_scaling() {
+    let n = 1_i64 << 53;
+    let band = BandData::I64 {
+        data: vec![n, n + 1, i64::MAX - 1, i64::MAX].into(),
+        nodata: Some(i64::MAX - 1),
+        valid: None,
+    };
+    let run = |transform| {
+        let mut acc = BandStatsAcc::new(SampleType::Int64, transform, 4);
+        acc.push_tile_masked(&band, TileRegion::dense(4, 1), &[1, 1, 1, 0])
+            .unwrap();
+        acc.push_tile_coords(&band, 4, &[3], &[0]).unwrap();
+        acc.finish(4, &categorical(None)).unwrap()
+    };
+    for transform in [ValueTransform::IDENTITY, scaled(1., 0.)] {
+        let stats = run(transform.with_nodata(n as f64));
+        assert_eq!(
+            stats.histogram,
+            Some(Histogram::Categorical(vec![
+                (StatScalar::I64(n + 1), 1.),
+                (StatScalar::I64(i64::MAX), 1.)
+            ]))
+        );
+        assert_eq!(
+            run(transform.with_nodata(i64::MAX as f64)).unique.unwrap(),
+            3.
+        );
+    }
+    for transform in [scaled(2., 0.), scaled(1., 4.)] {
+        let stats = run(transform);
+        assert_eq!(stats.unique.unwrap(), 2.);
+        let (scale, offset) = transform.scale_offset().unwrap();
+        assert_eq!(
+            stats.majority,
+            Some(StatScalar::F64(n as f64 * scale + offset))
+        );
+        assert_eq!(run(transform.with_nodata(n as f64)).count, 2.);
+    }
+}
+
+#[test]
+fn category_order_and_hash_agree() {
+    use StatScalar::{F64, I64, U64};
+    use std::collections::{BTreeSet, HashSet};
+    let keys = [
+        F64(-0.),
+        F64(0.),
+        I64(i64::MAX),
+        I64(i64::MAX - 1),
+        U64(u64::MAX),
+        U64(u64::MAX - 1),
+    ];
+    assert_eq!(HashSet::from(keys).len(), 5);
+    assert_eq!(BTreeSet::from(keys).len(), 5);
+    assert_ne!(U64(u64::MAX), u64::MAX as f64);
 }

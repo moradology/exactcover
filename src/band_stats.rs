@@ -47,8 +47,10 @@ pub enum HistogramSpec {
         /// Values to report, including repeats and zero-count bins. For Float32 bands and
         /// scaled values stored in the Float32 accumulator,
         /// finite in-range labels are rounded to Float32 before matching and reporting.
-        /// Out-of-range labels and NaN never match.
-        categories: Option<Vec<f64>>,
+        /// Out-of-range labels and NaN never match. Use `StatScalar::I64` or
+        /// `StatScalar::U64` for exact integer filters. Floating labels match
+        /// integer bands only when equal to the stored integer.
+        categories: Option<Vec<StatScalar>>,
     },
 }
 
@@ -77,7 +79,7 @@ impl HistogramSpec {
     }
 
     /// The requested categories, when a non-empty filter was given.
-    pub(crate) fn categories(&self) -> Option<&[f64]> {
+    pub(crate) fn categories(&self) -> Option<&[StatScalar]> {
         match self {
             Self::Categorical {
                 categories: Some(c),
@@ -234,7 +236,7 @@ impl StatsOptions {
     }
 
     /// The requested categorical filter, if any.
-    pub(crate) fn categories(&self) -> Option<&[f64]> {
+    pub(crate) fn categories(&self) -> Option<&[StatScalar]> {
         self.histogram.as_ref().and_then(HistogramSpec::categories)
     }
 
@@ -249,8 +251,10 @@ impl StatsOptions {
         {
             for key in keys {
                 // Leave out-of-range labels unmatched even if a cast would round to f32::MAX.
-                if let Some(v) = finite_f32(*key) {
-                    *key = f64::from(v);
+                if let StatScalar::F64(label) = *key
+                    && let Some(v) = finite_f32(label)
+                {
+                    *key = f64::from(v).into();
                 }
             }
         }
@@ -277,22 +281,98 @@ impl StatsOptions {
 // Results
 // ---------------------------------------------------------------------------------------------
 
-/// Statistic value preserving whether it came from `f32` or `f64` samples.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// A statistic or category label. Unscaled 64-bit integer labels remain exact.
+/// Keys order by variant, then value. Floating keys equate signed zeros and
+/// otherwise use total order (including NaN payloads).
+#[derive(Debug, Clone, Copy)]
 pub enum StatScalar {
     /// Single-precision sample.
     F32(f32),
     /// Double-precision sample.
     F64(f64),
+    /// Exact signed integer.
+    I64(i64),
+    /// Exact unsigned integer.
+    U64(u64),
+}
+
+impl From<i64> for StatScalar {
+    fn from(v: i64) -> Self {
+        Self::I64(v)
+    }
+}
+impl From<u64> for StatScalar {
+    fn from(v: u64) -> Self {
+        Self::U64(v)
+    }
+}
+
+impl PartialEq for StatScalar {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+impl Eq for StatScalar {}
+impl PartialOrd for StatScalar {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for StatScalar {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.key().cmp(&other.key())
+    }
+}
+impl std::hash::Hash for StatScalar {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.key().hash(state)
+    }
 }
 
 impl StatScalar {
-    /// The value as `f64`.
+    fn key(self) -> (u8, u64) {
+        match self {
+            Self::F32(v) => (0, f32_to_sortable_u32(v).into()),
+            Self::F64(v) => (1, f64_to_sortable_u64(v)),
+            Self::I64(v) => (2, v.cast_unsigned() ^ (1 << 63)),
+            Self::U64(v) => (3, v),
+        }
+    }
+    pub(crate) fn category(self) -> Self {
+        match self {
+            Self::F32(v) => Self::F64(f64::from(v) + 0.0),
+            Self::F64(v) => Self::F64(v + 0.0),
+            _ => self,
+        }
+    }
+
+    // Convert a requested label only if it is representable in the observed domain.
+    pub(crate) fn for_band(self, sample: Self) -> Self {
+        let label = self.category();
+        let integer = match label {
+            Self::I64(v) => i128::from(v),
+            Self::U64(v) => i128::from(v),
+            Self::F64(v) if matches!(sample, Self::I64(_) | Self::U64(_)) && v.fract() == 0.0 => {
+                v as i128
+            }
+            _ => return label,
+        };
+        match sample {
+            Self::I64(_) => i64::try_from(integer).map_or(label, Self::I64),
+            Self::U64(_) => u64::try_from(integer).map_or(label, Self::U64),
+            _ if (integer as f64) as i128 == integer => Self::F64(integer as f64),
+            _ => label,
+        }
+    }
+
+    /// The value as `f64`. Large integers can lose precision.
     #[inline]
     pub fn as_f64(self) -> f64 {
         match self {
             Self::F32(v) => f64::from(v),
             Self::F64(v) => v,
+            Self::I64(v) => v as f64,
+            Self::U64(v) => v as f64,
         }
     }
 }
@@ -300,7 +380,10 @@ impl StatScalar {
 impl PartialEq<f64> for StatScalar {
     #[inline]
     fn eq(&self, other: &f64) -> bool {
-        self.as_f64() == *other
+        match *self {
+            Self::I64(_) | Self::U64(_) => Self::F64(*other).for_band(*self) == *self,
+            _ => self.as_f64() == *other,
+        }
     }
 }
 
@@ -323,6 +406,8 @@ impl std::fmt::Display for StatScalar {
         match self {
             Self::F32(v) => write!(f, "{v}"),
             Self::F64(v) => write!(f, "{v}"),
+            Self::I64(v) => v.fmt(f),
+            Self::U64(v) => v.fmt(f),
         }
     }
 }
@@ -376,7 +461,7 @@ pub enum Histogram {
         edges: Vec<f64>,
     },
     /// `(value, count)` per category.
-    Categorical(Vec<(f64, f64)>),
+    Categorical(Vec<(StatScalar, f64)>),
 }
 
 /// One category of a categorical request.
@@ -384,7 +469,7 @@ pub enum Histogram {
 #[non_exhaustive]
 pub struct CategoryStat {
     /// Category value.
-    pub value: f64,
+    pub value: StatScalar,
     /// Count (pixels, or coverage sum for zonal statistics).
     pub count: f64,
     /// Covered ground area (m²) for polygon zones.
@@ -492,7 +577,7 @@ impl BandStats {
     /// Statistics of a band with no valid values.
     pub(crate) fn empty(masked_pixels: StatCount, opts: &StatsOptions, dtype: HistDtype) -> Self {
         let histogram = if opts.is_categorical() {
-            Some(Histogram::Categorical(categorical_pairs(
+            Some(Histogram::Categorical(categorical_pairs::<f64>(
                 &[],
                 opts.categories(),
             )))
@@ -547,6 +632,8 @@ impl ValueTransform {
     };
 
     /// Builder: apply `value * scale + offset`. Fails unless both are finite.
+    /// On 64-bit integer bands, (1, 0) preserves native keys. Any other
+    /// transform groups by the resulting `f64`, which can merge distinct integers.
     pub fn with_scale_offset(mut self, scale: f64, offset: f64) -> Result<Self> {
         if !(scale.is_finite() && offset.is_finite()) {
             return Err(Error::invalid(format!(
@@ -581,6 +668,11 @@ impl ValueTransform {
     #[inline]
     pub fn nodata(&self) -> Option<f64> {
         self.nodata
+    }
+
+    #[inline]
+    fn identity_scale(&self) -> bool {
+        matches!(self.scale_offset, None | Some((1.0, 0.0)))
     }
 
     #[inline]
@@ -938,6 +1030,8 @@ enum Acc {
     HistU16(Box<[u64; 65_536]>),
     Floats(Vec<f32>),
     Floats64(Vec<f64>),
+    Signed(Vec<i64>),
+    Unsigned(Vec<u64>),
 }
 
 fn zeroed_hist<const N: usize>() -> Box<[u64; N]> {
@@ -1126,49 +1220,8 @@ fn for_each_f64_from_band(
                 indices.for_each_idx(|idx| emit(f64::from(rgb[idx * 3 + ch])));
             }
         }
-        BandData::I64 {
-            data,
-            nodata,
-            valid,
-        } => {
-            let s = &data[..];
-            let nd = *nodata;
-            match valid.as_deref() {
-                Some(m) => indices.for_each_idx(|idx| {
-                    if m[idx] == 0 {
-                        emit(f64::NAN);
-                    } else {
-                        let v = s[idx];
-                        emit(if nd == Some(v) { f64::NAN } else { v as f64 });
-                    }
-                }),
-                None => indices.for_each_idx(|idx| {
-                    let v = s[idx];
-                    emit(if nd == Some(v) { f64::NAN } else { v as f64 });
-                }),
-            }
-        }
-        BandData::U64 {
-            data,
-            nodata,
-            valid,
-        } => {
-            let s = &data[..];
-            let nd = *nodata;
-            match valid.as_deref() {
-                Some(m) => indices.for_each_idx(|idx| {
-                    if m[idx] == 0 {
-                        emit(f64::NAN);
-                    } else {
-                        let v = s[idx];
-                        emit(if nd == Some(v) { f64::NAN } else { v as f64 });
-                    }
-                }),
-                None => indices.for_each_idx(|idx| {
-                    let v = s[idx];
-                    emit(if nd == Some(v) { f64::NAN } else { v as f64 });
-                }),
-            }
+        BandData::I64 { .. } | BandData::U64 { .. } => {
+            unreachable!("handled before float conversion")
         }
         BandData::ComplexF32Planar { re, im } => {
             let (re, im) = (&re[..], &im[..]);
@@ -1231,13 +1284,39 @@ fn push_f64_value(
     }
 }
 
+// Compare both nodata sources before any potentially lossy scale conversion.
+fn visit_integers<T: Copy + Eq + TryFrom<i128>>(
+    data: &[T],
+    valid: Option<&[u8]>,
+    nodata: Option<T>,
+    override_nd: Option<f64>,
+    indices: impl PixelIndices,
+    mut emit: impl FnMut(T),
+) {
+    let excluded = override_nd
+        .filter(|v| v.fract() == 0.)
+        .and_then(|v| T::try_from(v as i128).ok());
+    indices.for_each_idx(|i| {
+        let v = data[i];
+        if valid.is_none_or(|m| m[i] != 0) && Some(v) != nodata && excluded != Some(v) {
+            emit(v);
+        }
+    });
+}
+
 impl Acc {
-    fn for_sample_type(st: SampleType, capacity_hint: usize) -> Self {
+    fn for_sample_type(st: SampleType, transform: ValueTransform, capacity_hint: usize) -> Self {
         match st {
             SampleType::Uint1 | SampleType::Uint4 | SampleType::Uint8 => {
                 Self::HistU8(zeroed_hist())
             }
             SampleType::Uint12 | SampleType::Uint16 => Self::HistU16(zeroed_hist()),
+            SampleType::Int64 if transform.identity_scale() => {
+                Self::Signed(Vec::with_capacity(capacity_hint))
+            }
+            SampleType::Uint64 if transform.identity_scale() => {
+                Self::Unsigned(Vec::with_capacity(capacity_hint))
+            }
             s if s.needs_f64() => Self::Floats64(Vec::with_capacity(capacity_hint)),
             _ => Self::Floats(Vec::with_capacity(capacity_hint)),
         }
@@ -1265,16 +1344,78 @@ impl Acc {
             _ => params.nodata,
         };
         let scale_offset = params.scale_offset;
+        // Choose storage from the first valid tile. Mixed storage formats
+        // retain the existing floating-point fallback.
+        if let Self::Floats64(v) = self
+            && v.is_empty()
+            && params.identity_scale()
+        {
+            match data {
+                BandData::I64 { .. } => *self = Self::Signed(Vec::with_capacity(v.capacity())),
+                BandData::U64 { .. } => *self = Self::Unsigned(Vec::with_capacity(v.capacity())),
+                _ => {}
+            }
+        }
+        match (&mut *self, data) {
+            (
+                Self::Signed(vals),
+                BandData::I64 {
+                    data,
+                    valid,
+                    nodata,
+                },
+            ) => {
+                return visit_integers(data, valid.as_deref(), *nodata, nd64, indices, |v| {
+                    vals.push(v)
+                });
+            }
+            (
+                Self::Unsigned(vals),
+                BandData::U64 {
+                    data,
+                    valid,
+                    nodata,
+                },
+            ) => {
+                return visit_integers(data, valid.as_deref(), *nodata, nd64, indices, |v| {
+                    vals.push(v)
+                });
+            }
+            (Self::Signed(vals), _) => {
+                *self = Self::Floats64(vals.drain(..).map(|v| v as f64).collect())
+            }
+            (Self::Unsigned(vals), _) => {
+                *self = Self::Floats64(vals.drain(..).map(|v| v as f64).collect())
+            }
+            _ => {}
+        }
         match self {
-            Self::Floats64(vals) => match (nd64, scale_offset) {
-                (None, None) => for_each_f64_from_band(data, indices, |v| {
-                    if v.is_finite() {
-                        vals.push(v);
-                    }
+            Self::Signed(_) | Self::Unsigned(_) => unreachable!("integer tiles handled above"),
+            Self::Floats64(vals) => match data {
+                BandData::I64 {
+                    data,
+                    valid,
+                    nodata,
+                } => visit_integers(data, valid.as_deref(), *nodata, nd64, indices, |v| {
+                    push_f64_value(vals, v as f64, None, scale_offset)
                 }),
-                (nd, so) => for_each_f64_from_band(data, indices, |v| {
-                    push_f64_value(vals, v, nd, so);
+                BandData::U64 {
+                    data,
+                    valid,
+                    nodata,
+                } => visit_integers(data, valid.as_deref(), *nodata, nd64, indices, |v| {
+                    push_f64_value(vals, v as f64, None, scale_offset)
                 }),
+                _ => match (nd64, scale_offset) {
+                    (None, None) => for_each_f64_from_band(data, indices, |v| {
+                        if v.is_finite() {
+                            vals.push(v);
+                        }
+                    }),
+                    (nd, so) => for_each_f64_from_band(data, indices, |v| {
+                        push_f64_value(vals, v, nd, so);
+                    }),
+                },
             },
             Self::HistU8(hist) => for_each_f32_from_band(data, indices, |v| {
                 push_hist_f32(&mut hist[..], 255.0, v, nd_ov);
@@ -1634,19 +1775,27 @@ fn histogram_categories(histogram: &Option<Histogram>) -> Option<Vec<CategorySta
 
 /// `(value, count)` pairs: the requested categories in order (zero when unobserved), or every
 /// observed value.
-fn categorical_pairs(observed: &[(f64, u64)], requested: Option<&[f64]>) -> Vec<(f64, f64)> {
+fn categorical_pairs<T: Copy + Into<StatScalar>>(
+    observed: &[(T, u64)],
+    requested: Option<&[StatScalar]>,
+) -> Vec<(StatScalar, f64)> {
     match requested {
         Some(req) => req
             .iter()
             .map(|&c| {
+                let key = observed
+                    .first()
+                    .map_or_else(|| c.category(), |&(v, _)| c.for_band(v.into().category()));
                 let n = observed
-                    .iter()
-                    .find(|(v, _)| *v == c)
-                    .map_or(0, |(_, n)| *n);
-                (if c == 0.0 { 0.0 } else { c }, n as f64)
+                    .binary_search_by_key(&key, |&(v, _)| v.into().category())
+                    .map_or(0, |i| observed[i].1);
+                (key, n as f64)
             })
             .collect(),
-        None => observed.iter().map(|&(v, n)| (v, n as f64)).collect(),
+        None => observed
+            .iter()
+            .map(|&(v, n)| (v.into().category(), n as f64))
+            .collect(),
     }
 }
 
@@ -1689,6 +1838,8 @@ impl std::fmt::Debug for BandStatsAcc {
             Acc::HistU16(_) => ("hist_u16", 65_536),
             Acc::Floats(v) => ("f32", v.len()),
             Acc::Floats64(v) => ("f64", v.len()),
+            Acc::Signed(v) => ("i64", v.len()),
+            Acc::Unsigned(v) => ("u64", v.len()),
         };
         f.debug_struct("BandStatsAcc")
             .field("storage", &kind)
@@ -1703,7 +1854,7 @@ impl BandStatsAcc {
     /// collect values.
     pub fn new(sample: SampleType, transform: ValueTransform, capacity_hint: usize) -> Self {
         Self {
-            acc: Acc::for_sample_type(sample, capacity_hint),
+            acc: Acc::for_sample_type(sample, transform, capacity_hint),
             transform,
             dtype: DtypeRule::Sample(sample),
         }
@@ -1916,6 +2067,20 @@ impl BandStatsAcc {
                 let opts = opts.with_category_precision(float32);
                 Self::finalize_sorted(vals, denom_pixels, &opts, dt, sort_f32_radix)
             }
+            Acc::Signed(vals) => Self::finalize_sorted(
+                vals,
+                denom_pixels,
+                opts,
+                rule(&|| HistDtype::Float64),
+                |v| radix_sort_by_u64(v, |&k| k.cast_unsigned() ^ (1 << 63)),
+            ),
+            Acc::Unsigned(vals) => Self::finalize_sorted(
+                vals,
+                denom_pixels,
+                opts,
+                rule(&|| HistDtype::Float64),
+                |v| radix_sort_by_u64(v, |&k| k),
+            ),
             Acc::Floats64(vals) => {
                 let dt = rule(&|| HistDtype::Float64);
                 Self::finalize_sorted(vals, denom_pixels, opts, dt, sort_f64_radix)
@@ -1999,9 +2164,9 @@ pub fn dense_stats_typed(data: &BandData<'_>, opts: &StatsOptions) -> Result<Ban
         | BandData::ComplexF32Interleaved(_) => {
             (Acc::Floats(Vec::with_capacity(n)), DtypeRule::Infer)
         }
+        BandData::I64 { .. } => (Acc::Signed(Vec::with_capacity(n)), DtypeRule::Infer),
+        BandData::U64 { .. } => (Acc::Unsigned(Vec::with_capacity(n)), DtypeRule::Infer),
         BandData::F64(_)
-        | BandData::I64 { .. }
-        | BandData::U64 { .. }
         | BandData::ComplexF64Planar { .. }
         | BandData::ComplexF64Interleaved(_) => {
             (Acc::Floats64(Vec::with_capacity(n)), DtypeRule::Infer)
@@ -2038,10 +2203,47 @@ pub(crate) mod sealed {
         fn to_f64(self) -> f64;
         fn to_sort_key(self) -> Self::SortKey;
         fn sort_key_to_f64(k: Self::SortKey) -> f64;
+        fn label(k: Self::SortKey) -> super::StatScalar {
+            super::StatScalar::F64(Self::sort_key_to_f64(k))
+        }
         fn sort_keys(keys: &mut [Self::SortKey]);
         fn sort_cov_vals(items: &mut [(Self::SortKey, f64)]);
         fn sort_weighted_vals(items: &mut [(Self::SortKey, f64, f64)]);
     }
+
+    // Optional native samples represent invalid cells without reserving a sentinel.
+    macro_rules! integer_sample {
+        ($ty:ty,$sign:expr) => {
+            impl Sealed for Option<$ty> {
+                type SortKey = $ty;
+                const HIST_DTYPE: Option<HistDtype> = Some(HistDtype::Float64);
+                const IS_F64: bool = true;
+                fn to_f64(self) -> f64 {
+                    self.map_or(f64::NAN, |v| v as f64)
+                }
+                fn to_sort_key(self) -> $ty {
+                    self.unwrap_or_default()
+                }
+                fn sort_key_to_f64(k: $ty) -> f64 {
+                    k as f64
+                }
+                fn label(k: $ty) -> super::StatScalar {
+                    k.into()
+                }
+                fn sort_keys(keys: &mut [$ty]) {
+                    super::radix_sort_by_u64(keys, |&k| (k as u64) ^ $sign)
+                }
+                fn sort_cov_vals(items: &mut [($ty, f64)]) {
+                    super::radix_sort_by_u64(items, |e| (e.0 as u64) ^ $sign)
+                }
+                fn sort_weighted_vals(items: &mut [($ty, f64, f64)]) {
+                    super::radix_sort_by_u64(items, |e| (e.0 as u64) ^ $sign)
+                }
+            }
+        };
+    }
+    integer_sample!(i64, 1 << 63);
+    integer_sample!(u64, 0);
 
     impl Sealed for f32 {
         type SortKey = u32;
@@ -2266,7 +2468,7 @@ impl BandStatsAcc {
         let mut min_cnt = usize::MAX;
         let filter = opts.categories();
         let categorical = opts.is_categorical();
-        let mut cat_observed: Vec<(f64, u64)> = Vec::new();
+        let mut cat_observed = Vec::new();
 
         let mut flush_run = |v: f64, c: usize| {
             unique += 1;
@@ -2405,9 +2607,9 @@ impl BandStatsAcc {
         sort_vals: impl FnOnce(&mut [T]),
     ) -> BandStats
     where
-        T: Copy + PartialEq + Into<f64> + Into<StatScalar>,
-        f64: From<T>,
+        T: Copy + PartialEq + Into<StatScalar>,
     {
+        let numeric = |v: T| v.into().as_f64();
         let valid_px = vals.len();
         let masked_px = denom_pixels.saturating_sub(valid_px);
         let valid_pct = if denom_pixels > 0 {
@@ -2421,12 +2623,12 @@ impl BandStatsAcc {
         sort_vals(&mut vals);
         let min = vals[0];
         let max = vals[valid_px - 1];
-        let min_f: f64 = min.into();
-        let max_f: f64 = max.into();
+        let min_f: f64 = numeric(min);
+        let max_f: f64 = numeric(max);
         // Centering variance around the median removes DC offset in one pass (avoiding a
         // second full DRAM scan over `vals` while preserving numerical stability) and exact
         // power-of-two scaling prevents overflow/underflow across subnormal and extreme ranges.
-        let anchor_f: f64 = vals[valid_px / 2].into();
+        let anchor_f: f64 = numeric(vals[valid_px / 2]);
         let moment_scale = ShiftedMomentScale::new(min_f, max_f, anchor_f);
         let mut unique = 0usize;
         let mut maj_val = min;
@@ -2437,7 +2639,7 @@ impl BandStatsAcc {
         let mut run_cnt = 0usize;
         let filter = opts.categories();
         let categorical = opts.is_categorical();
-        let mut cat_observed: Vec<(f64, u64)> = Vec::new();
+        let mut cat_observed = Vec::new();
         // Process in L1-resident 256-element blocks (identical sum/variance arithmetic
         // whether `categorical` is true or false):
         // (1) 4-way unrolled sum/variance loop auto-vectorizes cleanly with AVX2/NEON FMAs,
@@ -2458,9 +2660,7 @@ impl BandStatsAcc {
         let mut flush_run = |val: T, cnt: usize| {
             unique += 1;
             if categorical {
-                let rf: f64 = val.into();
-                let rf = if rf == 0.0 { 0.0 } else { rf };
-                cat_observed.push((rf, cnt as u64));
+                cat_observed.push((val, cnt as u64));
             }
             if cnt > maj_cnt {
                 maj_cnt = cnt;
@@ -2474,10 +2674,10 @@ impl BandStatsAcc {
         for block in vals.chunks(256) {
             let (chunks, remainder) = block.as_chunks::<4>();
             for &[c0, c1, c2, c3] in chunks {
-                let v0 = f64::from(c0);
-                let v1 = f64::from(c1);
-                let v2 = f64::from(c2);
-                let v3 = f64::from(c3);
+                let v0 = numeric(c0);
+                let v1 = numeric(c1);
+                let v2 = numeric(c2);
+                let v3 = numeric(c3);
                 s0 += v0;
                 s1 += v1;
                 s2 += v2;
@@ -2496,7 +2696,7 @@ impl BandStatsAcc {
                 q3 += x3 * x3;
             }
             for &v in remainder {
-                let vf = f64::from(v);
+                let vf = numeric(v);
                 s0 += vf;
                 let x = diff_scaled(vf);
                 d0 += x;
@@ -2544,7 +2744,7 @@ impl BandStatsAcc {
             )))
         } else {
             edges.map(|edges| {
-                let counts = sorted_bin_ranges(&vals, &edges, |&v| v.into())
+                let counts = sorted_bin_ranges(&vals, &edges, |&v| numeric(v))
                     .iter()
                     .map(|r| r.len() as f64)
                     .collect();
@@ -2772,30 +2972,21 @@ pub fn weighted_step_stats(
         ((valid as f64 / covered as f64) * 100.0 * 100.0).round() / 100.0
     };
 
-    let mut keys: Vec<f64> = Vec::new();
-    let mut key_counts: Vec<u64> = Vec::new();
+    let mut groups: Vec<(f64, u64)> = Vec::new();
     for &(v, _) in &pairs {
-        if keys.last() == Some(&v) {
-            *key_counts.last_mut().unwrap_or(&mut 0) += 1;
+        if let Some((last, n)) = groups.last_mut()
+            && *last == v
+        {
+            *n += 1;
         } else {
-            keys.push(v);
-            key_counts.push(1);
+            groups.push((v, 1));
         }
     }
-
     let histogram = if opts.is_categorical() {
-        let wanted: &[f64] = opts.categories().unwrap_or(&keys);
-        let pairs: Vec<(f64, f64)> = wanted
-            .iter()
-            .map(|&c| {
-                let c = if c == 0.0 { 0.0 } else { c };
-                let n = keys
-                    .binary_search_by(|k| k.total_cmp(&c))
-                    .map_or(0, |i| key_counts[i]);
-                (c, n as f64)
-            })
-            .collect();
-        Some(Histogram::Categorical(pairs))
+        Some(Histogram::Categorical(categorical_pairs(
+            &groups,
+            opts.categories(),
+        )))
     } else {
         let min_max = pairs.first().zip(pairs.last()).map(|(a, b)| (a.0, b.0));
         let dtype = opts.hist_dtype().unwrap_or(HistDtype::Float64);
@@ -2888,9 +3079,14 @@ pub fn weighted_step_stats(
         pairs[at].0
     };
 
-    let most = key_counts.iter().copied().max().unwrap_or(0);
-    let least = key_counts.iter().copied().min().unwrap_or(0);
-    let first_with = |n: u64| keys[key_counts.iter().position(|c| *c == n).unwrap_or(0)];
+    let most = groups.iter().map(|g| g.1).max().unwrap_or(0);
+    let least = groups.iter().map(|g| g.1).min().unwrap_or(0);
+    let first_with = |n: u64| {
+        groups
+            .iter()
+            .find(|g| g.1 == n)
+            .map_or(groups[0].0, |g| g.0)
+    };
 
     stats.min = Some(StatScalar::F64(pairs[0].0));
     stats.max = Some(StatScalar::F64(pairs[valid - 1].0));
@@ -2901,7 +3097,7 @@ pub fn weighted_step_stats(
     stats.median = Some(StatScalar::F64(quantile(0.5)));
     stats.majority = Some(StatScalar::F64(first_with(most)));
     stats.minority = Some(StatScalar::F64(first_with(least)));
-    stats.unique = Some(StatCount::Float(keys.len() as f64));
+    stats.unique = Some(StatCount::Float(groups.len() as f64));
     stats.percentiles = opts
         .percentiles
         .iter()
@@ -3146,6 +3342,8 @@ pub(crate) mod test_json {
         match v {
             Some(StatScalar::F32(v)) => json!(v),
             Some(StatScalar::F64(v)) => json!(v),
+            Some(StatScalar::I64(v)) => json!(v),
+            Some(StatScalar::U64(v)) => json!(v),
             None => Value::Null,
         }
     }
@@ -3166,21 +3364,15 @@ pub(crate) mod test_json {
         }
     }
 
-    /// Category key: integral values without a fraction.
-    pub(crate) fn category_key(v: f64) -> String {
-        if v.fract() == 0.0 && v.abs() < 1e15 {
-            format!("{}", v as i64)
-        } else {
-            format!("{v}")
-        }
-    }
-
     /// The statistics object TiTiler would return (without `description`). Integer counts
     /// (unweighted statistics) serialize as JSON integers, and so do integral category labels.
     pub(crate) fn stats_json(s: &BandStats) -> Value {
         let int = matches!(s.count, StatCount::Int(_));
         let num = |v: f64| if int { json!(v as u64) } else { json!(v) };
-        let label = |v: f64| {
+        let label = |key: StatScalar| {
+            let StatScalar::F64(v) = key else {
+                return scalar(Some(key));
+            };
             if int && v.fract() == 0.0 && v.abs() < 9.0e15 {
                 json!(v as i64)
             } else {
@@ -3220,7 +3412,7 @@ pub(crate) mod test_json {
         if let Some(cats) = &s.categories {
             let counts: Map<String, Value> = cats
                 .iter()
-                .map(|c| (category_key(c.value), num(c.count)))
+                .map(|c| (c.value.to_string(), num(c.count)))
                 .collect();
             o.insert("categories".into(), Value::Object(counts));
             if cats.iter().any(|c| c.area_m2.is_some())
@@ -3228,7 +3420,7 @@ pub(crate) mod test_json {
             {
                 let areas: Map<String, Value> = cats
                     .iter()
-                    .map(|c| (category_key(c.value), json!(c.area_m2)))
+                    .map(|c| (c.value.to_string(), json!(c.area_m2)))
                     .collect();
                 o.insert("category_areas".into(), Value::Object(areas));
             }

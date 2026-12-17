@@ -16,37 +16,6 @@ use crate::grid::{Grid, Window};
 use crate::histogram::{HistDtype, sorted_bin_ranges};
 use crate::polygon::{GeomKind, PolygonMask};
 
-/// Ordered finite `f64` wrapper for exact categorical keying (normalizing `-0.0` to `+0.0`).
-#[derive(Debug, Clone, Copy)]
-struct OrderedF64(f64);
-
-impl OrderedF64 {
-    #[inline]
-    fn new(v: f64) -> Self {
-        Self(if v == 0.0 { 0.0 } else { v })
-    }
-}
-
-impl PartialEq for OrderedF64 {
-    #[inline]
-    fn eq(&self, other: &Self) -> bool {
-        self.0.to_bits() == other.0.to_bits()
-    }
-}
-impl Eq for OrderedF64 {}
-impl PartialOrd for OrderedF64 {
-    #[inline]
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for OrderedF64 {
-    #[inline]
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.0.total_cmp(&other.0)
-    }
-}
-
 /// Ground areas of a polygon zone's cells.
 #[derive(Debug, Clone, Copy)]
 pub enum AreaWeights<'a> {
@@ -153,7 +122,7 @@ fn measure(kind: GeomKind, area_m2: f64, length_m: f64) -> GeomMeasure {
 
 /// Monomorphized zero-copy pixel source for [`weighted_stats_inner`].
 trait PixelReader {
-    type Sample: Sample;
+    type Sample: Sealed;
     // Integer readers can use f32 storage without rounding requested category labels.
     const FLOAT32_CATEGORIES: bool = false;
     fn get(&self, idx: usize) -> Self::Sample;
@@ -318,45 +287,20 @@ impl PixelReader for RgbU8Reader<'_> {
     }
 }
 
-struct I64Reader<'a> {
-    data: &'a [i64],
-    nodata: Option<i64>,
+struct IntegerReader<'a, T> {
+    data: &'a [T],
+    nodata: Option<T>,
     valid: Option<&'a [u8]>,
 }
-impl PixelReader for I64Reader<'_> {
-    type Sample = f64;
+impl<T: Copy + Eq> PixelReader for IntegerReader<'_, T>
+where
+    Option<T>: Sealed,
+{
+    type Sample = Option<T>;
     #[inline(always)]
-    fn get(&self, idx: usize) -> f64 {
-        if self.valid.is_some_and(|m| m[idx] == 0) {
-            return f64::NAN;
-        }
+    fn get(&self, idx: usize) -> Option<T> {
         let v = self.data[idx];
-        if self.nodata == Some(v) {
-            f64::NAN
-        } else {
-            v as f64
-        }
-    }
-}
-
-struct U64Reader<'a> {
-    data: &'a [u64],
-    nodata: Option<u64>,
-    valid: Option<&'a [u8]>,
-}
-impl PixelReader for U64Reader<'_> {
-    type Sample = f64;
-    #[inline(always)]
-    fn get(&self, idx: usize) -> f64 {
-        if self.valid.is_some_and(|m| m[idx] == 0) {
-            return f64::NAN;
-        }
-        let v = self.data[idx];
-        if self.nodata == Some(v) {
-            f64::NAN
-        } else {
-            v as f64
-        }
+        (self.valid.is_none_or(|m| m[idx] != 0) && self.nodata != Some(v)).then_some(v)
     }
 }
 
@@ -483,7 +427,7 @@ fn weighted_stats_typed_in_window(
             nodata,
             valid,
         } => weighted_stats_in_window(
-            I64Reader {
+            IntegerReader {
                 data,
                 nodata: *nodata,
                 valid: valid.as_deref(),
@@ -499,7 +443,7 @@ fn weighted_stats_typed_in_window(
             nodata,
             valid,
         } => weighted_stats_in_window(
-            U64Reader {
+            IntegerReader {
                 data,
                 nodata: *nodata,
                 valid: valid.as_deref(),
@@ -679,8 +623,7 @@ fn weighted_stats_inner<P: PixelReader>(
     let mut length_valid_m = 0.0_f64;
     let mut max_w = 0.0_f64;
     let (mut weight_min, mut weight_max) = (f64::INFINITY, f64::NEG_INFINITY);
-    let mut min_v = f64::INFINITY;
-    let mut max_v = f64::NEG_INFINITY;
+
     let mut min_v_all = f64::INFINITY;
     let mut max_v_all = f64::NEG_INFINITY;
 
@@ -705,11 +648,11 @@ fn weighted_stats_inner<P: PixelReader>(
         Vec::new()
     };
 
-    // Exact f64 key -> `(coverage_sum, area_m2_sum)` for categorical stats (T2 + T4)
-    let mut cat_map: std::collections::BTreeMap<OrderedF64, (f64, f64)> =
+    // Exact sample key -> `(coverage_sum, area_m2_sum)` for categorical stats (T2 + T4)
+    let mut cat_map: std::collections::BTreeMap<StatScalar, (f64, f64)> =
         std::collections::BTreeMap::new();
 
-    let mut record_valid = |vf: f64, c: f64, in_pixel_set: bool, cell_area_m2: f64| {
+    let mut record_valid = |vs: T<P>, vf: f64, c: f64, in_pixel_set: bool, cell_area_m2: f64| {
         valid_pixels_all += 1;
         count_cov += c;
         sum_cov.add(c, vf);
@@ -717,12 +660,12 @@ fn weighted_stats_inner<P: PixelReader>(
         max_v_all = max_v_all.max(vf);
         if in_pixel_set {
             valid_pixels += 1;
-            min_v = min_v.min(vf);
-            max_v = max_v.max(vf);
         }
         // Categories partition the same coverage as count_cov, including subpixel slivers.
         if is_categorical {
-            let entry = cat_map.entry(OrderedF64::new(vf)).or_default();
+            let entry = cat_map
+                .entry(P::Sample::label(vs.to_sort_key()))
+                .or_default();
             entry.0 += c;
             entry.1 += cell_area_m2;
         }
@@ -756,7 +699,7 @@ fn weighted_stats_inner<P: PixelReader>(
                     }
                     let covered_area = areas.covered(dx, dy, c);
                     area_valid_m2 += covered_area;
-                    record_valid(vf, c, in_pixel_set, covered_area);
+                    record_valid(vs, vf, c, in_pixel_set, covered_area);
                     max_w = max_w.max(c);
                     if all_unit {
                         unit_keys.push(vs.to_sort_key());
@@ -784,7 +727,7 @@ fn weighted_stats_inner<P: PixelReader>(
                 } else {
                     const_poly_area.unwrap_or(0.0)
                 };
-                record_valid(vf, 1.0, true, cell_area_m2);
+                record_valid(vs, vf, 1.0, true, cell_area_m2);
                 max_w = 1.0;
                 unit_keys.push(vs.to_sort_key());
             }
@@ -808,7 +751,7 @@ fn weighted_stats_inner<P: PixelReader>(
                 } else {
                     const_poly_area.map_or(0.0, |area| c * area)
                 };
-                record_valid(vf, c, in_pixel_set, cell_area_m2);
+                record_valid(vs, vf, c, in_pixel_set, cell_area_m2);
                 max_w = max_w.max(c);
                 cov_vals.push((vs.to_sort_key(), c));
             }
@@ -853,7 +796,7 @@ fn weighted_stats_inner<P: PixelReader>(
                     weight_min = weight_min.min(vf);
                     weight_max = weight_max.max(vf);
                 }
-                record_valid(vf, c, in_pixel_set, cell_area_m2);
+                record_valid(vs, vf, c, in_pixel_set, cell_area_m2);
                 weighted_vals.push((vs.to_sort_key(), w, c));
             }
         }
@@ -865,8 +808,6 @@ fn weighted_stats_inner<P: PixelReader>(
     if !use_set_eps {
         valid_pixels = valid_pixels_all;
         masked_pixels = masked_pixels_all;
-        min_v = min_v_all;
-        max_v = max_v_all;
     }
 
     if valid_pixels == 0 {
@@ -942,7 +883,7 @@ fn weighted_stats_inner<P: PixelReader>(
         }
     }
     let pcts = opts.percentiles.as_slice();
-    let mut quantiles = vec![0.0; pcts.len() + 1];
+    let mut quantiles = vec![StatScalar::F64(0.); pcts.len() + 1];
     let mut pct_queries: Vec<(f64, usize)> = Vec::with_capacity(pcts.len() + 1);
     let mut min_queries: Vec<usize> = Vec::new();
     let mut max_queries: Vec<usize> = Vec::new();
@@ -962,15 +903,19 @@ fn weighted_stats_inner<P: PixelReader>(
     }
     let mut queries = pct_queries.into_iter().peekable();
     let mut cum_exact = Mass::default();
-    let (mut first_v, mut prev_v) = (None, 0.0_f64);
+    let (mut first_v, mut prev_v) = (None, StatScalar::F64(0.));
     let set_thresh = if use_set_eps { PIXEL_SET_EPS } else { COV_EPS };
     let mut unique_count = 0usize;
-    let (mut maj_val, mut maj_w) = (min_v, -1.0);
-    let (mut min_val_freq, mut min_w) = (min_v, f64::INFINITY);
+    // Sorted groups give exact extrema for the pixel set, excluding slivers.
+    let (mut min_v, mut max_v) = (None, None);
+    let (mut maj_val, mut maj_w) = (StatScalar::F64(0.), -1.0);
+    let (mut min_val_freq, mut min_w) = (StatScalar::F64(0.), f64::INFINITY);
     let mut record_group =
         |k, set_cov: f64, group_has_mass: bool, add_mass: &mut dyn FnMut(&mut Mass)| {
-            let v = P::Sample::sort_key_to_f64(k);
+            let v = P::Sample::label(k);
             if set_cov > 0.0 {
+                min_v.get_or_insert(v);
+                max_v = Some(v);
                 unique_count += 1;
                 if set_cov > maj_w {
                     (maj_val, maj_w) = (v, set_cov);
@@ -986,7 +931,7 @@ fn weighted_stats_inner<P: PixelReader>(
                     while let Some((_, i)) = queries.next_if(|&(p, _)| {
                         w_total_exact.cmp_percentile(p, &cum_exact) != std::cmp::Ordering::Greater
                     }) {
-                        quantiles[i] = prev_v.midpoint(v);
+                        quantiles[i] = StatScalar::F64(prev_v.as_f64().midpoint(v.as_f64()));
                     }
                 }
                 add_mass(&mut cum_exact);
@@ -1045,7 +990,7 @@ fn weighted_stats_inner<P: PixelReader>(
         // T2 + T4: unrestricted bins sum to `count` and their polygon areas sum to `area`.
         // Snapping bins or the total independently to integers can erase real coverage.
         let mut cats: Vec<CategoryStat> = Vec::new();
-        let mut push_cat = |val: f64, cov_c: f64, area_c: f64| {
+        let mut push_cat = |val: StatScalar, cov_c: f64, area_c: f64| {
             cats.push(CategoryStat {
                 value: val,
                 count: cov_c,
@@ -1054,13 +999,13 @@ fn weighted_stats_inner<P: PixelReader>(
         };
         if let Some(requested) = opts.categories() {
             for &c_val in requested {
-                let key = OrderedF64::new(c_val);
+                let key = c_val.for_band(maj_val);
                 let (cov_c, area_c) = cat_map.get(&key).copied().unwrap_or((0.0, 0.0));
-                push_cat(key.0, cov_c, area_c);
+                push_cat(key, cov_c, area_c);
             }
         } else {
             for (key, (cov_c, area_c)) in cat_map {
-                push_cat(key.0, cov_c, area_c);
+                push_cat(key, cov_c, area_c);
             }
         }
         let pairs = cats.iter().map(|c| (c.value, c.count)).collect();
@@ -1095,7 +1040,10 @@ fn weighted_stats_inner<P: PixelReader>(
                     )
                 }
             });
-        let edges = opts.hist_edges(Some((min_v, max_v)), dtype);
+        let edges = opts.hist_edges(
+            min_v.zip(max_v).map(|(lo, hi)| (lo.as_f64(), hi.as_f64())),
+            dtype,
+        );
         let histogram = edges.map(|edges| {
             let value = |k: <P::Sample as crate::band_stats::sealed::Sealed>::SortKey| {
                 P::Sample::sort_key_to_f64(k)
@@ -1124,15 +1072,15 @@ fn weighted_stats_inner<P: PixelReader>(
         (histogram, None)
     };
     BandStats {
-        min: Some(StatScalar::F64(min_v)),
-        max: Some(StatScalar::F64(max_v)),
+        min: min_v,
+        max: max_v,
         mean: has_pos_weight.then_some(mean),
         count: StatCount::Float(count_cov),
         sum: sum_cov.value(),
         std: has_pos_weight.then_some(std),
-        median: has_pos_weight.then_some(StatScalar::F64(quantiles[0])),
-        majority: Some(StatScalar::F64(maj_val)),
-        minority: Some(StatScalar::F64(min_val_freq)),
+        median: has_pos_weight.then_some(quantiles[0]),
+        majority: Some(maj_val),
+        minority: Some(min_val_freq),
         unique: Some(StatCount::Float(unique_count as f64)),
         valid_percent,
         masked_pixels: StatCount::Float(masked_pixels_out),
@@ -1140,7 +1088,7 @@ fn weighted_stats_inner<P: PixelReader>(
         percentiles: pcts
             .iter()
             .zip(&quantiles[1..])
-            .map(|(&p, &v)| (p, has_pos_weight.then_some(StatScalar::F64(v))))
+            .map(|(&p, &v)| (p, has_pos_weight.then_some(v)))
             .collect(),
         histogram,
         categories,

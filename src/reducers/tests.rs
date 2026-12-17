@@ -81,11 +81,17 @@ fn categorical_sliver_fractions_match_exactextract() {
     assert_eq!(count, 3. * small);
     assert_eq!(
         stats.histogram,
-        Some(Histogram::Categorical(vec![(1., large), (3., small)]))
+        Some(Histogram::Categorical(vec![
+            (1.0.into(), large),
+            (3.0.into(), small)
+        ]))
     );
     let cats = stats.categories.unwrap();
     assert_eq!(cats.iter().map(|c| c.count).sum::<f64>(), count);
-    let fractions: Vec<_> = cats.iter().map(|c| (c.value, c.count / count)).collect();
+    let fractions: Vec<_> = cats
+        .iter()
+        .map(|c| (c.value.as_f64(), c.count / count))
+        .collect();
     // exactextract 0.3.0 unique/frac pairs, sorted by value.
     assert_eq!(fractions, [(1., 2. / 3.), (3., 1. / 3.)]);
     assert_eq!(fractions.iter().map(|(_, f)| f).sum::<f64>(), 1.);
@@ -120,12 +126,15 @@ fn categorical_slivers_before_a_full_cell_retain_coverage_and_area() {
         let opts = StatsOptions::default().with_weighting(weighting);
         let plain = weighted_stats_typed(&band, &coverage, weights, &opts).unwrap();
         let opts = opts.with_histogram(HistogramSpec::Categorical {
-            categories: Some(vec![3., 1.]),
+            categories: Some(vec![3.0.into(), 1.0.into()]),
         });
         let stats = weighted_stats_typed(&band, &coverage, weights, &opts).unwrap();
         assert_eq!(
             stats.histogram,
-            Some(Histogram::Categorical(vec![(3., small), (1., 1. + small)]))
+            Some(Histogram::Categorical(vec![
+                (3.0.into(), small),
+                (1.0.into(), 1. + small)
+            ]))
         );
         let cats = stats.categories.unwrap();
         assert_eq!(stats.count, 1. + 2. * small);
@@ -345,12 +354,15 @@ fn q1_q2_q3_zero_cov_categorical_and_point_line_semantics() {
     assert_eq!(st_cat["categories"]["1"], serde_json::json!(1600.0));
 
     let cat_opts2 = StatsOptions::default().with_histogram(HistogramSpec::Categorical {
-        categories: Some(vec![1.0, 2.0]),
+        categories: Some(vec![1.0.into(), 2.0.into()]),
     });
     let st_cat2 = weighted_stats(&cat_px, &cat_cov, poly_weights(&a900, None), &cat_opts2).unwrap();
     assert_eq!(
         st_cat2.histogram,
-        Some(Histogram::Categorical(vec![(1.0, 1600.0), (2.0, 0.0)]))
+        Some(Histogram::Categorical(vec![
+            (1.0.into(), 1600.0),
+            (2.0.into(), 0.0)
+        ]))
     );
     assert_eq!(
         stats_json(&st_cat2)["histogram"],
@@ -1596,7 +1608,7 @@ fn streaming_cutoff_precedes_masking_on_every_push_path() {
 #[test]
 fn empty_polygon_category_has_zero_area() {
     let opts = StatsOptions::default().with_histogram(HistogramSpec::Categorical {
-        categories: Some(vec![3.]),
+        categories: Some(vec![3.0.into()]),
     });
     for (v, c) in [(3., 0.), (f64::NAN, 1.), (1., 1.)] {
         let stats = weighted_stats(
@@ -1608,15 +1620,131 @@ fn empty_polygon_category_has_zero_area() {
         .unwrap();
         assert_eq!(
             stats.histogram,
-            Some(Histogram::Categorical(vec![(3., 0.)]))
+            Some(Histogram::Categorical(vec![(3.0.into(), 0.)]))
         );
         assert_eq!(
             stats.categories.unwrap(),
             [CategoryStat {
-                value: 3.,
+                value: 3.0.into(),
                 count: 0.,
                 area_m2: Some(0.)
             }]
+        );
+    }
+}
+
+#[test]
+fn wide_integer_categories_are_exact_across_reducers() {
+    use StatScalar::{I64, U64};
+    let n = 1_i64 << 53;
+    let u = n as u64;
+    let signed = |a, b| BandData::I64 {
+        data: vec![b, a].into(),
+        nodata: None,
+        valid: None,
+    };
+    let unsigned = |a, b| BandData::U64 {
+        data: vec![b, a].into(),
+        nodata: None,
+        valid: None,
+    };
+    let areas = const_areas(4.);
+    let opts =
+        StatsOptions::default().with_histogram(HistogramSpec::Categorical { categories: None });
+    for (band, lo, hi) in [
+        (signed(n, n + 1), I64(n), I64(n + 1)),
+        (unsigned(u, u + 1), U64(u), U64(u + 1)),
+        (
+            signed(i64::MIN, i64::MIN + 1),
+            I64(i64::MIN),
+            I64(i64::MIN + 1),
+        ),
+        (
+            signed(i64::MAX - 1, i64::MAX),
+            I64(i64::MAX - 1),
+            I64(i64::MAX),
+        ),
+        (
+            unsigned(u64::MAX - 1, u64::MAX),
+            U64(u64::MAX - 1),
+            U64(u64::MAX),
+        ),
+    ] {
+        let weighted = |weights: &[f64], opts: &StatsOptions| {
+            weighted_stats_typed(&band, &cov(2, 1, weights), poly_weights(&areas, None), opts)
+                .unwrap()
+        };
+        let dense = crate::dense_stats_typed(&band, &opts).unwrap();
+        assert_eq!((dense.min, dense.max), (Some(lo), Some(hi)));
+        for stats in [dense, weighted(&[1., 1.], &opts)] {
+            assert_eq!(stats.unique.unwrap(), 2.);
+            assert_eq!((stats.majority, stats.minority), (Some(lo), Some(lo)));
+            assert_eq!(
+                stats.histogram,
+                Some(Histogram::Categorical(vec![(lo, 1.), (hi, 1.)]))
+            );
+            let json = stats_json(&stats);
+            for (i, key) in [lo, hi].into_iter().enumerate() {
+                assert_eq!(json["histogram"][1][i].to_string(), key.to_string());
+                assert_eq!(json["categories"][key.to_string()].as_f64(), Some(1.));
+            }
+        }
+        for stats in [
+            weighted(&[0.75, 0.25], &opts),
+            weighted(&[0.75, 0.25], &StatsOptions::default()),
+        ] {
+            assert_eq!(stats.unique.unwrap(), 2.);
+            assert_eq!((stats.majority, stats.minority), (Some(hi), Some(lo)));
+            assert_eq!(stats_json(&stats)["majority"].to_string(), hi.to_string());
+        }
+        let filtered = StatsOptions::default().with_histogram(HistogramSpec::Categorical {
+            categories: Some(vec![hi, lo, hi]),
+        });
+        let stats = weighted(&[0.75, 0.25], &filtered);
+        let cats = stats.categories.unwrap();
+        assert_eq!(
+            cats.iter()
+                .map(|c| (c.value, c.count, c.area_m2))
+                .collect::<Vec<_>>(),
+            [
+                (hi, 0.75, Some(3.)),
+                (lo, 0.25, Some(1.)),
+                (hi, 0.75, Some(3.))
+            ]
+        );
+        assert_eq!(
+            crate::dense_stats_typed(&band, &filtered)
+                .unwrap()
+                .histogram,
+            Some(Histogram::Categorical(vec![(hi, 1.), (lo, 1.), (hi, 1.)]))
+        );
+    }
+}
+
+#[test]
+fn wide_integer_nodata_and_validity_precede_grouping() {
+    let band = BandData::U64 {
+        data: vec![u64::MAX, u64::MAX - 1, 0].into(),
+        nodata: Some(u64::MAX - 1),
+        valid: Some(vec![1, 1, 0].into()),
+    };
+    let opts = StatsOptions::default().with_histogram(HistogramSpec::Categorical {
+        categories: Some(vec![
+            StatScalar::F64(u64::MAX as f64),
+            StatScalar::U64(u64::MAX),
+        ]),
+    });
+    for stats in [
+        crate::dense_stats_typed(&band, &opts).unwrap(),
+        weighted_stats_typed(&band, &cov(3, 1, &[1.; 3]), ZonalWeights::Point, &opts).unwrap(),
+    ] {
+        assert_eq!(stats.count, 1.);
+        assert_eq!(
+            stats.histogram,
+            Some(Histogram::Categorical(vec![
+                (StatScalar::F64(u64::MAX as f64), 0.),
+                (StatScalar::U64(u64::MAX), 1.)
+            ]))
         );
     }
 }
