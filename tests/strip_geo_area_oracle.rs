@@ -5,10 +5,12 @@
 
 use std::f64::consts::{PI, TAU};
 
+const COV_EPS: f64 = 1e-12;
+
 use exactcover::{
-    COV_EPS, CellAreas, CellWeight, CoverageScratch, CrsMapping, GeomKind, GeomMeasure, Grid,
-    GridKind, PIXEL_SET_EPS, PolygonMask, StatsOptions, StreamingZonalAcc, Weighting, Window,
-    ZoneGeometry, wgs84, zonal_stats_band,
+    CellAreas, CellWeight, CoverageScratch, CrsMapping, GeomKind, GeomMeasure, Grid, GridKind,
+    PIXEL_SET_EPS, PolygonMask, StatsOptions, StreamingZonalAcc, Weighting, Window, ZoneGeometry,
+    wgs84, zonal_stats_band, zonal_stats_band_with,
 };
 
 fn assert_rel_close(label: &str, got: f64, expected: f64, rel_tol: f64) {
@@ -191,7 +193,7 @@ fn high_latitude_northern_half_70_to_80_cell_exact_area_not_naive_half() {
     // Naive `frac * cell_area` would give mean = 55.0; exact geographic weighting gives ~65.4!
     let band = [10.0_f64, 100.0];
     let opts = StatsOptions::default().with_weighting(Weighting::Area);
-    let ref_stats = zonal_stats_band(&grid, &mask, &band, &opts, None).unwrap();
+    let ref_stats = zonal_stats_band(&grid, &mask, &band, &opts).unwrap();
     let strip_stats = accumulate_strips_geo(&grid, &mask, &band, &[grid.window()]);
 
     assert!(
@@ -247,7 +249,7 @@ fn high_latitude_16_row_strips_in_order_and_shuffled_match_zonal_stats_band() {
         .collect();
 
     let opts = StatsOptions::default().with_weighting(Weighting::Area);
-    let ref_stats = zonal_stats_band(&grid, &mask, &band, &opts, None).unwrap();
+    let ref_stats = zonal_stats_band(&grid, &mask, &band, &opts).unwrap();
 
     let strips_in_order: Vec<Window> = (0..h)
         .step_by(16)
@@ -292,7 +294,7 @@ fn planar_mixed_and_custom_mapping_strip_areas_match_zonal_stats_band() {
 
     let band: Vec<f64> = (0..w * h).map(|i| 1.0 + (i as f64) * 0.25).collect();
     let opts = StatsOptions::default().with_weighting(Weighting::Area);
-    let ref_planar = zonal_stats_band(&planar_grid, &mask, &band, &opts, None).unwrap();
+    let ref_planar = zonal_stats_band(&planar_grid, &mask, &band, &opts).unwrap();
     let strips = [Window::new(0, 16, w, 16), Window::new(0, 0, w, 16)];
     let strip_planar = accumulate_strips_geo(&planar_grid, &mask, &band, &strips);
     assert_stats_parity("planar_shuffled", &strip_planar, &ref_planar, 1e-12);
@@ -356,7 +358,8 @@ fn planar_mixed_and_custom_mapping_strip_areas_match_zonal_stats_band() {
         lonlat_to_grid: &lonlat_to_merc,
         grid_to_lonlat: &merc_to_lonlat,
     };
-    let ref_merc = zonal_stats_band(&merc_grid, &merc_mask, &merc_band, &opts, Some(crs)).unwrap();
+    let ref_merc =
+        zonal_stats_band_with(&merc_grid, &merc_mask, &merc_band, &opts, Some(crs)).unwrap();
 
     let merc_proj = merc_mask.project_with(&merc_grid, lonlat_to_merc);
     let mut acc = StreamingZonalAcc::new(GeomKind::Polygon);

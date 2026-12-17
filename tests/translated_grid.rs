@@ -88,7 +88,7 @@ fn translated_streaming_zonal() {
         .unwrap();
     let sum = acc.finish(None).sum;
     assert!((sum - 1.0).abs() < 1e-12, "{sum}");
-    let stats = zonal_stats(&grid, &mask, &[&[3.0]], &StatsOptions::default(), None).unwrap();
+    let stats = zonal_stats(&grid, &mask, &[&[3.0]], &StatsOptions::default()).unwrap();
     assert!((stats[0].sum - 1.0).abs() < 1e-12);
 }
 

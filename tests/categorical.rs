@@ -1,7 +1,7 @@
 //! Requested categorical bins on dense bands and a full-pixel polygon (#129).
 use exactcover::{
     BandData, BandStats, Grid, GridKind, Histogram, HistogramSpec, PolygonMask, StatsOptions,
-    ZoneGeometry, dense_band_stats, zonal_band_stats,
+    ZoneGeometry, dense_stats_typed, zonal_stats_typed,
 };
 
 fn both(band: BandData<'_>, categories: Option<Vec<f64>>) -> [BandStats; 2] {
@@ -14,8 +14,8 @@ fn both(band: BandData<'_>, categories: Option<Vec<f64>>) -> [BandStats; 2] {
         [0., 1.],
     ]]))
     .unwrap();
-    let dense = dense_band_stats(&band, &opts).unwrap();
-    let polygon = zonal_band_stats(&grid, &mask, &[band], &opts, None)
+    let dense = dense_stats_typed(&band, &opts).unwrap();
+    let polygon = zonal_stats_typed(&grid, &mask, &[band], &opts)
         .unwrap()
         .pop()
         .unwrap();

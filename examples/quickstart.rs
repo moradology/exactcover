@@ -37,7 +37,7 @@ fn main() {
     let mask = PolygonMask::from_geometry(&zone).expect("valid planar polygon");
     let band: Vec<f32> = (0..16).map(|i| i as f32).collect();
     let stats =
-        zonal_stats_band(&grid, &mask, &band, &StatsOptions::default(), None).expect("zonal stats");
+        zonal_stats_band(&grid, &mask, &band, &StatsOptions::default()).expect("zonal stats");
     println!(
         "Zonal stats: count = {}, mean = {:?}, valid_percent = {:.1}%",
         stats.count, stats.mean, stats.valid_percent

@@ -129,35 +129,6 @@ fn sorted_ranges_match_bin_of() {
 }
 
 #[test]
-fn expression_types() {
-    let f32b = HistDtype::Float32;
-    assert_eq!(HistDtype::for_expression("b1*2", f32b), HistDtype::Float32);
-    assert_eq!(
-        HistDtype::for_expression("(b1-b2)/(b1+b2)", f32b),
-        HistDtype::Float32
-    );
-    assert_eq!(HistDtype::for_expression("b1/3", f32b), HistDtype::Float32);
-    assert_eq!(
-        HistDtype::for_expression("b1+0.5", f32b),
-        HistDtype::Float64
-    );
-    assert_eq!(HistDtype::for_expression("b1*.5", f32b), HistDtype::Float64);
-    assert_eq!(HistDtype::for_expression("b1*2.", f32b), HistDtype::Float64);
-    assert_eq!(
-        HistDtype::for_expression("b1*1e3", f32b),
-        HistDtype::Float64
-    );
-    assert_eq!(
-        HistDtype::for_expression("b12*b1e", f32b),
-        HistDtype::Float32
-    );
-    assert_eq!(
-        HistDtype::for_expression("b1*2", HistDtype::Float64),
-        HistDtype::Float64
-    );
-}
-
-#[test]
 fn dtype_inference() {
     assert_eq!(HistDtype::infer([1.0, 2.0, f32::NAN]), HistDtype::Float64);
     assert_eq!(HistDtype::infer([1.0, 2.5]), HistDtype::Float32);

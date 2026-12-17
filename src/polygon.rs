@@ -302,7 +302,7 @@ impl PolygonMask {
 
     /// Exact zonal statistics of one `band` (row-major, covering all of `grid`) inside this mask
     /// with default [`StatsOptions`](crate::StatsOptions) and no CRS mapping. Shorthand for
-    /// [`zonal_band_stats`](crate::zonal_band_stats).
+    /// [`zonal_stats_typed`](crate::zonal_stats_typed).
     ///
     /// ```
     /// use exactcover::{Grid, GridKind, PolygonMask, ZoneGeometry};
@@ -318,13 +318,8 @@ impl PolygonMask {
         grid: &crate::Grid,
         band: impl Into<crate::BandData<'a>>,
     ) -> Result<crate::BandStats> {
-        let mut r = crate::zonal_band_stats(
-            grid,
-            self,
-            &[band.into()],
-            &crate::StatsOptions::default(),
-            None,
-        )?;
+        let mut r =
+            crate::zonal_stats_typed(grid, self, &[band.into()], &crate::StatsOptions::default())?;
         Ok(r.remove(0))
     }
 

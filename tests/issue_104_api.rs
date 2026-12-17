@@ -4,7 +4,7 @@
 use exactcover::{
     Affine2D, BurnMode, Burner, Coverage, CrsMapping, Error, Grid, GridKind, Histogram,
     HistogramSpec, PolygonMask, StatsOptions, Weighting, ZoneFeature, ZoneGeometry, dense_stats,
-    zonal_stats_band,
+    zonal_stats_band, zonal_stats_band_with,
 };
 
 fn unit_grid(n: u32) -> Grid {
@@ -53,7 +53,7 @@ fn default_stats_options_are_minimal() {
     let grid = unit_grid(4);
     let mask = PolygonMask::from_geometry(&square(0.0, 0.0, 2.0)).unwrap();
     let band: Vec<f32> = (0..16).map(|i| i as f32).collect();
-    let zst = zonal_stats_band(&grid, &mask, &band, &d, None).unwrap();
+    let zst = zonal_stats_band(&grid, &mask, &band, &d).unwrap();
     assert!(zst.percentiles.is_empty());
     assert_eq!(zst.histogram, None);
     assert_eq!(zst.count.as_f64(), 4.0);
@@ -200,7 +200,7 @@ fn zonal_stats_reject_crs_mappings_that_drop_vertices() {
     };
     let inside = PolygonMask::from_geometry(&square(1.0, 1.0, 3.0)).unwrap();
     assert_eq!(
-        zonal_stats_band(&grid, &inside, &band, &opts, Some(crs))
+        zonal_stats_band_with(&grid, &inside, &band, &opts, Some(crs))
             .unwrap()
             .count
             .as_f64(),
@@ -213,17 +213,17 @@ fn zonal_stats_reject_crs_mappings_that_drop_vertices() {
         grid_to_lonlat: &to_lonlat,
     };
     // Unaffected zones still succeed through a partial mapping.
-    assert!(zonal_stats_band(&grid, &inside, &band, &opts, Some(crs)).is_ok());
+    assert!(zonal_stats_band_with(&grid, &inside, &band, &opts, Some(crs)).is_ok());
     // A zone with an unmappable vertex fails instead of reducing over a distorted polygon.
     let straddling = PolygonMask::from_geometry(&square(-1.0, 1.0, 3.0)).unwrap();
-    let err = zonal_stats_band(&grid, &straddling, &band, &opts, Some(crs)).unwrap_err();
+    let err = zonal_stats_band_with(&grid, &straddling, &band, &opts, Some(crs)).unwrap_err();
     assert!(
         matches!(&err, Error::InvalidGeometry(msg) if msg.contains("2 mask vertex")),
         "{err:?}"
     );
     // Without a mapping the same zone is simply clipped to the grid.
     assert_eq!(
-        zonal_stats_band(&grid, &straddling, &band, &opts, None)
+        zonal_stats_band(&grid, &straddling, &band, &opts)
             .unwrap()
             .count
             .as_f64(),

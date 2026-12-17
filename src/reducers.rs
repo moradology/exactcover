@@ -413,7 +413,7 @@ fn resolve_geom<'a>(weights: ZonalWeights<'a>, cov: &Coverage) -> Result<Geom<'a
     })
 }
 
-fn weighted_band_stats_inner(
+fn weighted_stats_typed_inner(
     data: &BandData<'_>,
     cov: &[f64],
     dims: (usize, usize),
@@ -426,10 +426,10 @@ fn weighted_band_stats_inner(
         width: dims.0,
         height: dims.1,
     };
-    weighted_band_stats_in_window(data, dims.0, win, cov, geom, opts)
+    weighted_stats_typed_in_window(data, dims.0, win, cov, geom, opts)
 }
 
-fn weighted_band_stats_in_window(
+fn weighted_stats_typed_in_window(
     data: &BandData<'_>,
     grid_width: usize,
     win: Window,
@@ -594,7 +594,7 @@ pub fn weighted_stats<T: Sample>(
 ///
 /// Fails when `data`, line lengths, or area windows do not match the coverage window, `data`'s
 /// layout is malformed, or the histogram request is invalid.
-pub fn weighted_band_stats(
+pub fn weighted_stats_typed(
     data: &BandData<'_>,
     cov: &Coverage,
     weights: ZonalWeights<'_>,
@@ -605,7 +605,7 @@ pub fn weighted_band_stats(
     let n = cov.as_slice().len();
     data.validate_exact_len("pixels", n)?;
     let geom = resolve_geom(weights, cov)?;
-    Ok(weighted_band_stats_inner(
+    Ok(weighted_stats_typed_inner(
         data,
         cov.as_slice(),
         (w.width, w.height),
@@ -1460,7 +1460,7 @@ impl CoverageTotals {
 /// Single-pass streaming zonal statistics over precomputed per-cell weights, e.g. one timestep
 /// of a datacube, without per-slice allocation or re-rasterization.
 ///
-/// Coverage above [`crate::COV_EPS`] contributes to totals, measures and weighted moments.
+/// Coverage above `1e-12` contributes to totals, measures and weighted moments.
 /// Extrema and pixel counts use only cells marked `in_pixel_set` unless none are valid,
 /// in which case [`BandStats::residual_pixel_set`] reports the fallback to all valid cells.
 /// As in batch statistics, a sliver can move the mean outside the pixel-set extrema.
@@ -1759,7 +1759,7 @@ fn zonal_reduce_with(
 /// let square = ZoneGeometry::Polygon(vec![vec![[0.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0]]]);
 /// let mask = PolygonMask::from_geometry(&square).unwrap();
 /// let band: Vec<f32> = (0..16).map(|i| i as f32).collect();
-/// let stats = zonal_stats_band(&grid, &mask, &band, &StatsOptions::default(), None).unwrap();
+/// let stats = zonal_stats_band(&grid, &mask, &band, &StatsOptions::default()).unwrap();
 /// assert_eq!(stats.count.as_f64(), 4.0);
 /// ```
 pub fn zonal_stats_band<T: Sample>(
@@ -1767,9 +1767,19 @@ pub fn zonal_stats_band<T: Sample>(
     mask: &PolygonMask,
     pixels: &[T],
     opts: &StatsOptions,
+) -> Result<BandStats> {
+    zonal_stats_band_with(grid, mask, pixels, opts, None)
+}
+
+/// Like [`zonal_stats_band`], optionally projecting the mask and measuring on WGS84 via [`CrsMapping`].
+pub fn zonal_stats_band_with<T: Sample>(
+    grid: &Grid,
+    mask: &PolygonMask,
+    pixels: &[T],
+    opts: &StatsOptions,
     crs: Option<CrsMapping<'_>>,
 ) -> Result<BandStats> {
-    let mut results = zonal_stats(grid, mask, &[pixels], opts, crs)?;
+    let mut results = zonal_stats_with(grid, mask, &[pixels], opts, crs)?;
     Ok(results.remove(0))
 }
 
@@ -1778,7 +1788,7 @@ pub fn zonal_stats_band<T: Sample>(
 ///
 /// Without a [`CrsMapping`] the mask is taken to be in the grid's coordinates: on a geographic
 /// grid, ground areas are exact WGS84 authalic cell areas and line lengths geodesic; on a planar
-/// grid, grid units are treated as metres of an equal-area plane. With a mapping, the mask is
+/// grid, grid units are treated as metres of an equal-area plane. With a mapping via [`zonal_stats_with`], the mask is
 /// projected through `lonlat_to_grid` (densifying curved edges) and areas and lengths are
 /// measured on the ellipsoid through `grid_to_lonlat`. A mapping that cannot place a mask vertex
 /// (returns `None` or a non-finite coordinate) fails with [`Error::InvalidGeometry`] rather than
@@ -1799,10 +1809,20 @@ pub fn zonal_stats_band<T: Sample>(
 /// let square = ZoneGeometry::Polygon(vec![vec![[0.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0]]]);
 /// let mask = PolygonMask::from_geometry(&square).unwrap();
 /// let band: Vec<f32> = (0..16).map(|i| i as f32).collect();
-/// let stats = zonal_stats(&grid, &mask, &[&band], &StatsOptions::default(), None).unwrap();
+/// let stats = zonal_stats(&grid, &mask, &[&band], &StatsOptions::default()).unwrap();
 /// assert_eq!(stats[0].count.as_f64(), 4.0);
 /// ```
 pub fn zonal_stats<T: Sample>(
+    grid: &Grid,
+    mask: &PolygonMask,
+    bands: &[&[T]],
+    opts: &StatsOptions,
+) -> Result<Vec<BandStats>> {
+    zonal_stats_with(grid, mask, bands, opts, None)
+}
+
+/// Like [`zonal_stats`], optionally projecting the mask and measuring on WGS84 via [`CrsMapping`].
+pub fn zonal_stats_with<T: Sample>(
     grid: &Grid,
     mask: &PolygonMask,
     bands: &[&[T]],
@@ -1840,17 +1860,27 @@ pub fn zonal_stats<T: Sample>(
 /// in a single call, computing polygon coverage and cell areas once across all bands.
 ///
 /// ```
-/// use exactcover::{BandData, Grid, GridKind, PolygonMask, StatsOptions, ZoneGeometry, zonal_band_stats};
+/// use exactcover::{BandData, Grid, GridKind, PolygonMask, StatsOptions, ZoneGeometry, zonal_stats_typed};
 /// let grid = Grid::from_bbox([0.0, 0.0, 4.0, 4.0], 4, 4, GridKind::Planar).unwrap();
 /// let square = ZoneGeometry::Polygon(vec![vec![[0.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0]]]);
 /// let mask = PolygonMask::from_geometry(&square).unwrap();
 /// let re = [3.0_f32; 16];
 /// let im = [4.0_f32; 16];
 /// let band = BandData::complex_f32_planar(&re[..], &im[..]);
-/// let stats = zonal_band_stats(&grid, &mask, &[band], &StatsOptions::default(), None).unwrap();
+/// let stats = zonal_stats_typed(&grid, &mask, &[band], &StatsOptions::default()).unwrap();
 /// assert_eq!(stats[0].mean, Some(5.0));
 /// ```
-pub fn zonal_band_stats(
+pub fn zonal_stats_typed(
+    grid: &Grid,
+    mask: &PolygonMask,
+    bands: &[BandData<'_>],
+    opts: &StatsOptions,
+) -> Result<Vec<BandStats>> {
+    zonal_stats_typed_with(grid, mask, bands, opts, None)
+}
+
+/// Like [`zonal_stats_typed`], optionally projecting the mask and measuring on WGS84 via [`CrsMapping`].
+pub fn zonal_stats_typed_with(
     grid: &Grid,
     mask: &PolygonMask,
     bands: &[BandData<'_>],
@@ -1870,7 +1900,7 @@ pub fn zonal_band_stats(
     zonal_reduce_with(grid, mask, crs, opts.max_cells, |cov, win, weights| {
         bands
             .iter()
-            .map(|band| weighted_band_stats_in_window(band, full.width, win, cov, weights, opts))
+            .map(|band| weighted_stats_typed_in_window(band, full.width, win, cov, weights, opts))
             .collect()
     })
 }

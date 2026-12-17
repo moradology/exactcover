@@ -8,6 +8,7 @@ use std::alloc::System;
 
 use exactcover::{
     CrsMapping, Grid, GridKind, PolygonMask, StatsOptions, ZoneGeometry, zonal_stats_band,
+    zonal_stats_band_with,
 };
 use stats_alloc::{INSTRUMENTED_SYSTEM, Region, StatsAlloc};
 
@@ -54,7 +55,7 @@ fn small_zone_on_8192_grid_allocates_only_its_footprint() {
     )
     .unwrap();
     let zone = square(6000.0, (n - 4004) as f64, 4.0);
-    let (stats, bytes) = bytes_during(|| zonal_stats_band(&planar, &zone, &band, &opts, None));
+    let (stats, bytes) = bytes_during(|| zonal_stats_band(&planar, &zone, &band, &opts));
     let stats = stats.unwrap();
     assert_eq!(stats.count.as_f64(), 16.0);
     assert_eq!(stats.mean, Some(2.0));
@@ -70,7 +71,7 @@ fn small_zone_on_8192_grid_allocates_only_its_footprint() {
     .unwrap();
     let (dx, dy) = (360.0 / n as f64, 180.0 / n as f64);
     let geo_zone = square(-180.0 + 6000.0 * dx, 90.0 - 4004.0 * dy, 4.0 * dx);
-    let (stats, bytes) = bytes_during(|| zonal_stats_band(&geo, &geo_zone, &band, &opts, None));
+    let (stats, bytes) = bytes_during(|| zonal_stats_band(&geo, &geo_zone, &band, &opts));
     let stats = stats.unwrap();
     assert!(stats.count.as_f64() > 0.0);
     assert!(
@@ -85,7 +86,8 @@ fn small_zone_on_8192_grid_allocates_only_its_footprint() {
         lonlat_to_grid: &to_grid,
         grid_to_lonlat: &to_lonlat,
     };
-    let (stats, bytes) = bytes_during(|| zonal_stats_band(&planar, &zone, &band, &opts, Some(crs)));
+    let (stats, bytes) =
+        bytes_during(|| zonal_stats_band_with(&planar, &zone, &band, &opts, Some(crs)));
     let stats = stats.unwrap();
     assert_eq!(stats.count.as_f64(), 16.0);
     assert!(
@@ -95,7 +97,7 @@ fn small_zone_on_8192_grid_allocates_only_its_footprint() {
 
     // A zone that misses the grid allocates (almost) nothing.
     let outside = square(-500.0, -500.0, 10.0);
-    let (stats, bytes) = bytes_during(|| zonal_stats_band(&planar, &outside, &band, &opts, None));
+    let (stats, bytes) = bytes_during(|| zonal_stats_band(&planar, &outside, &band, &opts));
     let stats = stats.unwrap();
     assert_eq!(stats.count.as_f64(), 0.0);
     assert!(bytes < 64 * 1024, "disjoint: allocated {bytes} bytes");

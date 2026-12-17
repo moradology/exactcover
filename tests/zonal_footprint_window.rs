@@ -4,7 +4,7 @@
 use exactcover::{
     AreaWeights, BandData, BandStats, CellAreas, Coverage, Error, GeomMeasure, Grid, GridKind,
     Histogram, HistogramSpec, PolygonMask, StatScalar, StatsOptions, Weighting, ZonalWeights,
-    ZoneGeometry, weighted_stats, zonal_band_stats, zonal_stats, zonal_stats_band,
+    ZoneGeometry, weighted_stats, zonal_stats, zonal_stats_band, zonal_stats_typed,
 };
 
 /// Axis-aligned rectangle in pixel coordinates (row 0 at the top), as a planar zone for a grid of
@@ -77,7 +77,7 @@ fn footprint_window_matches_full_grid_reference() {
         ),
     ];
     for (name, rects) in cases {
-        let stats = zonal_stats_band(&grid, &mask(&rects, h), &band, &opts, None).unwrap();
+        let stats = zonal_stats_band(&grid, &mask(&rects, h), &band, &opts).unwrap();
         let (s, a) = reference(w, h, &rects);
         assert!(
             (stats.sum - s).abs() <= 1e-9 * s.abs().max(1.0),
@@ -91,15 +91,9 @@ fn footprint_window_matches_full_grid_reference() {
             s / a
         );
         // The typed-band entry point agrees exactly with the generic one.
-        let typed = zonal_band_stats(
-            &grid,
-            &mask(&rects, h),
-            &[BandData::from(&band[..])],
-            &opts,
-            None,
-        );
+        let typed = zonal_stats_typed(&grid, &mask(&rects, h), &[BandData::from(&band[..])], &opts);
         assert_eq!(typed.unwrap()[0].sum, stats.sum, "{name}: typed sum");
-        let multi = zonal_stats(&grid, &mask(&rects, h), &[&band, &band], &opts, None).unwrap();
+        let multi = zonal_stats(&grid, &mask(&rects, h), &[&band, &band], &opts).unwrap();
         assert_eq!(multi[0].sum, stats.sum, "{name}: multi-band sum");
     }
 }
@@ -109,7 +103,7 @@ fn mask_outside_grid_yields_empty_stats() {
     let grid = Grid::from_bbox([0.0, 0.0, 8.0, 8.0], 8, 8, GridKind::Planar).unwrap();
     let band = vec![1.0_f32; 64];
     let m = mask(&[[20.0, 20.0, 30.0, 30.0]], 8);
-    let stats = zonal_stats_band(&grid, &m, &band, &StatsOptions::default(), None).unwrap();
+    let stats = zonal_stats_band(&grid, &m, &band, &StatsOptions::default()).unwrap();
     assert_eq!(stats.count.as_f64(), 0.0);
     assert_eq!(stats.mean, None);
 }
@@ -134,7 +128,7 @@ fn small_polygon_on_huge_grid_succeeds() {
     }
     let m = mask(&[[6000.0, 4000.0, 6004.0, 4004.0]], n);
     let start = std::time::Instant::now();
-    let stats = zonal_stats_band(&grid, &m, &band, &StatsOptions::default(), None).unwrap();
+    let stats = zonal_stats_band(&grid, &m, &band, &StatsOptions::default()).unwrap();
     assert!(start.elapsed().as_secs() < 5, "took {:?}", start.elapsed());
     assert_eq!(stats.count.as_f64(), 16.0);
     assert_eq!(stats.mean, Some(2.0));
@@ -388,11 +382,10 @@ fn windowed_zonal_matches_full_grid_oracle() {
                 let opts = base.clone().with_weighting(weighting);
                 let name = format!("{gname}/{cname}/{weighting:?}/{hist}");
                 let want = full_grid_reference(grid, &mask, &band, &opts);
-                let got = zonal_stats_band(grid, &mask, &band, &opts, None).unwrap();
+                let got = zonal_stats_band(grid, &mask, &band, &opts).unwrap();
                 assert_stats_match(&name, &got, &want);
                 let typed =
-                    zonal_band_stats(grid, &mask, &[BandData::from(&band[..])], &opts, None)
-                        .unwrap();
+                    zonal_stats_typed(grid, &mask, &[BandData::from(&band[..])], &opts).unwrap();
                 assert_stats_match(&format!("{name}/typed"), &typed[0], &want);
                 if cname == "disjoint" {
                     assert_eq!(got.count.as_f64(), 0.0, "{name}");
@@ -419,10 +412,9 @@ fn footprint_window_respects_max_cells() {
     // A 4x4-pixel zone: its footprint fits a 16-cell cap but not a 15-cell one.
     let m = mask(&[[10.0, 20.0, 14.0, 24.0]], n);
     let opts = StatsOptions::default().with_max_cells(16);
-    let stats = zonal_stats_band(&grid, &m, &band, &opts, None).unwrap();
+    let stats = zonal_stats_band(&grid, &m, &band, &opts).unwrap();
     assert_eq!(stats.count.as_f64(), 16.0);
-    let err =
-        zonal_stats_band(&grid, &m, &band, &opts.clone().with_max_cells(15), None).unwrap_err();
+    let err = zonal_stats_band(&grid, &m, &band, &opts.clone().with_max_cells(15)).unwrap_err();
     assert!(
         matches!(
             err,
@@ -436,7 +428,7 @@ fn footprint_window_respects_max_cells() {
     );
     // The cap bounds the footprint, not the grid: a zone that misses the grid needs no cells.
     let outside = mask(&[[100.0, 100.0, 120.0, 120.0]], n);
-    let stats = zonal_stats_band(&grid, &outside, &band, &opts.with_max_cells(0), None).unwrap();
+    let stats = zonal_stats_band(&grid, &outside, &band, &opts.with_max_cells(0)).unwrap();
     assert_eq!(stats.count.as_f64(), 0.0);
 }
 
@@ -460,7 +452,7 @@ fn small_polygon_on_8192_grid_uses_footprint_not_grid() {
     let m = mask(&[[8190.0, 8100.0, 8192.0, 8103.0]], n);
     // A 6-cell cap proves only the footprint is rasterized (the grid has 2^26 cells).
     let opts = StatsOptions::default().with_max_cells(6);
-    let stats = zonal_stats_band(&grid, &m, &band, &opts, None).unwrap();
+    let stats = zonal_stats_band(&grid, &m, &band, &opts).unwrap();
     let want: f64 = (8100..8103)
         .flat_map(|r| (8190..8192).map(move |c| (r + c) as f64))
         .sum();
@@ -470,7 +462,7 @@ fn small_polygon_on_8192_grid_uses_footprint_not_grid() {
     assert_eq!(scalar(stats.max), Some(16293.0));
     // The whole-grid zone, by contrast, exceeds the cap without allocating anything.
     let whole = mask(&[[0.0, 0.0, n as f64, n as f64]], n);
-    let err = zonal_stats_band(&grid, &whole, &band, &opts, None).unwrap_err();
+    let err = zonal_stats_band(&grid, &whole, &band, &opts).unwrap_err();
     assert!(matches!(err, Error::WindowTooLarge { .. }), "{err:?}");
 }
 
@@ -498,22 +490,21 @@ fn line_footprint_respects_max_cells() {
     let m = PolygonMask::from_geometry(&line).unwrap();
     let probe = StatsOptions::default().with_max_cells(1);
     let Error::WindowTooLarge { width, height, .. } =
-        zonal_stats_band(&grid, &m, &band, &probe, None).unwrap_err()
+        zonal_stats_band(&grid, &m, &band, &probe).unwrap_err()
     else {
         panic!("expected WindowTooLarge");
     };
     let cells = width * height;
     assert!(cells < 16, "footprint {width}x{height} should stay local");
     let opts = StatsOptions::default().with_max_cells(cells);
-    let stats = zonal_stats_band(&grid, &m, &band, &opts, None).unwrap();
+    let stats = zonal_stats_band(&grid, &m, &band, &opts).unwrap();
     assert_eq!(stats.mean, Some(2.0));
     assert!(
         matches!(stats.measure, GeomMeasure::Line { length_m } if close(length_m, 4.0, 1e-12)),
         "{:?}",
         stats.measure
     );
-    let err =
-        zonal_stats_band(&grid, &m, &band, &opts.with_max_cells(cells - 1), None).unwrap_err();
+    let err = zonal_stats_band(&grid, &m, &band, &opts.with_max_cells(cells - 1)).unwrap_err();
     assert!(matches!(err, Error::WindowTooLarge { .. }), "{err:?}");
 }
 
@@ -530,10 +521,10 @@ fn line_footprint_honours_raised_max_cells() {
         vec![[(w - 1) as f64, 0.5], [w as f64, 0.5]],
     ]);
     let m = PolygonMask::from_geometry(&line).unwrap();
-    let err = zonal_stats_band(&grid, &m, &band, &StatsOptions::default(), None).unwrap_err();
+    let err = zonal_stats_band(&grid, &m, &band, &StatsOptions::default()).unwrap_err();
     assert!(matches!(err, Error::WindowTooLarge { .. }), "{err:?}");
     let opts = StatsOptions::default().with_max_cells(w);
-    let stats = zonal_stats_band(&grid, &m, &band, &opts, None).unwrap();
+    let stats = zonal_stats_band(&grid, &m, &band, &opts).unwrap();
     assert!(
         matches!(stats.measure, GeomMeasure::Line { length_m } if close(length_m, 2.0, 1e-9)),
         "{:?}",
@@ -554,7 +545,7 @@ fn disjoint_points_need_no_cells() {
         ZoneGeometry::MultiPoint(vec![[-5.0, -5.0], [n as f64 + 5.0, n as f64 + 5.0]]),
     ] {
         let m = PolygonMask::from_geometry(&geom).unwrap();
-        let stats = zonal_stats_band(&grid, &m, &band, &opts, None).unwrap();
+        let stats = zonal_stats_band(&grid, &m, &band, &opts).unwrap();
         assert_eq!(stats.count.as_f64(), 0.0, "{geom:?}");
         assert_eq!(stats.mean, None, "{geom:?}");
     }
@@ -569,7 +560,7 @@ fn multipoint_with_disjoint_member_uses_inside_footprint() {
     let geom = ZoneGeometry::MultiPoint(vec![[3.5, 3.5], [n as f64 + 50.0, n as f64 + 50.0]]);
     let m = PolygonMask::from_geometry(&geom).unwrap();
     let opts = StatsOptions::default().with_max_cells(9);
-    let stats = zonal_stats_band(&grid, &m, &band, &opts, None).unwrap();
+    let stats = zonal_stats_band(&grid, &m, &band, &opts).unwrap();
     assert_eq!(stats.count.as_f64(), 1.0);
     assert_eq!(stats.mean, Some((60 * n + 3) as f64));
 }

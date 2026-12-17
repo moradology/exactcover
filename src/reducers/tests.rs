@@ -76,7 +76,7 @@ fn categorical_sliver_fractions_match_exactextract() {
     let mask = PolygonMask::from_geometry(&zone).unwrap();
     let opts =
         StatsOptions::default().with_histogram(HistogramSpec::Categorical { categories: None });
-    let stats = zonal_stats_band(&grid, &mask, &[1_f64, 3.], &opts, None).unwrap();
+    let stats = zonal_stats_band(&grid, &mask, &[1_f64, 3.], &opts).unwrap();
     let count = stats.count.as_f64();
     assert_eq!(count, 3. * small);
     assert_eq!(
@@ -118,11 +118,11 @@ fn categorical_slivers_before_a_full_cell_retain_coverage_and_area() {
     for weighting in [Weighting::Coverage, Weighting::Area] {
         let weights = poly_weights(&areas, None);
         let opts = StatsOptions::default().with_weighting(weighting);
-        let plain = weighted_band_stats(&band, &coverage, weights, &opts).unwrap();
+        let plain = weighted_stats_typed(&band, &coverage, weights, &opts).unwrap();
         let opts = opts.with_histogram(HistogramSpec::Categorical {
             categories: Some(vec![3., 1.]),
         });
-        let stats = weighted_band_stats(&band, &coverage, weights, &opts).unwrap();
+        let stats = weighted_stats_typed(&band, &coverage, weights, &opts).unwrap();
         assert_eq!(
             stats.histogram,
             Some(Histogram::Categorical(vec![(3., small), (1., 1. + small)]))
@@ -152,12 +152,12 @@ fn overlapping_geometry_collection_is_fully_valid_over_valid_data() {
     ]);
     let pm = PolygonMask::from_geometry(&gc).unwrap();
     let grid = Grid::from_bbox([0.0, 0.0, 10.0, 10.0], 10, 10, GridKind::Geographic).unwrap();
-    let out = zonal_stats(&grid, &pm, &[&data], &StatsOptions::default(), None).unwrap();
+    let out = zonal_stats(&grid, &pm, &[&data], &StatsOptions::default()).unwrap();
     let b1 = &out[0];
     assert!((b1.count.as_f64() - 46.0).abs() < 1e-6, "{b1:?}");
     assert_eq!(b1.valid_percent, 100.0, "{b1:?}");
     assert_eq!(b1.masked_pixels.as_f64(), 0.0, "{b1:?}");
-    let single = zonal_stats_band(&grid, &pm, &data, &StatsOptions::default(), None).unwrap();
+    let single = zonal_stats_band(&grid, &pm, &data, &StatsOptions::default()).unwrap();
     assert_eq!(single, out[0]);
 }
 
@@ -796,7 +796,7 @@ fn line_plus_disjoint_point_geometry_collection_gives_point_zero_length_weight()
         .with_weighting(Weighting::Area)
         .with_percentiles([0.0, 50.0, 100.0]);
     let grid = Grid::from_bbox([0.0, 0.0, 4.0, 1.0], 4, 1, GridKind::Geographic).unwrap();
-    let out = zonal_stats(&grid, &pm, &[&pixels], &opts, None).unwrap();
+    let out = zonal_stats(&grid, &pm, &[&pixels], &opts).unwrap();
     let b1 = stats_json(&out[0]);
     assert!(
         (b1["mean"].as_f64().unwrap() - 10.0).abs() < 1e-9,
@@ -886,7 +886,7 @@ fn weighted_stats_rejects_mismatched_inputs() {
     let mask =
         PolygonMask::from_geometry(&ZoneGeometry::Polygon(vec![rect(0.0, 0.0, 2.0, 2.0)])).unwrap();
     assert!(matches!(
-        zonal_stats(&grid, &mask, &[&[1.0_f32; 15]], &opts, None),
+        zonal_stats(&grid, &mask, &[&[1.0_f32; 15]], &opts),
         Err(Error::LengthMismatch {
             what: "band",
             expected: 16,
@@ -902,7 +902,7 @@ fn exact_grid_line_stats_propagates_geodesic_measurement_error() {
     let pm = PolygonMask::from_geometry(&line).unwrap();
     let data = vec![10.0_f32; 4];
     let grid = Grid::from_bbox([0.0, 0.0, 2.0, 1e305], 2, 2, GridKind::Geographic).unwrap();
-    let err = zonal_stats(&grid, &pm, &[&data], &StatsOptions::default(), None).unwrap_err();
+    let err = zonal_stats(&grid, &pm, &[&data], &StatsOptions::default()).unwrap_err();
     assert!(
         matches!(err, Error::InvalidGeometry(_)),
         "expected InvalidGeometry error, got {err:?}"
@@ -1049,7 +1049,7 @@ fn zonal_stats_restricts_work_to_projected_window_and_short_circuits_off_grid() 
     };
 
     let opts = StatsOptions::default();
-    let stats_f32 = zonal_stats_band(&grid, &mask, &band_f32, &opts, Some(crs)).unwrap();
+    let stats_f32 = zonal_stats_band_with(&grid, &mask, &band_f32, &opts, Some(crs)).unwrap();
     let poly_calls = calls.get();
     // 4x4 window has (4+1)*(4+1) = 25 lattice nodes (plus any fractional boundary points);
     // full-grid evaluation would call grid_to_lonlat > 1,000,000 times.
@@ -1082,11 +1082,11 @@ fn zonal_stats_restricts_work_to_projected_window_and_short_circuits_off_grid() 
         weighting: Weighting::Coverage,
         ..StatsOptions::default()
     };
-    let stats_cov = zonal_stats_band(&grid, &mask, &band_f32, &cov_opts, Some(crs)).unwrap();
+    let stats_cov = zonal_stats_band_with(&grid, &mask, &band_f32, &cov_opts, Some(crs)).unwrap();
     assert!((stats_cov.mean.unwrap() - expected_sum / 16.0).abs() < 1e-6);
 
     // Typed BandData path must agree exactly on the sub-window.
-    let stats_u8 = zonal_band_stats(
+    let stats_u8 = zonal_stats_typed_with(
         &grid,
         &mask,
         &[BandData::U8 {
@@ -1109,7 +1109,7 @@ fn zonal_stats_restricts_work_to_projected_window_and_short_circuits_off_grid() 
     ]]);
     let off_mask = PolygonMask::from_geometry(&off_grid).unwrap();
     calls.set(0);
-    let off_stats = zonal_stats_band(&grid, &off_mask, &band_f32, &opts, Some(crs)).unwrap();
+    let off_stats = zonal_stats_band_with(&grid, &off_mask, &band_f32, &opts, Some(crs)).unwrap();
     assert_eq!(calls.get(), 0, "off-grid mask must not call grid_to_lonlat");
     assert!(off_stats.mean.is_none());
     assert_eq!(off_stats.count.as_f64(), 0.0);
@@ -1125,19 +1125,19 @@ fn zonal_stats_preserves_points_on_right_and_bottom_grid_boundaries() {
 
     // Right edge: x = 10.0, y = 5.5 -> col = 9 (clamped from 10), row = 4 -> value 49.
     let right_mask = PolygonMask::from_geometry(&ZoneGeometry::Point([10.0, 5.5])).unwrap();
-    let right_stats = zonal_stats_band(&grid, &right_mask, &band, &opts, None).unwrap();
+    let right_stats = zonal_stats_band(&grid, &right_mask, &band, &opts).unwrap();
     assert_eq!(right_stats.count.as_f64(), 1.0);
     assert_eq!(right_stats.mean, Some(49.0));
 
     // Bottom edge: x = 5.5, y = 0.0 -> col = 5, row = 9 (clamped from 10) -> value 95.
     let bottom_mask = PolygonMask::from_geometry(&ZoneGeometry::Point([5.5, 0.0])).unwrap();
-    let bottom_stats = zonal_stats_band(&grid, &bottom_mask, &band, &opts, None).unwrap();
+    let bottom_stats = zonal_stats_band(&grid, &bottom_mask, &band, &opts).unwrap();
     assert_eq!(bottom_stats.count.as_f64(), 1.0);
     assert_eq!(bottom_stats.mean, Some(95.0));
 
     // Bottom-right corner: x = 10.0, y = 0.0 -> col = 9, row = 9 -> value 99.
     let corner_mask = PolygonMask::from_geometry(&ZoneGeometry::Point([10.0, 0.0])).unwrap();
-    let corner_stats = zonal_stats_band(&grid, &corner_mask, &band, &opts, None).unwrap();
+    let corner_stats = zonal_stats_band(&grid, &corner_mask, &band, &opts).unwrap();
     assert_eq!(corner_stats.count.as_f64(), 1.0);
     assert_eq!(corner_stats.mean, Some(99.0));
 
@@ -1148,7 +1148,7 @@ fn zonal_stats_preserves_points_on_right_and_bottom_grid_boundaries() {
         [10.0, 0.0], // col=9, row=9 -> 99
     ]))
     .unwrap();
-    let multi_stats = zonal_stats_band(&grid, &multi_mask, &band, &opts, None).unwrap();
+    let multi_stats = zonal_stats_band(&grid, &multi_mask, &band, &opts).unwrap();
     assert_eq!(multi_stats.count.as_f64(), 3.0);
     assert!((multi_stats.sum - (11.0 + 49.0 + 99.0)).abs() < 1e-6);
 }
@@ -1226,11 +1226,11 @@ fn zonal_weights_line_validates_finite_non_negative_lengths() {
 
         let band = BandData::F64(std::borrow::Cow::Borrowed(&pixels));
         let err_band =
-            weighted_band_stats(&band, &c, ZonalWeights::Line { length_m: &lengths }, &opts)
+            weighted_stats_typed(&band, &c, ZonalWeights::Line { length_m: &lengths }, &opts)
                 .unwrap_err();
         assert!(
             matches!(err_band, Error::InvalidMeasure { what: "length", .. }),
-            "weighted_band_stats must reject length {bad:?} with InvalidMeasure, got {err_band:?}"
+            "weighted_stats_typed must reject length {bad:?} with InvalidMeasure, got {err_band:?}"
         );
     }
 
@@ -1321,7 +1321,7 @@ fn weighted_stats_fractional_coverage_and_extreme_weights_preserve_median_and_p5
     ]]])
     .unwrap();
     let band6 = [0.0_f64, 1.0, 0.0, 1.0, 0.0, 1.0];
-    let st6 = &zonal_stats(&grid6, &mask6, &[&band6[..]], &opts, None).unwrap()[0];
+    let st6 = &zonal_stats(&grid6, &mask6, &[&band6[..]], &opts).unwrap()[0];
     assert_eq!(st6.median, Some(StatScalar::F64(0.5)));
     assert_eq!(st6.percentiles[0].1, Some(StatScalar::F64(0.5)));
 

@@ -603,7 +603,13 @@ fn rasterize_all_touched_empty_oob_hole_and_bitset_parity() {
         empty.rasterize_all_touched(&grid(4, 4)).unwrap(),
         vec![false; 16]
     );
-    assert_eq!(empty.rasterize_all_touched_bits(&grid(4, 4)).unwrap().1, 0);
+    assert_eq!(
+        empty
+            .rasterize_all_touched_bits(&grid(4, 4))
+            .unwrap()
+            .covered,
+        0
+    );
     assert!(Grid::from_bbox(bbox, 0, 4, GridKind::Geographic).is_err());
     assert!(Grid::from_bbox(bbox, 4, 0, GridKind::Geographic).is_err());
 
@@ -615,7 +621,12 @@ fn rasterize_all_touched_empty_oob_hole_and_bitset_parity() {
             .iter()
             .all(|&b| !b)
     );
-    assert_eq!(oob.rasterize_all_touched_bits(&grid(10, 10)).unwrap().1, 0);
+    assert_eq!(
+        oob.rasterize_all_touched_bits(&grid(10, 10))
+            .unwrap()
+            .covered,
+        0
+    );
 
     // 3. Multi-ring polygon with hole: hole center is false, bitset matches bool mask bit-for-bit
     let donut = mask(&ZoneGeometry::Polygon(vec![
@@ -623,7 +634,10 @@ fn rasterize_all_touched_empty_oob_hole_and_bitset_parity() {
         vec![[3.0, 3.0], [7.0, 3.0], [7.0, 7.0], [3.0, 7.0], [3.0, 3.0]],
     ]));
     let bools = donut.rasterize_all_touched(&grid(10, 10)).unwrap();
-    let (bits, covered) = donut.rasterize_all_touched_bits(&grid(10, 10)).unwrap();
+    let BitMask {
+        words: bits,
+        covered,
+    } = donut.rasterize_all_touched_bits(&grid(10, 10)).unwrap();
     // Center pixel (5, 5) is strictly inside the hole [3..7]x[3..7]
     assert!(!bools[5 * 10 + 5]);
     // Outer ring pixel (2, 2) is inside the donut
@@ -696,7 +710,10 @@ fn rasterize_all_touched_densifies_curved_crs_lines() {
     let grid = Grid::from_bbox([min_x, min_y, max_x, max_y], 128, 128, GridKind::Planar).unwrap();
     let arc = mask(&ZoneGeometry::LineString(vec![[-30.0, 70.0], [30.0, 70.0]]));
     let arc_mask = arc.rasterize_all_touched_with(&grid, polar).unwrap();
-    let (arc_bits, arc_count) = arc.rasterize_all_touched_bits_with(&grid, polar).unwrap();
+    let BitMask {
+        words: arc_bits,
+        covered: arc_count,
+    } = arc.rasterize_all_touched_bits_with(&grid, polar).unwrap();
     assert_eq!(arc_count, arc_mask.iter().filter(|&&b| b).count());
     for (i, &b) in arc_mask.iter().enumerate() {
         assert_eq!((arc_bits[i / 32] & (1u32 << (i % 32))) != 0, b);
@@ -1673,7 +1690,6 @@ fn sliver_polygons_are_not_dropped_by_unconditional_snapping() {
         &mask,
         &[&band[..]],
         &crate::StatsOptions::default(),
-        None,
     )
     .unwrap()[0];
     assert_eq!(st_planar.mean, Some(7.0));
@@ -1686,7 +1702,6 @@ fn sliver_polygons_are_not_dropped_by_unconditional_snapping() {
         &mask,
         &[&band[..]],
         &crate::StatsOptions::default(),
-        None,
     )
     .unwrap()[0];
     assert_eq!(st_geo.mean, Some(7.0));
