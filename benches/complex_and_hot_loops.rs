@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use exactcover::{
     AreaWeights, BandData, BandStatsAcc, CellAreas, Coverage, Grid, GridKind, PolygonMask,
     SampleType, StatsOptions, TileRegion, ValueTransform, ZonalWeights, ZoneGeometry, dense_stats,
-    weighted_band_stats, weighted_stats,
+    weighted_stats, weighted_stats_typed,
 };
 
 fn bench<R>(name: &str, iters: usize, mut f: impl FnMut() -> R) -> Duration {
@@ -91,19 +91,19 @@ fn main() {
         },
     );
     let b_zc_p32 = bench(
-        "zero-copy: weighted_band_stats (ComplexF32Planar)",
+        "zero-copy: weighted_stats_typed (ComplexF32Planar)",
         10,
         || {
             let band = BandData::complex_f32_planar(&re32[..], &im32[..]);
-            weighted_band_stats(&band, &cov_1pct, weights_1pct, &opts).unwrap()
+            weighted_stats_typed(&band, &cov_1pct, weights_1pct, &opts).unwrap()
         },
     );
     let b_zc_i32 = bench(
-        "zero-copy: weighted_band_stats (ComplexF32Interl.)",
+        "zero-copy: weighted_stats_typed (ComplexF32Interl.)",
         10,
         || {
             let band = BandData::complex_f32_interleaved(&inter32[..]);
-            weighted_band_stats(&band, &cov_1pct, weights_1pct, &opts).unwrap()
+            weighted_stats_typed(&band, &cov_1pct, weights_1pct, &opts).unwrap()
         },
     );
     println!(
@@ -131,19 +131,19 @@ fn main() {
         },
     );
     let b_zc_p64 = bench(
-        "zero-copy: weighted_band_stats (ComplexF64Planar)",
+        "zero-copy: weighted_stats_typed (ComplexF64Planar)",
         10,
         || {
             let band = BandData::complex_f64_planar(&re64[..], &im64[..]);
-            weighted_band_stats(&band, &cov_1pct, weights_1pct, &opts).unwrap()
+            weighted_stats_typed(&band, &cov_1pct, weights_1pct, &opts).unwrap()
         },
     );
     let b_zc_i64 = bench(
-        "zero-copy: weighted_band_stats (ComplexF64Interl.)",
+        "zero-copy: weighted_stats_typed (ComplexF64Interl.)",
         10,
         || {
             let band = BandData::complex_f64_interleaved(&inter64[..]);
-            weighted_band_stats(&band, &cov_1pct, weights_1pct, &opts).unwrap()
+            weighted_stats_typed(&band, &cov_1pct, weights_1pct, &opts).unwrap()
         },
     );
     println!(

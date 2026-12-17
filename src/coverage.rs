@@ -142,7 +142,7 @@ pub(crate) fn ldexp_f64(mut x: f64, exp: i32) -> f64 {
 }
 
 /// Minimum per-pixel weight for weighted sums (`count`, `sum`, `area`, `mean`) and category totals.
-pub const COV_EPS: f64 = 1e-12;
+pub(crate) const COV_EPS: f64 = 1e-12;
 
 /// Minimum per-pixel weight for pixel-set statistics (`valid_pixels`, `masked_pixels`,
 /// `valid_percent`, `min`, `max`, `unique`, `majority`, `minority`) so
@@ -3194,7 +3194,9 @@ impl Coverage {
         Self::rasterize_with_limit(polygons, lines, points, window, Self::DEFAULT_MAX_CELLS)
     }
 
-    /// Convenience wrapper around [`Self::rasterize`] for a single polygon (`[outer_ring, hole1, ...]`).
+    /// Rasterize a single polygon (`[outer_ring, hole1, ...]`) from arrays, slices or vectors.
+    /// This copies the rings for normalization. For an existing [`Polygon`], use
+    /// [`Self::rasterize`] to borrow simple rings directly.
     ///
     /// ```
     /// use exactcover::{Coverage, Window};
@@ -3203,9 +3205,10 @@ impl Coverage {
     /// assert_eq!(cov.at(0, 1), 0.5);
     /// assert_eq!(cov.sum(), 4.0);
     /// ```
-    pub fn rasterize_polygon(rings: &[Ring], window: Window) -> Result<Self> {
+    pub fn rasterize_polygon(rings: &[impl AsRef<[[f64; 2]]>], window: Window) -> Result<Self> {
+        let rings: Vec<Ring> = rings.iter().map(|ring| ring.as_ref().to_vec()).collect();
         Self::rasterize_normalized(
-            &[crate::even_odd::polygon(rings)],
+            &[crate::even_odd::owned(rings)],
             &[],
             &[],
             window,
@@ -4263,7 +4266,16 @@ pub(crate) fn collect_shifted_polygon_rings(
     }
 }
 
-fn pack_bool_mask_to_u32(bools: &[bool]) -> (Vec<u32>, usize) {
+/// Row-major all-touched mask packed into 32-bit words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BitMask {
+    /// Pixel `i` occupies bit `i % 32` of word `i / 32`.
+    pub words: Vec<u32>,
+    /// Number of set pixels.
+    pub covered: usize,
+}
+
+fn pack_bool_mask_to_u32(bools: &[bool]) -> BitMask {
     let n = bools.len();
     let n_words = n.div_ceil(32);
     let mut words = vec![0u32; n_words];
@@ -4305,7 +4317,7 @@ fn pack_bool_mask_to_u32(bools: &[bool]) -> (Vec<u32>, usize) {
     };
     #[cfg(not(all(feature = "parallel", not(target_arch = "wasm32"))))]
     let covered = pack_chunk(0, &mut words);
-    (words, covered)
+    BitMask { words, covered }
 }
 
 impl PolygonMask {
@@ -4525,7 +4537,7 @@ impl PolygonMask {
 
     /// [`Self::rasterize_all_touched`] packed into a 1-bit-per-pixel `Vec<u32>` (bit `i % 32` of
     /// word `i / 32` is row-major pixel `i`), with the number of touched pixels.
-    pub fn rasterize_all_touched_bits(&self, grid: &Grid) -> Result<(Vec<u32>, usize)> {
+    pub fn rasterize_all_touched_bits(&self, grid: &Grid) -> Result<BitMask> {
         let bools = self.rasterize_all_touched(grid)?;
         Ok(pack_bool_mask_to_u32(&bools))
     }
@@ -4536,7 +4548,7 @@ impl PolygonMask {
         &self,
         grid: &Grid,
         to_grid: impl Fn(f64, f64) -> Option<(f64, f64)>,
-    ) -> Result<(Vec<u32>, usize)> {
+    ) -> Result<BitMask> {
         let bools = self.rasterize_all_touched_with(grid, to_grid)?;
         Ok(pack_bool_mask_to_u32(&bools))
     }

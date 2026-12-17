@@ -4,27 +4,27 @@
 //! Web Mercator `y` rather than latitude) have been covered by successive polygonal footprints,
 //! allowing callers to stop scanning once every sample is covered.
 
-use crate::polygon::Polygon;
+use exactcover::Polygon;
 
 /// The sample points of a request: `cols` by `rows` over the bounding box of its geometry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct SampleGrid {
+pub(super) struct SampleGrid {
     /// Number of sample columns.
-    pub cols: u32,
+    pub(super) cols: u32,
     /// Number of sample rows.
-    pub rows: u32,
+    pub(super) rows: u32,
     /// Rows are evenly spaced in Web Mercator `y`, as a map tile's are, not in latitude.
-    pub mercator_rows: bool,
+    pub(super) mercator_rows: bool,
 }
 
 impl SampleGrid {
     /// The largest side a grid may have.
-    pub const MAX_SIDE: u32 = 4096;
+    pub(super) const MAX_SIDE: u32 = 4096;
 
     /// The grid for a picture of `width` by `height` pixels: five samples a side per pixel
     /// where that fits, else three, else one. An odd count puts a sample on each pixel
     /// centre. `None` for a picture too large to sample once per pixel.
-    pub fn for_image(width: u32, height: u32, mercator_rows: bool) -> Option<Self> {
+    pub(super) fn for_image(width: u32, height: u32, mercator_rows: bool) -> Option<Self> {
         let side = width.max(height);
         if width == 0 || height == 0 {
             return None;
@@ -42,7 +42,7 @@ impl SampleGrid {
 
 /// The samples of a request and which of them a footprint has covered so far.
 #[derive(Debug)]
-pub struct SampleCoverage {
+pub(super) struct SampleCoverage {
     cols: usize,
     words_per_row: usize,
     west: f64,
@@ -60,7 +60,7 @@ pub struct SampleCoverage {
 impl SampleCoverage {
     /// `None` when the area holds no sample: it is empty, contains non-finite coordinates, or is
     /// thinner than the grid.
-    pub fn new(area: &[Polygon], grid: SampleGrid) -> Option<Self> {
+    pub(super) fn new(area: &[Polygon], grid: SampleGrid) -> Option<Self> {
         let [west, south, east, north] = finite_bounds(area.iter().flatten().flatten())?;
         let (cols, rows) = (grid.cols as usize, grid.rows as usize);
         let sized = cols > 0
@@ -125,7 +125,7 @@ impl SampleCoverage {
     }
 
     /// Take a footprint. Returns how many samples it is the first to hold.
-    pub fn add(&mut self, footprint: &[Polygon]) -> usize {
+    pub(super) fn add(&mut self, footprint: &[Polygon]) -> usize {
         let Some((first, last)) = self.rasterize(footprint, true) else {
             return 0;
         };
@@ -141,12 +141,12 @@ impl SampleCoverage {
     }
 
     /// Remaining uncovered samples in the grid.
-    pub fn remaining(&self) -> usize {
+    pub(super) fn remaining(&self) -> usize {
         self.remaining
     }
 
     /// Every sample of the request is held by some footprint.
-    pub fn is_full(&self) -> bool {
+    pub(super) fn is_full(&self) -> bool {
         self.remaining == 0
     }
 

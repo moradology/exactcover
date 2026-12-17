@@ -109,7 +109,8 @@ fn issue_117_six_pixels_in_every_discrete_mode() {
     let packed = mask
         .rasterize_all_touched_bits_with(&grid(), |x, y| Some((x, y)))
         .unwrap();
-    assert_eq!(packed, (vec![0, 0x000e_0e00], 6));
+    assert_eq!(packed.words, vec![0, 0x000e_0e00]);
+    assert_eq!(packed.covered, 6);
 }
 
 #[test]

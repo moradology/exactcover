@@ -19,54 +19,42 @@ Exact sub-pixel coverage, folded over grid coordinates with `cov.cells()`
 ```rust
 use exactcover::{Coverage, Window};
 
-# fn main() -> Result<(), Box<dyn std::error::Error>> {
+# fn main() -> exactcover::Result<()> {
 // A 2 x 2 pixel rectangle offset by half a pixel in x.
-let ring = vec![[0.5, 1.0], [2.5, 1.0], [2.5, 3.0], [0.5, 3.0], [0.5, 1.0]];
-let cov = Coverage::rasterize_polygon(&[ring], Window::new(0, 0, 4, 4))?;
-assert_eq!(cov.at(0, 1), 0.5);
-assert_eq!(cov.at(1, 1), 1.0);
-
-// Fold covered cells in grid coordinates: area-weighted centroid.
-let (mut w, mut cx, mut cy) = (0.0, 0.0, 0.0);
-for cell in cov.cells() {
-    w += cell.weight;
-    cx += cell.weight * (cell.col as f64 + 0.5);
-    cy += cell.weight * (cell.row as f64 + 0.5);
-}
-assert!((w - 4.0).abs() < 1e-12);
-assert!((cx / w - 1.5).abs() < 1e-12 && (cy / w - 2.0).abs() < 1e-12);
+let ring = [[0.5, 1.0], [2.5, 1.0], [2.5, 3.0], [0.5, 3.0]];
+let cov = Coverage::rasterize_polygon(&[ring], Window::new(0, 1, 3, 2))?;
+let pixels = [[2., 4., 6.], [8., 10., 12.], [14., 16., 18.]];
+let sum = cov.cells().fold(0.0, |sum, cell| {
+    sum + pixels[cell.row][cell.col] * cell.weight
+});
+assert_eq!(sum, 52.0);
 # Ok(())
 # }
 ```
 
 WGS84 ellipsoidal area-weighted zonal statistics. On a `Geographic` grid, each
 cell is weighted by its coverage fraction times its ellipsoidal ground area by
-default, so high-latitude cells count for less than equatorial ones. These
-reductions are verified differentially against `exactextract` (see
-[Correctness](#correctness)). `from_geojson` accepts a `Geometry`, a `Feature`,
-or a `FeatureCollection`; a `FeatureCollection` is merged into a single zone.
+default, so high-latitude cells count for less than equatorial ones.
+The two rows below have equal pixel counts, but the southern row covers more ground and pulls the mean above 5.
 
 ```rust
-use exactcover::{Grid, GridKind, PolygonMask};
+use exactcover::{Grid, GridKind, PolygonMask, ZoneGeometry};
 
-# fn main() -> Result<(), Box<dyn std::error::Error>> {
-// 1-degree cells covering lon 0..4, lat 60..64.
-let grid = Grid::from_bbox([0.0, 60.0, 4.0, 64.0], 4, 4, GridKind::Geographic)?;
-let band: Vec<f32> = (0..16).map(|i| i as f32).collect();
-
-let zone = PolygonMask::from_lonlat_geojson(&serde_json::json!({
-    "type": "Polygon",
-    "coordinates": [[[0.5, 60.5], [2.5, 60.5], [2.5, 62.5], [0.5, 62.5], [0.5, 60.5]]]
-}))?;
-let stats = zone.zonal_stats(&grid, &band)?;
-println!("area-weighted mean = {:?}, median = {:?}", stats.mean, stats.median);
-assert!(stats.mean.is_some());
+# fn main() -> exactcover::Result<()> {
+let grid = Grid::from_bbox([0., 60., 1., 62.], 1, 2, GridKind::Geographic)?;
+let zone = PolygonMask::from_lonlat_geometry(&ZoneGeometry::Polygon(vec![vec![
+    [0., 60.], [1., 60.], [1., 62.], [0., 62.],
+]]))?;
+let stats = zone.zonal_stats(&grid, &[0.0_f32, 10.0])?;
+assert_eq!(stats.count, 2.0);
+assert!(stats.mean.is_some_and(|mean| mean > 5.0 && mean < 5.1));
 # Ok(())
 # }
 ```
 
-> **Status:** pre-release. See [RELEASING.md](RELEASING.md) for release
-> verification and publishing.
+For mixed sample types or complex bands, use `zonal_stats_typed`,
+`weighted_stats_typed` and `dense_stats_typed` with `BandData`. Pass
+`Some(mapping)` with a `CrsMapping` to the corresponding zonal `*_with` function for reprojection.
 
 ## What it does
 
@@ -94,18 +82,18 @@ Functions assume geometries are in the grid's coordinate system. To transform on
 
 ```rust
 # use exactcover::*;
-# let grid = Grid::new(Affine2D::from_gdal([0.0, 1.0, 0.0, 4.0, 0.0, -1.0]), 4, 4, GridKind::Planar).unwrap();
-# let features: Vec<ZoneFeature> = vec![];
+# fn main() -> exactcover::Result<()> {
+let grid = Grid::from_bbox([0., 0., 4., 4.], 4, 4, GridKind::Planar)?;
+let feature = ZoneFeature::new(ZoneGeometry::Point([0.00001, 0.00001]));
 let mode = BurnMode::Constant { fill_value: 1, background: 0, all_touched: false };
-let mut burner = Burner::new(&grid, mode)
-    .unwrap()
+let mut burner = Burner::new(&grid, mode)?
     .reproject(|lon, lat| Some((lon * 111_320.0, lat * 110_574.0)));
-for feature in &features {
-    burner.push(feature).unwrap();
-}
+burner.push(&feature)?;
 assert_eq!(burner.dropped_vertices(), 0);
-let labels = burner.finish().unwrap();
-assert_eq!(labels.data, LabelData::I32(vec![0; 16]));
+let labels = burner.finish()?;
+assert!(matches!(labels.data, LabelData::I32(values) if values[9] == 1));
+# Ok(())
+# }
 ```
 
 Vertices the closure cannot map (`None` or non-finite) are dropped during projection and

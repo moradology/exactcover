@@ -9,7 +9,7 @@ use std::num::NonZeroUsize;
 use exactcover::{
     AreaWeights, BandData, BandStatsAcc, CellAreas, Coverage, Grid, GridKind, PolygonMask,
     SampleType, StatsOptions, TileRegion, ValueTransform, ZonalWeights, ZoneGeometry,
-    weighted_band_stats,
+    weighted_stats_typed,
 };
 use stats_alloc::{INSTRUMENTED_SYSTEM, Region, StatsAlloc};
 
@@ -77,7 +77,7 @@ fn complex_band_data_zero_copy_allocation_proof() {
     assert!(s64.mean.unwrap().is_finite());
 
     // 2. Sparse 1% polygon over a 256x256 complex SAR tile (65,536 pixels = 256 KiB f32 / 512 KiB f64):
-    //    `weighted_band_stats` must NEVER allocate a full-tile magnitude Vec.
+    //    `weighted_stats_typed` must NEVER allocate a full-tile magnitude Vec.
     let w = 256usize;
     let h = 256usize;
     let n = w * h;
@@ -146,7 +146,7 @@ fn complex_band_data_zero_copy_allocation_proof() {
         ),
     ] {
         let r = Region::new(GLOBAL);
-        let stats = weighted_band_stats(&band, &cov, weights, &opts).unwrap();
+        let stats = weighted_stats_typed(&band, &cov, weights, &opts).unwrap();
         let ch = r.change();
         assert!(stats.mean.unwrap().is_finite());
         // Total bytes allocated must be far below a single full-tile magnitude buffer (256/512 KiB).

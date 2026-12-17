@@ -280,7 +280,7 @@ fn zonal_disjoint_vs_duplicate_quarter_cell_strips_contract() {
 
 #[test]
 fn sample_coverage_matches_point_in_polygon_oracle_and_rejects_non_finite() {
-    use exactcover::sample_grid::{SampleCoverage, SampleGrid};
+    use sample_grid::{SampleCoverage, SampleGrid};
 
     // Compare `SampleCoverage` incremental counts against the independent `point_in_polygon`
     // reference at every sample center `(west + (c + 0.5) * dx, north - (r + 0.5) * dy)`.
@@ -345,3 +345,6 @@ fn sample_coverage_matches_point_in_polygon_oracle_and_rejects_non_finite() {
     }
     assert!(cov.is_full());
 }
+
+#[path = "support/sample_grid.rs"]
+mod sample_grid;

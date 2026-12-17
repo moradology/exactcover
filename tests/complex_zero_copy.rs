@@ -7,8 +7,8 @@ use exactcover::histogram::HistDtype;
 use exactcover::{
     AreaWeights, BandData, BandStatsAcc, CellAreas, Coverage, Grid, GridKind, HistogramSpec,
     PolygonMask, SampleType, StatsOptions, TileRegion, ValueTransform, Weighting, ZonalWeights,
-    ZoneGeometry, dense_band_stats, dense_stats, weighted_band_stats, weighted_stats,
-    zonal_band_stats, zonal_stats,
+    ZoneGeometry, dense_stats, dense_stats_typed, weighted_stats, weighted_stats_typed,
+    zonal_stats, zonal_stats_typed,
 };
 
 fn make_complex_f32(n: usize) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
@@ -120,7 +120,7 @@ fn band_stats_acc_complex_parity_across_all_push_paths() {
 }
 
 #[test]
-fn sparse_polygon_weighted_band_stats_parity() {
+fn sparse_polygon_weighted_stats_typed_parity() {
     let w = 64usize;
     let h = 64usize;
     let n = w * h;
@@ -158,28 +158,28 @@ fn sparse_polygon_weighted_band_stats_parity() {
     };
     let opts = StatsOptions::default();
 
-    let stats_p32 = weighted_band_stats(
+    let stats_p32 = weighted_stats_typed(
         &BandData::complex_f32_planar(&re32[..], &im32[..]),
         &cov,
         weights,
         &opts,
     )
     .unwrap();
-    let stats_i32 = weighted_band_stats(
+    let stats_i32 = weighted_stats_typed(
         &BandData::complex_f32_interleaved(&inter32[..]),
         &cov,
         weights,
         &opts,
     )
     .unwrap();
-    let stats_p64 = weighted_band_stats(
+    let stats_p64 = weighted_stats_typed(
         &BandData::complex_f64_planar(&re64[..], &im64[..]),
         &cov,
         weights,
         &opts,
     )
     .unwrap();
-    let stats_i64 = weighted_band_stats(
+    let stats_i64 = weighted_stats_typed(
         &BandData::complex_f64_interleaved(&inter64[..]),
         &cov,
         weights,
@@ -202,7 +202,7 @@ fn sparse_polygon_weighted_band_stats_parity() {
 }
 
 #[test]
-fn dense_band_stats_and_zonal_band_stats_match_precomputed_across_all_variants() {
+fn dense_stats_typed_and_zonal_stats_typed_match_precomputed_across_all_variants() {
     let w = 16usize;
     let h = 16usize;
     let n = w * h;
@@ -216,15 +216,15 @@ fn dense_band_stats_and_zonal_band_stats_match_precomputed_across_all_variants()
     let opts = StatsOptions::default().with_weighting(Weighting::Area);
 
     let dp32 =
-        dense_band_stats(&BandData::complex_f32_planar(&re32[..], &im32[..]), &opts).unwrap();
-    let di32 = dense_band_stats(&BandData::complex_f32_interleaved(&inter32[..]), &opts).unwrap();
+        dense_stats_typed(&BandData::complex_f32_planar(&re32[..], &im32[..]), &opts).unwrap();
+    let di32 = dense_stats_typed(&BandData::complex_f32_interleaved(&inter32[..]), &opts).unwrap();
     let dref32 = dense_stats(&mags32, &opts).unwrap();
     assert_eq!(dp32, dref32);
     assert_eq!(di32, dref32);
 
     let dp64 =
-        dense_band_stats(&BandData::complex_f64_planar(&re64[..], &im64[..]), &opts).unwrap();
-    let di64 = dense_band_stats(&BandData::complex_f64_interleaved(&inter64[..]), &opts).unwrap();
+        dense_stats_typed(&BandData::complex_f64_planar(&re64[..], &im64[..]), &opts).unwrap();
+    let di64 = dense_stats_typed(&BandData::complex_f64_interleaved(&inter64[..]), &opts).unwrap();
     let dref64 = dense_stats(&mags64, &opts).unwrap();
     assert_eq!(dp64, di64);
     assert_eq!(dp64.count, dref64.count);
@@ -251,9 +251,9 @@ fn dense_band_stats_and_zonal_band_stats_match_precomputed_across_all_variants()
             nodata: Some(0),
         },
     ];
-    let z_out = zonal_band_stats(&grid, &mask, &bands, &opts, None).unwrap();
-    let z_ref32 = zonal_stats(&grid, &mask, &[&mags32, &u8_f32], &opts, None).unwrap();
-    let z_ref64 = zonal_stats(&grid, &mask, &[&mags64], &opts, None).unwrap();
+    let z_out = zonal_stats_typed(&grid, &mask, &bands, &opts).unwrap();
+    let z_ref32 = zonal_stats(&grid, &mask, &[&mags32, &u8_f32], &opts).unwrap();
+    let z_ref64 = zonal_stats(&grid, &mask, &[&mags64], &opts).unwrap();
 
     assert_eq!(z_out[0], z_ref32[0]);
     assert_eq!(z_out[1], z_ref32[0]);
@@ -311,14 +311,14 @@ fn complex_sample_type_hist_dtype_and_value_transform() {
 fn malformed_complex_band_data_returns_error() {
     let opts = StatsOptions::default();
     assert!(
-        dense_band_stats(
+        dense_stats_typed(
             &BandData::complex_f32_interleaved(&[1.0_f32, 2.0, 3.0][..]),
             &opts
         )
         .is_err()
     );
     assert!(
-        dense_band_stats(
+        dense_stats_typed(
             &BandData::complex_f64_planar(&[1.0_f64, 2.0][..], &[3.0_f64][..]),
             &opts
         )

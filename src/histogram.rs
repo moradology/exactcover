@@ -38,16 +38,6 @@ impl HistDtype {
         }
     }
 
-    /// The edge type for an expression's values: numexpr keeps float32 bands in float32 unless a
-    /// float literal (a float64 constant) promotes the result; any other bands give float64.
-    pub fn for_expression(expr: &str, bands: Self) -> Self {
-        if bands == Self::Float32 && !has_float_literal(expr) {
-            Self::Float32
-        } else {
-            Self::Float64
-        }
-    }
-
     /// The edge type for values whose source type is not known: whole numbers are taken to be an
     /// integer band (float64 edges), anything else a float32 band.
     pub fn infer(values: impl IntoIterator<Item = f32>) -> Self {
@@ -112,43 +102,6 @@ impl std::str::FromStr for HistDtype {
             _ => Err(ParseHistDtypeError { input: s.into() }),
         }
     }
-}
-
-/// Whether `expr` holds a number written as a float (`0.5`, `.5`, `2.`, `1e3`), not counting the
-/// digits of names such as `b1`.
-fn has_float_literal(expr: &str) -> bool {
-    let b = expr.as_bytes();
-    let mut i = 0;
-    while i < b.len() {
-        let c = b[i];
-        if c.is_ascii_alphabetic() || c == b'_' {
-            // A name: skip it with its digits.
-            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
-                i += 1;
-            }
-            continue;
-        }
-        if c.is_ascii_digit() || (c == b'.' && b.get(i + 1).is_some_and(u8::is_ascii_digit)) {
-            while i < b.len() && b[i].is_ascii_digit() {
-                i += 1;
-            }
-            if i < b.len() && b[i] == b'.' {
-                return true;
-            }
-            if i < b.len() && (b[i] == b'e' || b[i] == b'E') {
-                let mut j = i + 1;
-                if j < b.len() && (b[j] == b'+' || b[j] == b'-') {
-                    j += 1;
-                }
-                if j < b.len() && b[j].is_ascii_digit() {
-                    return true;
-                }
-            }
-            continue;
-        }
-        i += 1;
-    }
-    false
 }
 
 /// The bin edges `numpy.histogram` makes. `custom` edges (two or more) are returned as given;

@@ -472,7 +472,7 @@ impl BandStats {
     /// let sq = ZoneGeometry::Polygon(vec![vec![[0.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0]]]);
     /// let mask = PolygonMask::from_geometry(&sq).unwrap();
     /// let opts = StatsOptions::default().with_percentiles(vec![50.0]);
-    /// let st = zonal_stats_band(&grid, &mask, &[1.0_f64, 2.0, 3.0, 4.0], &opts, None).unwrap();
+    /// let st = zonal_stats_band(&grid, &mask, &[1.0_f64, 2.0, 3.0, 4.0], &opts).unwrap();
     /// assert!(st.percentile(50.0).is_some());
     /// assert_eq!(st.percentile(2.0), None);
     /// ```
@@ -1975,13 +1975,13 @@ pub fn dense_stats<T: Sample>(pixels: &[T], opts: &StatsOptions) -> Result<BandS
 /// interleaved complex length, or out-of-range RGB channel) or the histogram request is invalid.
 ///
 /// ```
-/// use exactcover::{BandData, StatsOptions, dense_band_stats};
+/// use exactcover::{BandData, StatsOptions, dense_stats_typed};
 /// let band = BandData::complex_f32_planar(&[3.0_f32, f32::NAN][..], &[4.0_f32, 1.0][..]);
-/// let stats = dense_band_stats(&band, &StatsOptions::default()).unwrap();
+/// let stats = dense_stats_typed(&band, &StatsOptions::default()).unwrap();
 /// assert_eq!(stats.mean, Some(5.0));
 /// assert_eq!(stats.valid_percent, 50.0);
 /// ```
-pub fn dense_band_stats(data: &BandData<'_>, opts: &StatsOptions) -> Result<BandStats> {
+pub fn dense_stats_typed(data: &BandData<'_>, opts: &StatsOptions) -> Result<BandStats> {
     opts.validate()?;
     let n = data.len();
     data.validate_exact_len("band", n)?;

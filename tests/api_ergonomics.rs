@@ -18,8 +18,8 @@ fn cells_fold_matches_zonal_stats() {
     let (grid, mask, band) = setup();
     let stats = mask.zonal_stats(&grid, &band).unwrap();
     // Pixel-space ring: grid y is flipped (north-up), so mirror y.
-    let ring = vec![[1.5, 2.0], [4.25, 2.0], [4.25, 4.5], [1.5, 4.5]];
-    let cov = Coverage::rasterize_polygon(&[ring], Window::new(1, 1, 5, 5)).unwrap();
+    let ring = [[1.5, 2.0], [4.25, 2.0], [4.25, 4.5], [1.5, 4.5]];
+    let cov = Coverage::rasterize_polygon(&[ring.as_slice()], Window::new(1, 1, 5, 5)).unwrap();
     let (mut sw, mut swv) = (0.0, 0.0);
     for c in cov.cells() {
         assert!(c.col >= 1 && c.row >= 1, "grid coords, not window-local");
@@ -48,7 +48,7 @@ fn bbox_axis_aligned_and_rotated() {
 fn percentile_lookup() {
     let (grid, mask, band) = setup();
     let opts = StatsOptions::default().with_percentiles(vec![25.0, 50.0]);
-    let st = zonal_stats_band(&grid, &mask, &band, &opts, None).unwrap();
+    let st = zonal_stats_band(&grid, &mask, &band, &opts).unwrap();
     assert!(st.percentile(25.0).is_some());
     assert_eq!(st.percentile(50.0), st.percentiles[1].1.map(|v| v.as_f64()));
     assert_eq!(st.percentile(99.0), None);
@@ -77,7 +77,7 @@ fn mask_zonal_stats_accepts_ref_forms() {
     let (grid, mask, band) = setup();
     let a = mask.zonal_stats(&grid, &band).unwrap();
     let b = mask.zonal_stats(&grid, band.as_slice()).unwrap();
-    let c = zonal_stats_band(&grid, &mask, &band, &StatsOptions::default(), None).unwrap();
+    let c = zonal_stats_band(&grid, &mask, &band, &StatsOptions::default()).unwrap();
     assert_eq!(a, b);
     assert_eq!(a, c);
     assert!(mask.zonal_stats(&grid, &[1.0_f64; 3]).is_err());
