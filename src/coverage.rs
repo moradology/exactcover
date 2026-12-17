@@ -3875,17 +3875,27 @@ where
     /// Convert a grid-coordinate path to pixels, applying a longitude `shift` (degrees) and
     /// optionally snapping near-integer coordinates onto the grid.
     pub(crate) fn project_to_pixels(&self, target_path: &[Pt], shift: f64, snap: bool) -> Vec<Pt> {
-        target_path
+        let mut pixels: Vec<_> = target_path
             .iter()
-            .map(|&[x, y]| {
-                let [c, r] = self.target_to_pixel(x + shift, y);
-                if snap {
-                    [snap_near_int(c), snap_near_int(r)]
-                } else {
-                    [c, r]
+            .map(|&[x, y]| self.target_to_pixel(x + shift, y))
+            .collect();
+        if snap {
+            // CRS round trips can perturb aligned edges by about 1e-9 pixels.
+            // Keep this tolerance separate from the 1e-6 coverage-count snap.
+            let round_pixel = |v: f64| {
+                let r = v.round();
+                if (v - r).abs() <= 1e-8 { r } else { v }
+            };
+            let preserve = collapsed_axes(&pixels, round_pixel);
+            for point in &mut pixels {
+                for axis in 0..2 {
+                    if !preserve[axis] {
+                        point[axis] = round_pixel(point[axis]);
+                    }
                 }
-            })
-            .collect()
+            }
+        }
+        pixels
     }
 
     /// Project a ring or line into pixel space for every antimeridian shift, snapping only when
@@ -3898,6 +3908,20 @@ where
             .map(|s| self.project_to_pixels(&t, s, snap))
             .collect()
     }
+}
+
+/// Preserve nonzero spans that would snap entirely onto a single grid line.
+/// A constant coordinate can still snap without changing the path's extent.
+fn collapsed_axes(path: &[Pt], snap: impl Fn(f64) -> f64) -> [bool; 2] {
+    let Some(first) = path.first() else {
+        return [false; 2];
+    };
+    [0, 1].map(|axis| {
+        let line = snap(first[axis]);
+        line.fract() == 0.0
+            && path.iter().all(|p| snap(p[axis]) == line)
+            && path.iter().any(|p| p[axis] != first[axis])
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -3987,15 +4011,7 @@ impl<F: FnMut(usize, usize)> TouchedRasterizer<F> {
                     let r = v.round();
                     if (v - r).abs() <= COV_EPS { r } else { v }
                 };
-                // Preserve an axis if snapping would flatten the entire ring onto
-                // one grid line. Ordinary boundary roundoff still snaps as before.
-                let preserve = [0, 1].map(|axis| {
-                    let Some(first) = ring.first() else {
-                        return false;
-                    };
-                    let line = snap(first[axis]);
-                    line.fract() == 0.0 && ring.iter().all(|p| snap(p[axis]) == line)
-                });
+                let preserve = collapsed_axes(ring, snap);
                 let vertex = |p: Pt| {
                     [0, 1].map(|axis| {
                         if preserve[axis] {
