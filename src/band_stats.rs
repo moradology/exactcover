@@ -518,8 +518,8 @@ impl BandStats {
             masked_pixels,
             valid_pixels: StatCount::Int(0),
             percentiles: opts.percentiles.iter().map(|&p| (p, None)).collect(),
+            categories: histogram_categories(&histogram),
             histogram,
-            categories: opts.is_categorical().then(Vec::new),
             measure: GeomMeasure::None,
             residual_pixel_set: false,
         }
@@ -1617,12 +1617,19 @@ fn finite_f32(v: f64) -> Option<f32> {
     (v.abs() <= f64::from(f32::MAX)).then_some(v as f32)
 }
 
-fn category(value: f64, count: f64) -> CategoryStat {
-    CategoryStat {
-        value,
-        count,
-        area_m2: None,
-    }
+fn histogram_categories(histogram: &Option<Histogram>) -> Option<Vec<CategoryStat>> {
+    let Some(Histogram::Categorical(bins)) = histogram else {
+        return None;
+    };
+    Some(
+        bins.iter()
+            .map(|&(value, count)| CategoryStat {
+                value,
+                count,
+                area_m2: None,
+            })
+            .collect(),
+    )
 }
 
 /// `(value, count)` pairs: the requested categories in order (zero when unobserved), or every
@@ -1641,10 +1648,6 @@ fn categorical_pairs(observed: &[(f64, u64)], requested: Option<&[f64]>) -> Vec<
             .collect(),
         None => observed.iter().map(|&(v, n)| (v, n as f64)).collect(),
     }
-}
-
-fn matches_category_filter(v: f64, filter: Option<&[f64]>) -> bool {
-    filter.is_none_or(|list| list.contains(&v))
 }
 
 /// How a [`BandStatsAcc`] picks its histogram edge precision when the request does not.
@@ -2262,16 +2265,13 @@ impl BandStatsAcc {
         let mut min_val = f64::NAN;
         let mut min_cnt = usize::MAX;
         let filter = opts.categories();
-        let mut categories = opts.is_categorical().then(Vec::new);
+        let categorical = opts.is_categorical();
         let mut cat_observed: Vec<(f64, u64)> = Vec::new();
 
         let mut flush_run = |v: f64, c: usize| {
             unique += 1;
-            if let Some(ref mut cats) = categories {
+            if categorical {
                 cat_observed.push((v, c as u64));
-                if matches_category_filter(v, filter) {
-                    cats.push(category(v, c as f64));
-                }
             }
             if c > maj_cnt {
                 maj_cnt = c;
@@ -2359,7 +2359,7 @@ impl BandStatsAcc {
             }
         }
         let (mean, std) = moment_scale.finish(min, max, n_f, sum_d, sum_d2);
-        let histogram = if categories.is_some() {
+        let histogram = if categorical {
             Some(Histogram::Categorical(categorical_pairs(
                 &cat_observed,
                 filter,
@@ -2390,8 +2390,8 @@ impl BandStatsAcc {
                 .zip(p_vals.iter())
                 .map(|(&p, &pv)| (p, Some(StatScalar::from(pv))))
                 .collect(),
+            categories: histogram_categories(&histogram),
             histogram,
-            categories,
             measure: GeomMeasure::None,
             residual_pixel_set: false,
         }
@@ -2436,7 +2436,7 @@ impl BandStatsAcc {
         let mut run_val = min;
         let mut run_cnt = 0usize;
         let filter = opts.categories();
-        let mut categories = opts.is_categorical().then(Vec::new);
+        let categorical = opts.is_categorical();
         let mut cat_observed: Vec<(f64, u64)> = Vec::new();
         // Process in L1-resident 256-element blocks (identical sum/variance arithmetic
         // whether `categorical` is true or false):
@@ -2457,13 +2457,10 @@ impl BandStatsAcc {
         let diff_scaled = |vf: f64| -> f64 { moment_scale.diff_scaled(vf) };
         let mut flush_run = |val: T, cnt: usize| {
             unique += 1;
-            if let Some(ref mut cats) = categories {
+            if categorical {
                 let rf: f64 = val.into();
                 let rf = if rf == 0.0 { 0.0 } else { rf };
                 cat_observed.push((rf, cnt as u64));
-                if matches_category_filter(rf, filter) {
-                    cats.push(category(rf, cnt as f64));
-                }
             }
             if cnt > maj_cnt {
                 maj_cnt = cnt;
@@ -2540,7 +2537,7 @@ impl BandStatsAcc {
             .iter()
             .map(|&p| vals[quantile_rank(valid_px, p.clamp(0.0, 100.0) / 100.0)])
             .collect();
-        let histogram = if categories.is_some() {
+        let histogram = if categorical {
             Some(Histogram::Categorical(categorical_pairs(
                 &cat_observed,
                 filter,
@@ -2574,8 +2571,8 @@ impl BandStatsAcc {
                 .zip(p_vals.iter())
                 .map(|(&p, &pv)| (p, Some(pv.into())))
                 .collect(),
+            categories: histogram_categories(&histogram),
             histogram,
-            categories,
             measure: GeomMeasure::None,
             residual_pixel_set: false,
         }
@@ -2829,8 +2826,8 @@ pub fn weighted_step_stats(
         masked_pixels: StatCount::Float((covered - valid) as f64),
         valid_pixels: StatCount::Float(valid as f64),
         percentiles: opts.percentiles.iter().map(|&p| (p, None)).collect(),
+        categories: histogram_categories(&histogram),
         histogram,
-        categories: None,
         measure: GeomMeasure::None,
         residual_pixel_set: false,
     };

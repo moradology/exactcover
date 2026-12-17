@@ -359,3 +359,61 @@ fn streaming_zonal_acc_zero_weight_preserves_non_moment_stats() {
     assert_eq!(stats.mean, None);
     assert_eq!(stats.std, None);
 }
+
+#[test]
+fn mixed_sliver_batch_parity() {
+    let mut rng = SplitMix64(140);
+    let grid = Grid::from_bbox([0., 0., 8., 1.], 8, 1, GridKind::Planar).unwrap();
+    let areas = CellAreas::equal_area(&grid, 1.).unwrap();
+    for case in 0..4000 {
+        let values = [0.; 8].map(|_| match rng.next_u64() % 11 {
+            10 => f64::NAN,
+            n => n as f64 - 5.,
+        });
+        // Dyadic coverage keeps sums exact while varying pixel-set membership.
+        let fractions = [0.; 8].map(|_| 2_f64.powi(-((rng.next_u64() % 46) as i32)));
+        let coverage = Coverage::new(Window::new(0, 0, 8, 1), fractions.to_vec()).unwrap();
+        let batch = weighted_stats(
+            &values,
+            &coverage,
+            ZonalWeights::Polygon {
+                areas: AreaWeights::Cells(&areas),
+                total_area_px: None,
+            },
+            &StatsOptions::default(),
+        )
+        .unwrap();
+        let weights =
+            fractions.map(|c| ValidCellWeight::new(CellWeight::new(c, c).with_area_m2(c)).unwrap());
+        let split = case % 9;
+        let mut acc = StreamingZonalAcc::new(GeomKind::Polygon);
+        let mut tail = acc.clone();
+        acc.push_slice(&values[..split], &weights[..split]).unwrap();
+        tail.push_slice(&values[split..], &weights[split..])
+            .unwrap();
+        acc.merge(&tail).unwrap();
+        let s = acc.finish(None);
+        assert_eq!(
+            (s.min, s.max, s.residual_pixel_set),
+            (batch.min, batch.max, batch.residual_pixel_set)
+        );
+        assert_eq!(
+            (s.count.as_f64(), s.sum, s.measure),
+            (batch.count.as_f64(), batch.sum, batch.measure)
+        );
+        assert_eq!(
+            (s.valid_pixels.as_f64(), s.masked_pixels, s.valid_percent),
+            (
+                batch.valid_pixels.as_f64(),
+                batch.masked_pixels,
+                batch.valid_percent
+            )
+        );
+        for (got, want) in [(s.mean, batch.mean), (s.std, batch.std)] {
+            assert!(
+                got == want || want.is_some_and(|v| check_close(got, v, 1e-12, 1e-14)),
+                "case {case}: {got:?} vs {want:?}"
+            );
+        }
+    }
+}

@@ -427,7 +427,7 @@ fn categorical_f32_filtered_includes_missing_zero_in_histogram_and_excludes_unli
     let data = [1.0f32, 2.0, 2.0, 3.0];
     let stats = dense(&data, &categorical(Some(vec![2.0, 99.0])));
 
-    assert_eq!(stats["categories"], json!({"2": 2}));
+    assert_eq!(stats["categories"], json!({"2": 2, "99": 0}));
     assert!(stats["categories"].get("1").is_none());
     assert!(stats["categories"].get("3").is_none());
     assert_eq!(stats["histogram"], json!([[2, 0], [2, 99]]));

@@ -636,6 +636,23 @@ fn weighted_stats_inner<P: PixelReader>(
     let opts = &opts.with_category_precision(P::FLOAT32_CATEGORIES);
     let is_categorical = opts.is_categorical();
 
+    let empty_zone = |masked: f64| {
+        let masked_out = total_geom_area_px
+            .filter(|&a| a > COV_EPS)
+            .unwrap_or(masked);
+        let dtype = opts.hist_dtype().unwrap_or(HistDtype::Float64);
+        let mut stats = BandStats::empty(StatCount::Float(masked_out), opts, dtype);
+        stats.measure = measure(geom_kind, 0.0, 0.0);
+        if geom_kind == GeomKind::Polygon
+            && let Some(cats) = &mut stats.categories
+        {
+            for cat in cats {
+                cat.area_m2 = Some(0.0);
+            }
+        }
+        stats
+    };
+
     // Single pass over `cov`: count covered cells and detect whether every covered cell has
     // unit coverage (`c == 1.0`). Knowing `all_unit` up front avoids allocating `unit_keys` and
     // then reallocating + copying into `cov_vals` on the first fractional boundary pixel.
@@ -649,11 +666,7 @@ fn weighted_stats_inner<P: PixelReader>(
     }
 
     if est_cap == 0 {
-        let masked_out = total_geom_area_px.filter(|&a| a > COV_EPS).unwrap_or(0.0);
-        let dtype = opts.hist_dtype().unwrap_or(HistDtype::Float64);
-        let mut bs = BandStats::empty(StatCount::Float(masked_out), opts, dtype);
-        bs.measure = measure(geom_kind, 0.0, 0.0);
-        return bs;
+        return empty_zone(0.0);
     }
 
     let mut valid_pixels = 0usize;
@@ -857,13 +870,7 @@ fn weighted_stats_inner<P: PixelReader>(
     }
 
     if valid_pixels == 0 {
-        let masked_out = total_geom_area_px
-            .filter(|&a| a > COV_EPS)
-            .unwrap_or(masked_pixels as f64);
-        let dtype = opts.hist_dtype().unwrap_or(HistDtype::Float64);
-        let mut bs = BandStats::empty(StatCount::Float(masked_out), opts, dtype);
-        bs.measure = measure(geom_kind, 0.0, 0.0);
-        return bs;
+        return empty_zone(masked_pixels as f64);
     }
 
     let has_pos_weight = max_w > 0.0;
@@ -1298,11 +1305,35 @@ fn normal_pow2_scale(x: f64) -> f64 {
     }
 }
 
-/// Every statistic of one membership set: a cell either contributes to all of them or to none.
 #[derive(Debug, Clone, Default)]
-struct SetAcc {
+struct PixelSet {
     valid: usize,
     masked: usize,
+    min: Option<f64>,
+    max: Option<f64>,
+}
+
+impl PixelSet {
+    fn push(&mut self, v: f64) {
+        self.valid += 1;
+        self.min = Some(self.min.map_or(v, |m| m.min(v)));
+        self.max = Some(self.max.map_or(v, |m| m.max(v)));
+    }
+
+    fn merge(&mut self, other: &Self) {
+        self.valid += other.valid;
+        self.masked += other.masked;
+        if let Some(v) = other.min {
+            self.min = Some(self.min.map_or(v, |m| m.min(v)));
+        }
+        if let Some(v) = other.max {
+            self.max = Some(self.max.map_or(v, |m| m.max(v)));
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct CoverageTotals {
     count_cov: f64,
     sum_cov: f64,
     area_m2: f64,
@@ -1320,23 +1351,51 @@ struct SetAcc {
     w_mean: f64,
     /// Weighted sum of `(w_i / w_scale) * ((v_i - anchor) / v_scale - w_mean)^2`.
     w_m2: f64,
-    min: Option<f64>,
-    max: Option<f64>,
 }
 
-impl SetAcc {
-    #[inline(always)]
+impl CoverageTotals {
     fn push(&mut self, v: f64, w: CellWeight) {
-        self.valid += 1;
         self.count_cov += w.cov;
         self.sum_cov += w.cov * v;
         self.area_m2 += w.area_m2;
         self.length_m += w.length_m;
-        self.min = Some(self.min.map_or(v, |m| m.min(v)));
-        self.max = Some(self.max.map_or(v, |m| m.max(v)));
         if w.weight > 0.0 {
             self.push_weighted_moment(v, w.weight);
         }
+    }
+
+    fn merge(&mut self, other: &Self) {
+        self.count_cov += other.count_cov;
+        self.sum_cov += other.sum_cov;
+        self.area_m2 += other.area_m2;
+        self.length_m += other.length_m;
+
+        let Some(right) = other.w_anchor else { return };
+        let left = *self.w_anchor.get_or_insert(right);
+        // Express both groups relative to the left anchor in common power-of-two
+        // units before combining their within-group and between-group variance.
+        let diff = right - left;
+        let scale = self.v_scale.max(other.v_scale).max(normal_pow2_scale(diff));
+        let offset = if diff.is_finite() {
+            diff / scale
+        } else {
+            right / scale - left / scale
+        };
+        let weight_scale = self.w_scale.max(other.w_scale);
+        let normalize = |group: &Self| {
+            let w = group.w_scale / weight_scale;
+            let v = group.v_scale / scale;
+            (group.w_total * w, group.w_mean * v, group.w_m2 * w * v * v)
+        };
+        let (a, mean_a, m2_a) = normalize(self);
+        let (b, mean_b, m2_b) = normalize(other);
+        let delta = offset + (mean_b - mean_a);
+        self.w_scale = weight_scale;
+        self.w_total = a + b;
+        self.v_scale = scale;
+        self.w_mean = mean_a + delta * (b / self.w_total);
+        let cross = a.min(b) * (a.max(b) / self.w_total);
+        self.w_m2 = m2_a + m2_b + cross * delta * delta;
     }
 
     #[inline(always)]
@@ -1401,11 +1460,11 @@ impl SetAcc {
 /// Single-pass streaming zonal statistics over precomputed per-cell weights, e.g. one timestep
 /// of a datacube, without per-slice allocation or re-rasterization.
 ///
-/// Cells pushed with `in_pixel_set` (coverage above the pixel-set threshold) form the result;
-/// when there are none, the result falls back to all pushed cells and says so in
-/// [`BandStats::residual_pixel_set`]. Within the chosen set, `min`, `max`, `count`, `sum`, the
-/// weighted moments and the measures all cover the same cells, so `mean` always lies in
-/// `[min, max]`.
+/// Coverage above [`crate::COV_EPS`] contributes to totals, measures and weighted moments.
+/// Extrema and pixel counts use only cells marked `in_pixel_set` unless none are valid,
+/// in which case [`BandStats::residual_pixel_set`] reports the fallback to all valid cells.
+/// As in batch statistics, a sliver can move the mean outside the pixel-set extrema.
+///
 ///
 /// ```
 /// use exactcover::{CellWeight, GeomKind, StreamingZonalAcc};
@@ -1418,8 +1477,9 @@ impl SetAcc {
 #[derive(Debug, Clone)]
 pub struct StreamingZonalAcc {
     kind: GeomKind,
-    strict: SetAcc,
-    all: SetAcc,
+    strict: PixelSet,
+    all: PixelSet,
+    totals: CoverageTotals,
 }
 
 impl StreamingZonalAcc {
@@ -1428,8 +1488,9 @@ impl StreamingZonalAcc {
     pub fn new(kind: GeomKind) -> Self {
         Self {
             kind,
-            strict: SetAcc::default(),
-            all: SetAcc::default(),
+            strict: PixelSet::default(),
+            all: PixelSet::default(),
+            totals: CoverageTotals::default(),
         }
     }
 
@@ -1442,8 +1503,21 @@ impl StreamingZonalAcc {
     /// Clear all accumulated state, keeping the geometry kind.
     #[inline]
     pub fn reset(&mut self) {
-        self.strict = SetAcc::default();
-        self.all = SetAcc::default();
+        *self = Self::new(self.kind);
+    }
+
+    /// Combine disjoint parts of the same zone. Different geometry kinds
+    /// return [`Error::InvalidGeometry`] without changing either accumulator.
+    pub fn merge(&mut self, other: &Self) -> Result<()> {
+        if self.kind != other.kind {
+            return Err(Error::InvalidGeometry(
+                "cannot merge different geometry kinds".into(),
+            ));
+        }
+        self.strict.merge(&other.strict);
+        self.all.merge(&other.all);
+        self.totals.merge(&other.totals);
+        Ok(())
     }
 
     /// Record masked (nodata / non-finite) cells: `all` over the whole window, `in_set` of them
@@ -1475,13 +1549,17 @@ impl StreamingZonalAcc {
     /// per-pixel finiteness/sign checks in tight loops.
     #[inline]
     pub fn push_valid(&mut self, v: f64, w: ValidCellWeight, in_pixel_set: bool) {
+        if w.0.cov <= COV_EPS {
+            return;
+        }
         if !v.is_finite() {
             self.push_masked(1, usize::from(in_pixel_set));
             return;
         }
-        self.all.push(v, w.0);
+        self.totals.push(v, w.0);
+        self.all.push(v);
         if in_pixel_set {
-            self.strict.push(v, w.0);
+            self.strict.push(v);
         }
     }
 
@@ -1508,9 +1586,6 @@ impl StreamingZonalAcc {
             });
         }
         for (&val, &w) in values.iter().zip(weights) {
-            if w.0.cov <= COV_EPS {
-                continue;
-            }
             self.push_valid_coverage(val.to_f64(), w);
         }
         Ok(())
@@ -1522,6 +1597,7 @@ impl StreamingZonalAcc {
     pub fn finish(&self, total_geom_area_px: Option<f64>) -> BandStats {
         let residual = self.strict.valid == 0;
         let set = if residual { &self.all } else { &self.strict };
+        let totals = &self.totals;
         let mut stats = BandStats {
             min: None,
             max: None,
@@ -1551,30 +1627,30 @@ impl StreamingZonalAcc {
             return stats;
         }
         let (valid_percent, masked_out) = weighted_valid_percent_and_masked(
-            set.count_cov,
+            totals.count_cov,
             set.valid,
             set.masked,
             total_geom_area_px,
         );
         stats.min = set.min.map(StatScalar::F64);
         stats.max = set.max.map(StatScalar::F64);
-        if set.w_total > 0.0 {
-            let anchor = set.w_anchor.unwrap_or(0.0);
-            let mean = if set.v_scale == 0.0 {
+        if totals.w_total > 0.0 {
+            let anchor = totals.w_anchor.unwrap_or(0.0);
+            let mean = if totals.v_scale == 0.0 {
                 anchor
             } else {
-                set.v_scale.mul_add(set.w_mean, anchor)
+                totals.v_scale.mul_add(totals.w_mean, anchor)
             };
-            let std = set.v_scale * (set.w_m2 / set.w_total).max(0.0).sqrt();
+            let std = totals.v_scale * (totals.w_m2 / totals.w_total).max(0.0).sqrt();
             stats.mean = Some(mean);
             stats.std = Some(std);
         }
-        stats.count = StatCount::Float(set.count_cov);
-        stats.sum = set.sum_cov;
+        stats.count = StatCount::Float(totals.count_cov);
+        stats.sum = totals.sum_cov;
         stats.valid_percent = valid_percent;
         stats.masked_pixels = StatCount::Float(masked_out);
         stats.valid_pixels = StatCount::Float(set.valid as f64);
-        stats.measure = measure(self.kind, set.area_m2, set.length_m);
+        stats.measure = measure(self.kind, totals.area_m2, totals.length_m);
         stats
     }
 }
