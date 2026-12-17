@@ -17,6 +17,7 @@ fn parts(x: f64) -> (u64, usize) {
     }
 }
 
+#[derive(Clone, Debug)]
 pub(crate) struct Unsigned<const N: usize> {
     words: [u64; N],
     len: usize,
@@ -43,6 +44,21 @@ impl<const N: usize> Unsigned<N> {
         }
         if word != 0 {
             self.len = self.len.max(i);
+        }
+    }
+
+    // Add another fixed-point value of the same width, propagating carries.
+    fn add_assign(&mut self, other: &Self) {
+        let mut carry = 0u128;
+        for (a, &b) in self.words.iter_mut().zip(&other.words) {
+            carry += *a as u128 + b as u128;
+            *a = carry as u64;
+            carry >>= 64;
+        }
+        debug_assert_eq!(carry, 0, "fixed-point width covers usize::MAX terms");
+        self.len = self.len.max(other.len);
+        while self.len < N && self.words.get(self.len).is_some_and(|&w| w != 0) {
+            self.len += 1;
         }
     }
 
@@ -130,7 +146,7 @@ impl Mass {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct ProductSum {
     positive: Products,
     negative: Products,
@@ -146,6 +162,13 @@ impl ProductSum {
         let (x, i) = parts(a);
         let (y, j) = parts(b);
         side.add_product(x as u128 * y as u128, i + j);
+    }
+
+    /// Add another exact sum. Exact, so merging partial sums in any grouping or order gives
+    /// the same total as adding every product to one accumulator.
+    pub(crate) fn merge(&mut self, other: &Self) {
+        self.positive.add_assign(&other.positive);
+        self.negative.add_assign(&other.negative);
     }
 
     fn difference(self) -> (f64, u64, i32) {

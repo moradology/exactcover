@@ -1283,7 +1283,9 @@ impl PixelSet {
 #[derive(Debug, Clone, Default)]
 struct CoverageTotals {
     count_cov: f64,
-    sum_cov: f64,
+    /// Exact `Σ cov·v`, so streaming, merged and batch ([`zonal_stats_band`]) sums agree
+    /// bit-for-bit regardless of push or merge order.
+    sum_cov: ProductSum,
     area_m2: f64,
     length_m: f64,
     /// Power-of-two weight normalization scale (`0.0` until the first positive-weight sample).
@@ -1304,7 +1306,7 @@ struct CoverageTotals {
 impl CoverageTotals {
     fn push(&mut self, v: f64, w: CellWeight) {
         self.count_cov += w.cov;
-        self.sum_cov += w.cov * v;
+        self.sum_cov.add(w.cov, v);
         self.area_m2 += w.area_m2;
         self.length_m += w.length_m;
         if w.weight > 0.0 {
@@ -1314,7 +1316,7 @@ impl CoverageTotals {
 
     fn merge(&mut self, other: &Self) {
         self.count_cov += other.count_cov;
-        self.sum_cov += other.sum_cov;
+        self.sum_cov.merge(&other.sum_cov);
         self.area_m2 += other.area_m2;
         self.length_m += other.length_m;
 
@@ -1594,7 +1596,7 @@ impl StreamingZonalAcc {
             stats.std = Some(std);
         }
         stats.count = StatCount::Float(totals.count_cov);
-        stats.sum = totals.sum_cov;
+        stats.sum = totals.sum_cov.clone().value();
         stats.valid_percent = valid_percent;
         stats.masked_pixels = StatCount::Float(masked_out);
         stats.valid_pixels = StatCount::Float(set.valid as f64);
