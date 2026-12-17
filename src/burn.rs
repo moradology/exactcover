@@ -617,8 +617,9 @@ where
                     return Ok(());
                 }
                 let plane_offset = class_idx * (width * height);
+                let polygons = crate::even_odd::polygons(&projected.polys_px);
                 for_each_polygon_coverage_tile(
-                    &projected.polys_px,
+                    &polygons,
                     (window.c0, window.r0, window.win_w, window.win_h),
                     MAX_COVERAGE_WINDOW_CELLS,
                     |tc0, tr0, tw, _th, cov| {

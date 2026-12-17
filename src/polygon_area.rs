@@ -4,7 +4,7 @@ use std::ops::Range;
 
 use crate::coverage::{AreaModel, COV_EPS, ring_signed_area, wgs84_authalic_q_diff};
 use crate::error::{Error, Result};
-use crate::polygon::Polygon;
+use crate::even_odd::RasterPolygon;
 use pure_proj::geodesic::WGS84_B;
 
 type Pt = [f64; 2];
@@ -336,7 +336,7 @@ fn ground_area(ring: &[Pt], to_lonlat: &impl Fn(f64, f64) -> (f64, f64)) -> f64 
 /// reports whether any cell had partial coverage (`COV_EPS < c < 1.0`).
 pub(crate) fn covered_areas<F>(
     model: &AreaModel,
-    polygons: &[Polygon],
+    polygons: &[impl RasterPolygon],
     coverage: &[f64],
     origin: [usize; 2],
     width: usize,
@@ -377,7 +377,7 @@ where
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn covered_areas_into<F, A>(
     cell_area: A,
-    polygons: &[Polygon],
+    polygons: &[impl RasterPolygon],
     coverage: &[f64],
     origin: [usize; 2],
     width: usize,
@@ -415,7 +415,7 @@ where
         let [x, y] = origin;
         let bounds = [x, y, x + width, y + height];
         for poly in polygons {
-            for (i, ring) in poly.iter().enumerate() {
+            for (i, ring) in poly.as_ref().iter().enumerate() {
                 visit_boundary_ring(
                     ring,
                     bounds,
@@ -430,7 +430,7 @@ where
                     },
                     &mut |c, r, clipped| {
                         let area = ground_area(clipped, &to_lonlat);
-                        out[(r - y) * width + c - x] += if i == 0 { area } else { -area };
+                        out[(r - y) * width + c - x] += if poly.is_hole(i) { -area } else { area };
                     },
                 );
             }

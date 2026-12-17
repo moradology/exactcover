@@ -73,6 +73,7 @@ mod burn;
 mod coverage;
 mod edge_index;
 mod error;
+mod even_odd;
 mod exact_sum;
 #[cfg(feature = "geojson")]
 mod geojson;
