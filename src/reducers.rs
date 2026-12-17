@@ -1280,12 +1280,24 @@ impl PixelSet {
     }
 }
 
+/// `a + b` if it is exact in `f64` (TwoSum error zero); `None` if it rounds or overflows.
+#[inline]
+fn exact_f64_add(a: f64, b: f64) -> Option<f64> {
+    let s = a + b;
+    let b_part = s - a;
+    let err = (a - (s - b_part)) + (b - b_part);
+    (err == 0.0).then_some(s)
+}
+
 #[derive(Debug, Clone, Default)]
 struct CoverageTotals {
     count_cov: f64,
     /// Exact `Σ cov·v`, so streaming, merged and batch ([`zonal_stats_band`]) sums agree
     /// bit-for-bit regardless of push or merge order.
     sum_cov: ProductSum,
+    /// Full-coverage terms summed in plain `f64` while that sum is still exact. The streaming
+    /// sum is exactly `sum_fast + sum_cov`; `finish` rounds it once.
+    sum_fast: f64,
     area_m2: f64,
     length_m: f64,
     /// Power-of-two weight normalization scale (`0.0` until the first positive-weight sample).
@@ -1306,7 +1318,12 @@ struct CoverageTotals {
 impl CoverageTotals {
     fn push(&mut self, v: f64, w: CellWeight) {
         self.count_cov += w.cov;
-        self.sum_cov.add(w.cov, v);
+        // A full-coverage term is just `v`. Most cells are interior, so keep those in `f64`
+        // while that sum stays exact, and send anything else to the exact accumulator.
+        match exact_f64_add(self.sum_fast, v) {
+            Some(s) if w.cov == 1.0 => self.sum_fast = s,
+            _ => self.sum_cov.add(w.cov, v),
+        }
         self.area_m2 += w.area_m2;
         self.length_m += w.length_m;
         if w.weight > 0.0 {
@@ -1317,6 +1334,10 @@ impl CoverageTotals {
     fn merge(&mut self, other: &Self) {
         self.count_cov += other.count_cov;
         self.sum_cov.merge(&other.sum_cov);
+        match exact_f64_add(self.sum_fast, other.sum_fast) {
+            Some(s) => self.sum_fast = s,
+            None => self.sum_cov.add(other.sum_fast, 1.0),
+        }
         self.area_m2 += other.area_m2;
         self.length_m += other.length_m;
 
@@ -1596,7 +1617,13 @@ impl StreamingZonalAcc {
             stats.std = Some(std);
         }
         stats.count = StatCount::Float(totals.count_cov);
-        stats.sum = totals.sum_cov.clone().value();
+        stats.sum = if totals.sum_cov.is_empty() {
+            totals.sum_fast
+        } else {
+            let mut exact = totals.sum_cov.clone();
+            exact.add(totals.sum_fast, 1.0);
+            exact.value()
+        };
         stats.valid_percent = valid_percent;
         stats.masked_pixels = StatCount::Float(masked_out);
         stats.valid_pixels = StatCount::Float(set.valid as f64);

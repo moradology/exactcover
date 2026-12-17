@@ -939,18 +939,25 @@ fn streaming_zonal_acc_is_order_independent_at_large_offset() {
 #[test]
 fn streaming_sum_is_exact_in_any_push_or_merge_order() {
     // Naive f64 accumulation loses the 0.5 to cancellation in most orders; the batch reducer
-    // (`zonal_stats_band`) sums exactly, so streaming must too for the two to agree.
-    let cells = [(1e16, 1.0), (1.0, 0.5), (-1e16, 1.0), (3.0, 0.25)];
+    // (`zonal_stats_band`) sums exactly, so streaming must too for the two to agree. The
+    // full-coverage `1.0` cannot join `1e16` in an exact f64 sum, in a push or in a merge.
+    let cells = [
+        (1e16, 1.0),
+        (1.0, 0.5),
+        (-1e16, 1.0),
+        (3.0, 0.25),
+        (1.0, 1.0),
+    ];
     let push = |acc: &mut StreamingZonalAcc, (v, cov): (f64, f64)| {
         acc.push(v, CellWeight::new(cov, cov).with_area_m2(cov), true)
             .unwrap();
     };
     let orders = [
-        [0, 1, 2, 3],
-        [2, 1, 0, 3],
-        [1, 3, 0, 2],
-        [0, 2, 3, 1],
-        [3, 2, 1, 0],
+        [0, 1, 2, 3, 4],
+        [2, 1, 0, 3, 4],
+        [1, 3, 0, 2, 4],
+        [0, 4, 2, 3, 1],
+        [4, 0, 3, 2, 1],
     ];
     for order in orders {
         let mut whole = StreamingZonalAcc::new(GeomKind::Polygon);
@@ -958,7 +965,7 @@ fn streaming_sum_is_exact_in_any_push_or_merge_order() {
             push(&mut whole, cells[i]);
         }
         let sum = whole.finish(None).sum;
-        assert_eq!(sum.to_bits(), 1.25f64.to_bits(), "order {order:?}");
+        assert_eq!(sum.to_bits(), 2.25f64.to_bits(), "order {order:?}");
         for split in 1..order.len() {
             let (mut left, mut right) = (
                 StreamingZonalAcc::new(GeomKind::Polygon),

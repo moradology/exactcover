@@ -20,6 +20,8 @@ fn parts(x: f64) -> (u64, usize) {
 #[derive(Clone, Debug)]
 pub(crate) struct Unsigned<const N: usize> {
     words: [u64; N],
+    /// Every word at or above `len` is zero. `Mass` keeps it exact (one past the top non-zero
+    /// word); `Products` only keeps it an upper bound, which `ProductSum::difference` trims.
     len: usize,
 }
 
@@ -50,21 +52,51 @@ impl<const N: usize> Unsigned<N> {
     // Add another fixed-point value of the same width, propagating carries.
     fn add_assign(&mut self, other: &Self) {
         let mut carry = 0u128;
-        for (a, &b) in self.words.iter_mut().zip(&other.words) {
-            carry += *a as u128 + b as u128;
-            *a = carry as u64;
+        let mut i = 0;
+        while i < other.len || (carry != 0 && i < N) {
+            carry += self.words[i] as u128 + other.words[i] as u128;
+            self.words[i] = carry as u64;
             carry >>= 64;
+            i += 1;
         }
         debug_assert_eq!(carry, 0, "fixed-point width covers usize::MAX terms");
-        self.len = self.len.max(other.len);
-        while self.len < N && self.words.get(self.len).is_some_and(|&w| w != 0) {
-            self.len += 1;
-        }
+        self.len = self.len.max(i);
     }
 
+    // Add `product << offset` as one three-word add with carry; a carry out of the
+    // third word (rare) ripples upward. `len` stays an upper bound on the top
+    // non-zero word, which is all `ProductSum` and `scaled` need.
+    #[inline]
     fn add_product(&mut self, product: u128, offset: usize) {
-        self.add_word(product as u64, offset);
-        self.add_word((product >> 64) as u64, offset + 64);
+        let i = offset / 64;
+        let sh = (offset % 64) as u32;
+        let lo = product as u64;
+        let hi = (product >> 64) as u64;
+        let w0 = lo << sh;
+        let w1 = (hi << sh) | ((lo >> 1) >> (63 - sh));
+        let w2 = (hi >> 1) >> (63 - sh);
+        let a = &mut self.words[i..i + 3];
+        let (s0, c0) = a[0].overflowing_add(w0);
+        let (t1, c1a) = a[1].overflowing_add(w1);
+        let (s1, c1b) = t1.overflowing_add(c0 as u64);
+        let (t2, c2a) = a[2].overflowing_add(w2);
+        let (s2, c2b) = t2.overflowing_add((c1a | c1b) as u64);
+        a[0] = s0;
+        a[1] = s1;
+        a[2] = s2;
+        if c2a | c2b {
+            let mut j = i + 3;
+            loop {
+                let (s, c) = self.words[j].overflowing_add(1);
+                self.words[j] = s;
+                j += 1;
+                if !c {
+                    break;
+                }
+            }
+            self.len = self.len.max(j);
+        }
+        self.len = self.len.max(i + 3);
     }
 
     fn cmp(&self, other: &Self) -> Ordering {
@@ -164,6 +196,10 @@ impl ProductSum {
         side.add_product(x as u128 * y as u128, i + j);
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        self.positive.len == 0 && self.negative.len == 0
+    }
+
     /// Add another exact sum. Exact, so merging partial sums in any grouping or order gives
     /// the same total as adding every product to one accumulator.
     pub(crate) fn merge(&mut self, other: &Self) {
@@ -172,13 +208,21 @@ impl ProductSum {
     }
 
     fn difference(self) -> (f64, u64, i32) {
-        let (mut big, small, sign) = if self.positive.cmp(&self.negative) == Ordering::Less {
+        // Words at or above both `len`s are zero, so only the low `n` take part.
+        let n = self.positive.len.max(self.negative.len);
+        let less = self.positive.words[..n]
+            .iter()
+            .rev()
+            .cmp(self.negative.words[..n].iter().rev())
+            == Ordering::Less;
+        let (mut big, small, sign) = if less {
             (self.negative, self.positive, -1.)
         } else {
             (self.positive, self.negative, 1.)
         };
+        big.len = n;
         let mut borrow = false;
-        for (a, b) in big.words.iter_mut().zip(small.words) {
+        for (a, &b) in big.words[..n].iter_mut().zip(&small.words[..n]) {
             let (diff, underflow) = a.overflowing_sub(b);
             let (result, carried) = diff.overflowing_sub(u64::from(borrow));
             *a = result;
