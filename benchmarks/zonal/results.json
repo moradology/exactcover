@@ -1,0 +1,541 @@
+{
+ "machine": {
+  "cpu": "AMD Ryzen Threadripper 3960X 24-Core Processor",
+  "core": "15",
+  "passes": 6,
+  "date": "2026-12-18T16:20:15Z",
+  "commit": "8ea6f1b (merged as 2b2de26)"
+ },
+ "versions": {
+  "0.3.0": {
+   "label": "0.3.0",
+   "sizeof": 192
+  },
+  "0.3.1": {
+   "label": "0.3.1",
+   "sizeof": 1272
+  },
+  "head": {
+   "label": "0.3.2",
+   "sizeof": 240
+  }
+ },
+ "cells": [
+  {
+   "workload": "push_all",
+   "dataset": "f32temp",
+   "guard": false,
+   "ns_per_cell": {
+    "0.3.0": 12.908,
+    "0.3.1": 15.429,
+    "head": 7.349
+   },
+   "pass_spread_ns": {
+    "0.3.0": 0.138,
+    "0.3.1": 0.139,
+    "head": 0.152
+   },
+   "sum_bits_match_0.3.1": true
+  },
+  {
+   "workload": "push_all",
+   "dataset": "u16refl",
+   "guard": false,
+   "ns_per_cell": {
+    "0.3.0": 12.933,
+    "0.3.1": 15.515,
+    "head": 7.408
+   },
+   "pass_spread_ns": {
+    "0.3.0": 0.136,
+    "0.3.1": 0.268,
+    "head": 0.12
+   },
+   "sum_bits_match_0.3.1": true
+  },
+  {
+   "workload": "push_all",
+   "dataset": "f64wide",
+   "guard": false,
+   "ns_per_cell": {
+    "0.3.0": 12.876,
+    "0.3.1": 20.806,
+    "head": 10.692
+   },
+   "pass_spread_ns": {
+    "0.3.0": 6.762,
+    "0.3.1": 0.469,
+    "head": 0.17
+   },
+   "sum_bits_match_0.3.1": true
+  },
+  {
+   "workload": "push_all",
+   "dataset": "f32edge",
+   "guard": false,
+   "ns_per_cell": {
+    "0.3.0": 12.916,
+    "0.3.1": 18.52,
+    "head": 7.411
+   },
+   "pass_spread_ns": {
+    "0.3.0": 0.154,
+    "0.3.1": 0.805,
+    "head": 0.075
+   },
+   "sum_bits_match_0.3.1": true
+  },
+  {
+   "workload": "push_all",
+   "dataset": "f32full",
+   "guard": false,
+   "ns_per_cell": {
+    "0.3.0": 12.918,
+    "0.3.1": 14.123,
+    "head": 6.2
+   },
+   "pass_spread_ns": {
+    "0.3.0": 0.131,
+    "0.3.1": 0.087,
+    "head": 0.05
+   },
+   "sum_bits_match_0.3.1": true
+  },
+  {
+   "workload": "zones64",
+   "dataset": "f32temp",
+   "guard": false,
+   "ns_per_cell": {
+    "0.3.0": 9.003,
+    "0.3.1": 18.062,
+    "head": 8.103
+   },
+   "pass_spread_ns": {
+    "0.3.0": 0.058,
+    "0.3.1": 0.178,
+    "head": 0.03
+   },
+   "sum_bits_match_0.3.1": true
+  },
+  {
+   "workload": "zones64",
+   "dataset": "u16refl",
+   "guard": false,
+   "ns_per_cell": {
+    "0.3.0": 9.02,
+    "0.3.1": 18.019,
+    "head": 8.122
+   },
+   "pass_spread_ns": {
+    "0.3.0": 0.121,
+    "0.3.1": 0.123,
+    "head": 0.072
+   },
+   "sum_bits_match_0.3.1": true
+  },
+  {
+   "workload": "zones64",
+   "dataset": "f64wide",
+   "guard": false,
+   "ns_per_cell": {
+    "0.3.0": 9.279,
+    "0.3.1": 23.511,
+    "head": 9.057
+   },
+   "pass_spread_ns": {
+    "0.3.0": 0.131,
+    "0.3.1": 0.248,
+    "head": 0.195
+   },
+   "sum_bits_match_0.3.1": true
+  },
+  {
+   "workload": "zones64",
+   "dataset": "f32edge",
+   "guard": false,
+   "ns_per_cell": {
+    "0.3.0": 9.132,
+    "0.3.1": 21.056,
+    "head": 8.687
+   },
+   "pass_spread_ns": {
+    "0.3.0": 8.453,
+    "0.3.1": 0.173,
+    "head": 0.057
+   },
+   "sum_bits_match_0.3.1": true
+  },
+  {
+   "workload": "zones64",
+   "dataset": "f32full",
+   "guard": false,
+   "ns_per_cell": {
+    "0.3.0": 8.983,
+    "0.3.1": 16.81,
+    "head": 7.027
+   },
+   "pass_spread_ns": {
+    "0.3.0": 0.067,
+    "0.3.1": 0.373,
+    "head": 0.039
+   },
+   "sum_bits_match_0.3.1": true
+  },
+  {
+   "workload": "zones4",
+   "dataset": "f32temp",
+   "guard": false,
+   "ns_per_cell": {
+    "0.3.0": 14.945,
+    "0.3.1": 60.293,
+    "head": 14.791
+   },
+   "pass_spread_ns": {
+    "0.3.0": 0.218,
+    "0.3.1": 1.524,
+    "head": 0.274
+   },
+   "sum_bits_match_0.3.1": true
+  },
+  {
+   "workload": "zones4",
+   "dataset": "u16refl",
+   "guard": false,
+   "ns_per_cell": {
+    "0.3.0": 15.036,
+    "0.3.1": 60.477,
+    "head": 14.549
+   },
+   "pass_spread_ns": {
+    "0.3.0": 0.425,
+    "0.3.1": 0.897,
+    "head": 0.18
+   },
+   "sum_bits_match_0.3.1": true
+  },
+  {
+   "workload": "zones4",
+   "dataset": "f64wide",
+   "guard": false,
+   "ns_per_cell": {
+    "0.3.0": 15.059,
+    "0.3.1": 65.017,
+    "head": 15.344
+   },
+   "pass_spread_ns": {
+    "0.3.0": 0.258,
+    "0.3.1": 1.174,
+    "head": 0.155
+   },
+   "sum_bits_match_0.3.1": true
+  },
+  {
+   "workload": "zones4",
+   "dataset": "f32edge",
+   "guard": false,
+   "ns_per_cell": {
+    "0.3.0": 16.67,
+    "0.3.1": 64.762,
+    "head": 17.015
+   },
+   "pass_spread_ns": {
+    "0.3.0": 1.886,
+    "0.3.1": 1.659,
+    "head": 11.662
+   },
+   "sum_bits_match_0.3.1": true
+  },
+  {
+   "workload": "zones4",
+   "dataset": "f32full",
+   "guard": false,
+   "ns_per_cell": {
+    "0.3.0": 14.77,
+    "0.3.1": 58.02,
+    "head": 13.187
+   },
+   "pass_spread_ns": {
+    "0.3.0": 0.242,
+    "0.3.1": 0.727,
+    "head": 0.733
+   },
+   "sum_bits_match_0.3.1": true
+  },
+  {
+   "workload": "strips4096",
+   "dataset": "f32temp",
+   "guard": false,
+   "ns_per_cell": {
+    "0.3.0": 12.912,
+    "0.3.1": 15.191,
+    "head": 8.069
+   },
+   "pass_spread_ns": {
+    "0.3.0": 0.042,
+    "0.3.1": 0.165,
+    "head": 0.05
+   },
+   "sum_bits_match_0.3.1": true
+  },
+  {
+   "workload": "strips4096",
+   "dataset": "u16refl",
+   "guard": false,
+   "ns_per_cell": {
+    "0.3.0": 12.907,
+    "0.3.1": 15.215,
+    "head": 8.098
+   },
+   "pass_spread_ns": {
+    "0.3.0": 0.032,
+    "0.3.1": 0.135,
+    "head": 0.096
+   },
+   "sum_bits_match_0.3.1": true
+  },
+  {
+   "workload": "strips4096",
+   "dataset": "f64wide",
+   "guard": false,
+   "ns_per_cell": {
+    "0.3.0": 12.871,
+    "0.3.1": 20.696,
+    "head": 8.88
+   },
+   "pass_spread_ns": {
+    "0.3.0": 0.276,
+    "0.3.1": 0.468,
+    "head": 0.152
+   },
+   "sum_bits_match_0.3.1": true
+  },
+  {
+   "workload": "strips4096",
+   "dataset": "f32edge",
+   "guard": false,
+   "ns_per_cell": {
+    "0.3.0": 12.815,
+    "0.3.1": 18.134,
+    "head": 7.628
+   },
+   "pass_spread_ns": {
+    "0.3.0": 0.182,
+    "0.3.1": 0.298,
+    "head": 0.051
+   },
+   "sum_bits_match_0.3.1": true
+  },
+  {
+   "workload": "strips4096",
+   "dataset": "f32full",
+   "guard": false,
+   "ns_per_cell": {
+    "0.3.0": 12.837,
+    "0.3.1": 13.974,
+    "head": 7.161
+   },
+   "pass_spread_ns": {
+    "0.3.0": 0.208,
+    "0.3.1": 0.158,
+    "head": 0.032
+   },
+   "sum_bits_match_0.3.1": true
+  },
+  {
+   "workload": "slices4096",
+   "dataset": "f32temp",
+   "guard": false,
+   "ns_per_cell": {
+    "0.3.0": 8.829,
+    "0.3.1": 13.805,
+    "head": 7.729
+   },
+   "pass_spread_ns": {
+    "0.3.0": 0.122,
+    "0.3.1": 0.202,
+    "head": 0.076
+   },
+   "sum_bits_match_0.3.1": true
+  },
+  {
+   "workload": "slices4096",
+   "dataset": "u16refl",
+   "guard": false,
+   "ns_per_cell": {
+    "0.3.0": 8.791,
+    "0.3.1": 13.69,
+    "head": 7.681
+   },
+   "pass_spread_ns": {
+    "0.3.0": 0.087,
+    "0.3.1": 0.18,
+    "head": 0.089
+   },
+   "sum_bits_match_0.3.1": true
+  },
+  {
+   "workload": "slices4096",
+   "dataset": "f64wide",
+   "guard": false,
+   "ns_per_cell": {
+    "0.3.0": 8.825,
+    "0.3.1": 17.407,
+    "head": 8.518
+   },
+   "pass_spread_ns": {
+    "0.3.0": 0.073,
+    "0.3.1": 0.146,
+    "head": 0.142
+   },
+   "sum_bits_match_0.3.1": true
+  },
+  {
+   "workload": "slices4096",
+   "dataset": "f32edge",
+   "guard": false,
+   "ns_per_cell": {
+    "0.3.0": 8.795,
+    "0.3.1": 16.461,
+    "head": 7.694
+   },
+   "pass_spread_ns": {
+    "0.3.0": 0.049,
+    "0.3.1": 0.422,
+    "head": 0.193
+   },
+   "sum_bits_match_0.3.1": true
+  },
+  {
+   "workload": "slices4096",
+   "dataset": "f32full",
+   "guard": false,
+   "ns_per_cell": {
+    "0.3.0": 8.845,
+    "0.3.1": 12.669,
+    "head": 6.714
+   },
+   "pass_spread_ns": {
+    "0.3.0": 0.139,
+    "0.3.1": 0.105,
+    "head": 0.053
+   },
+   "sum_bits_match_0.3.1": true
+  },
+  {
+   "workload": "batch",
+   "dataset": "f32temp",
+   "guard": false,
+   "ns_per_cell": {
+    "0.3.0": 36.212,
+    "0.3.1": 36.344,
+    "head": 31.875
+   },
+   "pass_spread_ns": {
+    "0.3.0": 1.308,
+    "0.3.1": 1.623,
+    "head": 0.908
+   },
+   "sum_bits_match_0.3.1": true
+  },
+  {
+   "workload": "push_all",
+   "dataset": "f32sentinel",
+   "guard": true,
+   "ns_per_cell": {
+    "0.3.0": 12.86,
+    "0.3.1": 15.504,
+    "head": 8.075
+   },
+   "pass_spread_ns": {
+    "0.3.0": 0.072,
+    "0.3.1": 0.181,
+    "head": 0.021
+   },
+   "sum_bits_match_0.3.1": true
+  },
+  {
+   "workload": "zones4",
+   "dataset": "f32sentinel",
+   "guard": true,
+   "ns_per_cell": {
+    "0.3.0": 15.092,
+    "0.3.1": 61.096,
+    "head": 15.106
+   },
+   "pass_spread_ns": {
+    "0.3.0": 0.157,
+    "0.3.1": 1.242,
+    "head": 0.116
+   },
+   "sum_bits_match_0.3.1": true
+  },
+  {
+   "workload": "zones64",
+   "dataset": "f32zonestart",
+   "guard": true,
+   "ns_per_cell": {
+    "0.3.0": 8.805,
+    "0.3.1": 17.928,
+    "head": 9.509
+   },
+   "pass_spread_ns": {
+    "0.3.0": 0.144,
+    "0.3.1": 0.346,
+    "head": 0.143
+   },
+   "sum_bits_match_0.3.1": true
+  },
+  {
+   "workload": "zones4",
+   "dataset": "f32zonestart",
+   "guard": true,
+   "ns_per_cell": {
+    "0.3.0": 14.889,
+    "0.3.1": 60.592,
+    "head": 15.145
+   },
+   "pass_spread_ns": {
+    "0.3.0": 0.235,
+    "0.3.1": 1.087,
+    "head": 0.074
+   },
+   "sum_bits_match_0.3.1": true
+  },
+  {
+   "workload": "push_all",
+   "dataset": "f64full",
+   "guard": true,
+   "ns_per_cell": {
+    "0.3.0": 23.667,
+    "0.3.1": 28.894,
+    "head": 21.896
+   },
+   "pass_spread_ns": {
+    "0.3.0": 0.164,
+    "0.3.1": 0.336,
+    "head": 0.267
+   },
+   "sum_bits_match_0.3.1": true
+  },
+  {
+   "workload": "zones4",
+   "dataset": "f64full",
+   "guard": true,
+   "ns_per_cell": {
+    "0.3.0": 16.485,
+    "0.3.1": 70.155,
+    "head": 64.291
+   },
+   "pass_spread_ns": {
+    "0.3.0": 0.175,
+    "0.3.1": 1.148,
+    "head": 0.381
+   },
+   "sum_bits_match_0.3.1": true
+  }
+ ],
+ "streaming_geomean_vs_0.3.0": {
+  "0.3.1": 1.884,
+  "head": 0.775
+ }
+}

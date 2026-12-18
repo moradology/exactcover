@@ -28,7 +28,7 @@ ax.add_patch(clip); im.set_clip_path(clip)
 ax.plot(lx[1:-1], ly[1:-1], color=PURPLE, lw=2.4, zorder=3)
 ax.plot([fx[-1], x1], [fy[-1], fy[-1]], color=PURPLE, lw=2.4, alpha=.5, ls=(0, (1, 3)), zorder=3)
 ax.plot([fx[0], fx[0]], [ylo, fy[0]], color=PURPLE, lw=2.4, alpha=.5, ls=(0, (1, 3)), zorder=3)
-off = {"exactcover (1 thread)": (12, 8), "exactcover (parallel)": (-8, -22), "GDAL rasterize (cell centre)": (10, 8),
+off = {"exactcover (1 thread)": (12, 8), "exactcover (parallel)": (-8, -22), "GDAL rasterize (cell centre)": (-95, 14),
        "GDAL all_touched": (10, -18), "GDAL 2x2 supersample": (-6, -20), "GDAL 4x4 supersample": (-30, 12), "GDAL 8x8 supersample": (10, 8),
        "exactextract 0.3.0 (C++ core)": (10, 8)}
 for k, (x, y) in pts.items():

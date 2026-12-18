@@ -1,0 +1,16 @@
+[package]
+name = "exactcover-zonal-bench"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Standalone: keeps the benchmark out of the library build. run.sh builds this crate once per
+# exactcover version, rewriting the path below to that version's source.
+[workspace]
+
+[dependencies]
+exactcover = { path = "../../..", default-features = false }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1

@@ -3,79 +3,79 @@
   "exactcover (1 thread)": {
    "mae_per_boundary_cell": 2.409856187393239e-15,
    "max_abs": 5.684341886080802e-14,
-   "us_total": 3516
+   "us_total": 3664
   },
   "exactextract 0.3.0 (C++ core)": {
    "mae_per_boundary_cell": 9.40889496368088e-09,
    "max_abs": 6.007992758849667e-08,
-   "us_total": 8911
+   "us_total": 8676
   },
   "GDAL rasterize (cell centre)": {
    "mae_per_boundary_cell": 0.21148760667716587,
    "max_abs": 0.9346176449207522,
-   "us_total": 1842
+   "us_total": 1949
   },
   "GDAL 2x2 supersample": {
    "mae_per_boundary_cell": 0.07708315445216557,
    "max_abs": 0.520070635805491,
-   "us_total": 3860
+   "us_total": 3689
   },
   "GDAL 4x4 supersample": {
    "mae_per_boundary_cell": 0.02738770233305362,
    "max_abs": 0.20359323088679193,
-   "us_total": 9171
+   "us_total": 9280
   },
   "GDAL 8x8 supersample": {
    "mae_per_boundary_cell": 0.009717648074557682,
    "max_abs": 0.12182191443128465,
-   "us_total": 21978
+   "us_total": 20427
   },
   "GDAL 16x16 supersample": {
    "mae_per_boundary_cell": 0.00327055251825971,
    "max_abs": 0.0376832499336002,
-   "us_total": 57248
+   "us_total": 54030
   },
   "GDAL all_touched": {
    "mae_per_boundary_cell": 0.4979919644293964,
    "max_abs": 0.9999999981085085,
-   "us_total": 2864
+   "us_total": 3364
   }
  },
  "1024": {
   "exactcover (1 thread)": {
    "mae_per_boundary_cell": 1.5764976231122816e-14,
    "max_abs": 3.410605131648481e-13,
-   "us_total": 27771
+   "us_total": 29504
   },
   "exactextract 0.3.0 (C++ core)": {
    "mae_per_boundary_cell": 9.395019513535944e-09,
    "max_abs": 5.382268930542722e-08,
-   "us_total": 46143
+   "us_total": 43939
   },
   "GDAL rasterize (cell centre)": {
    "mae_per_boundary_cell": 0.20205267618033715,
    "max_abs": 0.924213416394758,
-   "us_total": 11472
+   "us_total": 11396
   },
   "GDAL 2x2 supersample": {
    "mae_per_boundary_cell": 0.07389346227852278,
    "max_abs": 0.4080611205122511,
-   "us_total": 27331
+   "us_total": 25130
   },
   "GDAL 4x4 supersample": {
    "mae_per_boundary_cell": 0.025931282187569443,
    "max_abs": 0.1943527207367879,
-   "us_total": 111614
+   "us_total": 109289
   },
   "GDAL 8x8 supersample": {
    "mae_per_boundary_cell": 0.008861175099489976,
    "max_abs": 0.09387464779879995,
-   "us_total": 308323
+   "us_total": 314460
   },
   "GDAL all_touched": {
    "mae_per_boundary_cell": 0.5004205887690092,
    "max_abs": 0.9999999929415332,
-   "us_total": 13779
+   "us_total": 13687
   }
  }
 }
