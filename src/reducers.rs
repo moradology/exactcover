@@ -1126,12 +1126,26 @@ pub fn weighted_valid_percent_and_masked(
         }
     } else {
         let total_touched = valid_pixels + masked_pixels;
-        let vp = if total_touched > 0 {
-            ((valid_pixels as f64 / total_touched as f64) * 100.0).min(100.0)
+        let vp = if masked_pixels == 0 && valid_pixels > 0 {
+            // `n / n` is exactly 1: the general formula gives 100 too, without the division.
+            100.0
+        } else if total_touched > 0 {
+            ((count_f64(valid_pixels) / count_f64(total_touched)) * 100.0).min(100.0)
         } else {
             0.0
         };
-        (vp, masked_pixels as f64)
+        (vp, count_f64(masked_pixels))
+    }
+}
+
+/// `n as f64`, through a signed conversion whenever `n` fits one: the same rounding of the
+/// same integer, in one instruction on x86-64, where an unsigned 64-bit conversion takes
+/// several.
+#[inline(always)]
+fn count_f64(n: usize) -> f64 {
+    match i64::try_from(n) {
+        Ok(n) => n as f64,
+        Err(_) => n as f64,
     }
 }
 
@@ -1184,7 +1198,7 @@ impl CellWeight {
             ("area", self.area_m2),
             ("length", self.length_m),
         ] {
-            if !(value.is_finite() && value >= 0.0) {
+            if !(0.0..=f64::MAX).contains(&value) {
                 return Err(Error::InvalidMeasure { what, value });
             }
         }
@@ -1241,52 +1255,145 @@ impl From<ValidCellWeight> for CellWeight {
 /// keeps magnitudes bounded in `[0, 2)` without overflow or underflow.
 #[inline(always)]
 fn normal_pow2_scale(x: f64) -> f64 {
-    let bits = x.abs().to_bits();
-    let exp = ((bits >> 52) & 0x7ff) as i32;
-    if exp == 0 {
-        f64::MIN_POSITIVE
-    } else if exp >= 0x7fe {
-        f64::from_bits(0x7fe0_0000_0000_0000)
+    // Round the bit pattern up to a whole exponent (zero fraction), then clamp: subnormals and
+    // zero rise to 2^-1022, and 2^1024 and above (including infinity) fall to 2^1023.
+    const FRACTION: u64 = (1 << 52) - 1;
+    let bits = (x.abs().to_bits() + FRACTION) & !FRACTION;
+    f64::from_bits(bits.clamp(1 << 52, 0x7fe << 52))
+}
+
+/// `scale.mul_add(x, y)` for a power-of-two `scale`. The product is exact while it stays
+/// normal (or is zero), and then one rounded add is the fused result; only the rest calls
+/// `mul_add`, which is a library routine where the target has no fused multiply-add.
+#[inline(always)]
+fn pow2_mul_add(scale: f64, x: f64, y: f64) -> f64 {
+    let p = scale * x;
+    if (f64::MIN_POSITIVE..=f64::MAX).contains(&p.abs()) || x == 0.0 {
+        p + y
     } else {
-        let ceil_exp = exp + i32::from((bits & 0x000f_ffff_ffff_ffff) != 0);
-        f64::from_bits((ceil_exp as u64) << 52)
+        scale.mul_add(x, y)
     }
 }
 
-#[derive(Debug, Clone, Default)]
-struct PixelSet {
-    valid: usize,
-    masked: usize,
-    min: Option<f64>,
-    max: Option<f64>,
+/// `1 / scale` for a scale from [`normal_pow2_scale`], exactly (2^-1023, for 2^1023, is
+/// subnormal but exact), without a division: the exponent is negated. Multiplying by it rounds
+/// exactly as dividing by `scale` does, since both round the same real number once.
+#[inline(always)]
+fn pow2_inverse(scale: f64) -> f64 {
+    f64::from_bits(((2046 << 52) - scale.to_bits()).max(1 << 51))
 }
 
-impl PixelSet {
-    fn push(&mut self, v: f64) {
-        self.valid += 1;
-        self.min = Some(self.min.map_or(v, |m| m.min(v)));
-        self.max = Some(self.max.map_or(v, |m| m.max(v)));
+/// `m.min(v)` for a non-NaN `v`. On x86-64 that is `minsd`, which keeps `m` only when it is
+/// smaller (on a tie, `0.0` against `-0.0` included, it gives `v`), so it is written out to
+/// skip the NaN handling `f64::min` spends instructions on. Elsewhere (aarch64, wasm32)
+/// `f64::min` itself, whose choice between `0.0` and `-0.0` is the target's: the same call in
+/// the same order as 0.3.1, so the extrema match it bit for bit there too.
+#[inline(always)]
+fn finite_min(m: f64, v: f64) -> f64 {
+    if cfg!(target_arch = "x86_64") {
+        if m < v { m } else { v }
+    } else {
+        m.min(v)
+    }
+}
+
+/// `m.max(v)` for a non-NaN `v`, as [`finite_min`] does `min`.
+#[inline(always)]
+fn finite_max(m: f64, v: f64) -> f64 {
+    if cfg!(target_arch = "x86_64") {
+        if m > v { m } else { v }
+    } else {
+        m.max(v)
+    }
+}
+
+/// Valid and masked cell counts and extrema over the pushed values (always finite), for every
+/// cell and for the pixel set.
+#[derive(Debug, Clone)]
+struct Cells {
+    /// Valid cells in the pixel set, and outside it.
+    inside: usize,
+    outside: usize,
+    /// Masked cells, all of them and those in the pixel set.
+    masked: usize,
+    masked_inside: usize,
+    /// Extrema over every valid cell: `+inf` / `-inf` until the first, so updates need no
+    /// branch.
+    min: f64,
+    max: f64,
+    /// The pixel set's extrema, kept apart only once `outside > 0`: until then they are `min`
+    /// and `max`, which saw the same values in the same order, so a zone inside its pixel set
+    /// updates one pair per cell.
+    inside_min: f64,
+    inside_max: f64,
+}
+
+impl Default for Cells {
+    fn default() -> Self {
+        Self {
+            inside: 0,
+            outside: 0,
+            masked: 0,
+            masked_inside: 0,
+            min: f64::INFINITY,
+            max: f64::NEG_INFINITY,
+            inside_min: f64::INFINITY,
+            inside_max: f64::NEG_INFINITY,
+        }
+    }
+}
+
+impl Cells {
+    #[inline(always)]
+    fn push(&mut self, v: f64, in_pixel_set: bool) {
+        if in_pixel_set {
+            self.inside += 1;
+            if self.outside != 0 {
+                self.inside_min = finite_min(self.inside_min, v);
+                self.inside_max = finite_max(self.inside_max, v);
+            }
+        } else {
+            if self.outside == 0 {
+                (self.inside_min, self.inside_max) = (self.min, self.max);
+            }
+            self.outside += 1;
+        }
+        self.min = finite_min(self.min, v);
+        self.max = finite_max(self.max, v);
+    }
+
+    fn inside_extrema(&self) -> (f64, f64) {
+        if self.outside == 0 {
+            (self.min, self.max)
+        } else {
+            (self.inside_min, self.inside_max)
+        }
     }
 
     fn merge(&mut self, other: &Self) {
-        self.valid += other.valid;
+        let (min, max) = self.inside_extrema();
+        let (other_min, other_max) = other.inside_extrema();
+        (self.inside_min, self.inside_max) = (min.min(other_min), max.max(other_max));
+        self.min = self.min.min(other.min);
+        self.max = self.max.max(other.max);
+        self.inside += other.inside;
+        self.outside += other.outside;
         self.masked += other.masked;
-        if let Some(v) = other.min {
-            self.min = Some(self.min.map_or(v, |m| m.min(v)));
-        }
-        if let Some(v) = other.max {
-            self.max = Some(self.max.map_or(v, |m| m.max(v)));
+        self.masked_inside += other.masked_inside;
+    }
+
+    /// The cells the statistics describe: the pixel set, or every cell when the set has no
+    /// valid cell (`residual`). Returns `(valid, masked, min, max, residual)`.
+    #[inline(always)]
+    fn set(&self) -> (usize, usize, f64, f64, bool) {
+        if self.inside == 0 {
+            let valid = self.outside;
+            (valid, self.masked, self.min, self.max, true)
+        } else {
+            let (min, max) = self.inside_extrema();
+            (self.inside, self.masked_inside, min, max, false)
         }
     }
-}
-
-/// `a + b` if it is exact in `f64` (TwoSum error zero); `None` if it rounds or overflows.
-#[inline]
-fn exact_f64_add(a: f64, b: f64) -> Option<f64> {
-    let s = a + b;
-    let b_part = s - a;
-    let err = (a - (s - b_part)) + (b - b_part);
-    (err == 0.0).then_some(s)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1295,20 +1402,22 @@ struct CoverageTotals {
     /// Exact `Σ cov·v`, so streaming, merged and batch ([`zonal_stats_band`]) sums agree
     /// bit-for-bit regardless of push or merge order.
     sum_cov: ProductSum,
-    /// Full-coverage terms summed in plain `f64` while that sum is still exact. The streaming
-    /// sum is exactly `sum_fast + sum_cov`; `finish` rounds it once.
-    sum_fast: f64,
     area_m2: f64,
     length_m: f64,
     /// Power-of-two weight normalization scale (`0.0` until the first positive-weight sample).
     w_scale: f64,
+    /// `1 / w_scale` once set, exact: per-cell normalization multiplies by it, which rounds
+    /// exactly as dividing by `w_scale` would (both round `x · 2^-k` once).
+    w_inv: f64,
     /// Normalized sum of `w_i / w_scale` over positive-weight samples.
     w_total: f64,
-    /// First positive-weight sample (re-centering anchor).
-    w_anchor: Option<f64>,
+    /// First positive-weight sample (re-centering anchor); meaningful once `w_scale > 0`.
+    w_anchor: f64,
     /// Power-of-two value normalization scale (`0.0` while all positive-weight samples equal
     /// `w_anchor`).
     v_scale: f64,
+    /// `1 / v_scale` once set, exact like `w_inv`.
+    v_inv: f64,
     /// Weighted mean of `(v_i - anchor) / v_scale`.
     w_mean: f64,
     /// Weighted sum of `(w_i / w_scale) * ((v_i - anchor) / v_scale - w_mean)^2`.
@@ -1316,14 +1425,18 @@ struct CoverageTotals {
 }
 
 impl CoverageTotals {
+    // Always inlined, like the public per-cell pushes: a call per cell would keep the whole
+    // accumulator in memory, and the moment updates below are a latency chain.
+    #[inline(always)]
     fn push(&mut self, v: f64, w: CellWeight) {
+        self.sum_cov.add(w.cov, v);
+        self.push_rest(v, w);
+    }
+
+    // Everything [`Self::push`] does but the exact sum.
+    #[inline(always)]
+    fn push_rest(&mut self, v: f64, w: CellWeight) {
         self.count_cov += w.cov;
-        // A full-coverage term is just `v`. Most cells are interior, so keep those in `f64`
-        // while that sum stays exact, and send anything else to the exact accumulator.
-        match exact_f64_add(self.sum_fast, v) {
-            Some(s) if w.cov == 1.0 => self.sum_fast = s,
-            _ => self.sum_cov.add(w.cov, v),
-        }
         self.area_m2 += w.area_m2;
         self.length_m += w.length_m;
         if w.weight > 0.0 {
@@ -1334,15 +1447,16 @@ impl CoverageTotals {
     fn merge(&mut self, other: &Self) {
         self.count_cov += other.count_cov;
         self.sum_cov.merge(&other.sum_cov);
-        match exact_f64_add(self.sum_fast, other.sum_fast) {
-            Some(s) => self.sum_fast = s,
-            None => self.sum_cov.add(other.sum_fast, 1.0),
-        }
         self.area_m2 += other.area_m2;
         self.length_m += other.length_m;
 
-        let Some(right) = other.w_anchor else { return };
-        let left = *self.w_anchor.get_or_insert(right);
+        if other.w_scale == 0.0 {
+            return;
+        }
+        if self.w_scale == 0.0 {
+            self.w_anchor = other.w_anchor;
+        }
+        let (left, right) = (self.w_anchor, other.w_anchor);
         // Express both groups relative to the left anchor in common power-of-two
         // units before combining their within-group and between-group variance.
         let diff = right - left;
@@ -1362,8 +1476,11 @@ impl CoverageTotals {
         let (b, mean_b, m2_b) = normalize(other);
         let delta = offset + (mean_b - mean_a);
         self.w_scale = weight_scale;
+        self.w_inv = pow2_inverse(weight_scale);
         self.w_total = a + b;
+        // At least 2^-1022 (`normal_pow2_scale`), so the reciprocal is finite and exact.
         self.v_scale = scale;
+        self.v_inv = pow2_inverse(scale);
         self.w_mean = mean_a + delta * (b / self.w_total);
         let cross = a.min(b) * (a.max(b) / self.w_total);
         self.w_m2 = m2_a + m2_b + cross * delta * delta;
@@ -1371,46 +1488,51 @@ impl CoverageTotals {
 
     #[inline(always)]
     fn push_weighted_moment(&mut self, v: f64, weight: f64) {
-        if self.w_scale == 0.0 {
-            self.w_scale = normal_pow2_scale(weight);
-        } else if weight > self.w_scale || self.w_total > 1e100 {
+        // `weight > 0`, so the first sample (`w_scale == 0`) takes this branch and sets the
+        // scale to `normal_pow2_scale(weight)`. Later the new scale is at least twice the old
+        // one, or equal at the 2^1023 cap, where setting it again changes nothing.
+        if weight > self.w_scale || self.w_total > 1e100 {
             let new_scale = normal_pow2_scale(weight.max(self.w_scale * 2.0));
-            if new_scale > self.w_scale {
-                let r = self.w_scale / new_scale;
+            let new_inv = pow2_inverse(new_scale);
+            if self.w_scale == 0.0 {
+                self.w_anchor = v;
+            } else if new_scale > self.w_scale {
+                let r = self.w_scale * new_inv;
                 self.w_total *= r;
                 self.w_m2 *= r;
-                self.w_scale = new_scale;
             }
+            self.w_scale = new_scale;
+            self.w_inv = new_inv;
         }
-        let wn = weight / self.w_scale;
+        let wn = weight * self.w_inv;
 
-        let anchor = *self.w_anchor.get_or_insert(v);
+        let anchor = self.w_anchor;
         if v == anchor && self.v_scale == 0.0 {
             self.w_total += wn;
             return;
         }
 
+        // `v - anchor` may overflow to infinity (never NaN), which always rescales: its scale is
+        // 2^1023, as `f64::MAX`'s is.
         let raw_diff = v - anchor;
-        let mag = if raw_diff.is_finite() {
-            raw_diff.abs()
-        } else {
-            f64::MAX
-        };
-        if mag > self.v_scale {
-            let new_scale = normal_pow2_scale(mag);
+        let u = if raw_diff.abs() > self.v_scale {
+            let new_scale = normal_pow2_scale(raw_diff);
+            let new_inv = pow2_inverse(new_scale);
             if self.v_scale > 0.0 && new_scale > self.v_scale {
-                let r = self.v_scale / new_scale;
+                let r = self.v_scale * new_inv;
                 self.w_mean *= r;
                 // Multiply sequentially so `r * r` cannot underflow prematurely when `r < 1e-154`.
                 self.w_m2 = (self.w_m2 * r) * r;
             }
             self.v_scale = new_scale;
-        }
-
-        let u = if raw_diff.is_finite() {
-            raw_diff / self.v_scale
+            self.v_inv = new_inv;
+            if raw_diff.is_finite() {
+                raw_diff * self.v_inv
+            } else {
+                (v * self.v_inv) - (anchor * self.v_inv)
+            }
         } else {
-            (v / self.v_scale) - (anchor / self.v_scale)
+            raw_diff * self.v_inv
         };
 
         let new_w = self.w_total + wn;
@@ -1448,8 +1570,7 @@ impl CoverageTotals {
 #[derive(Debug, Clone)]
 pub struct StreamingZonalAcc {
     kind: GeomKind,
-    strict: PixelSet,
-    all: PixelSet,
+    cells: Cells,
     totals: CoverageTotals,
 }
 
@@ -1459,8 +1580,7 @@ impl StreamingZonalAcc {
     pub fn new(kind: GeomKind) -> Self {
         Self {
             kind,
-            strict: PixelSet::default(),
-            all: PixelSet::default(),
+            cells: Cells::default(),
             totals: CoverageTotals::default(),
         }
     }
@@ -1485,8 +1605,7 @@ impl StreamingZonalAcc {
                 "cannot merge different geometry kinds".into(),
             ));
         }
-        self.strict.merge(&other.strict);
-        self.all.merge(&other.all);
+        self.cells.merge(&other.cells);
         self.totals.merge(&other.totals);
         Ok(())
     }
@@ -1495,13 +1614,13 @@ impl StreamingZonalAcc {
     /// in the pixel set.
     #[inline]
     pub fn push_masked(&mut self, all: usize, in_set: usize) {
-        self.all.masked += all;
-        self.strict.masked += in_set;
+        self.cells.masked += all;
+        self.cells.masked_inside += in_set;
     }
 
     /// Push one cell value with its weights. A non-finite `v` counts as masked. Fails (without
     /// recording anything) when a weight is negative or non-finite.
-    #[inline]
+    #[inline(always)]
     pub fn push(&mut self, v: f64, w: CellWeight, in_pixel_set: bool) -> Result<()> {
         let valid = ValidCellWeight::new(w)?;
         self.push_valid(v, valid, in_pixel_set);
@@ -1518,7 +1637,7 @@ impl StreamingZonalAcc {
 
     /// Infallible fast path for [`Self::push`] using a pre-validated [`ValidCellWeight`], avoiding
     /// per-pixel finiteness/sign checks in tight loops.
-    #[inline]
+    #[inline(always)]
     pub fn push_valid(&mut self, v: f64, w: ValidCellWeight, in_pixel_set: bool) {
         if w.0.cov <= COV_EPS {
             return;
@@ -1527,11 +1646,45 @@ impl StreamingZonalAcc {
             self.push_masked(1, usize::from(in_pixel_set));
             return;
         }
-        self.totals.push(v, w.0);
-        self.all.push(v);
-        if in_pixel_set {
-            self.strict.push(v);
+        if !self.totals.sum_cov.add_inline(w.0.cov, v) {
+            // The whole accumulator goes through the call and comes back, so no value is live
+            // across it and the per-cell state stays in registers (see `add_inline`).
+            let acc = std::mem::replace(self, Self::new(self.kind));
+            let CellWeight {
+                cov,
+                weight,
+                area_m2,
+                length_m,
+            } = w.0;
+            *self = acc.pushed_outside(v, cov, weight, area_m2, length_m, in_pixel_set);
+            return;
         }
+        self.totals.push_rest(v, w.0);
+        self.cells.push(v, in_pixel_set);
+    }
+
+    // `push_valid` for a finite value whose product the exact sum's registers do not hold.
+    // The weight comes as plain numbers, which travel in registers.
+    #[cold]
+    #[inline(never)]
+    fn pushed_outside(
+        mut self,
+        v: f64,
+        cov: f64,
+        weight: f64,
+        area_m2: f64,
+        length_m: f64,
+        in_pixel_set: bool,
+    ) -> Self {
+        let w = CellWeight {
+            cov,
+            weight,
+            area_m2,
+            length_m,
+        };
+        self.totals.push(v, w);
+        self.cells.push(v, in_pixel_set);
+        self
     }
 
     /// Infallible fast path for [`Self::push_coverage`] using a pre-validated [`ValidCellWeight`].
@@ -1565,10 +1718,20 @@ impl StreamingZonalAcc {
     /// The statistics so far. `total_geom_area_px` is the zone's full polygon area in squared
     /// pixels, for `masked_pixels` / `valid_percent` (exact unrounded `f64`). Histogram, quantiles
     /// and distinct-value statistics are not tracked and stay empty.
+    // Always inlined (as 0.3.0's was by default), so a per-zone caller keeps the accumulator
+    // in registers and drops the statistics it never reads.
+    #[inline(always)]
     pub fn finish(&self, total_geom_area_px: Option<f64>) -> BandStats {
-        let residual = self.strict.valid == 0;
-        let set = if residual { &self.all } else { &self.strict };
+        let (valid, masked, min, max, residual) = self.cells.set();
         let totals = &self.totals;
+        // Round the exact sum before `stats` exists: no call that might unwind (and so need
+        // to drop `stats`) runs while it is being filled, which keeps it out of memory when
+        // `finish` is inlined and only some fields are used.
+        let sum = if valid == 0 {
+            0.0
+        } else {
+            totals.sum_cov.value()
+        };
         let mut stats = BandStats {
             min: None,
             max: None,
@@ -1587,46 +1750,37 @@ impl StreamingZonalAcc {
             histogram: None,
             categories: None,
             measure: measure(self.kind, 0.0, 0.0),
-            residual_pixel_set: residual && set.valid > 0,
+            residual_pixel_set: residual && valid > 0,
         };
-        if set.valid == 0 {
+        if valid == 0 {
             stats.masked_pixels = StatCount::Float(
                 total_geom_area_px
                     .filter(|&a| a > COV_EPS)
-                    .unwrap_or(set.masked as f64),
+                    .unwrap_or(count_f64(masked)),
             );
             return stats;
         }
-        let (valid_percent, masked_out) = weighted_valid_percent_and_masked(
-            totals.count_cov,
-            set.valid,
-            set.masked,
-            total_geom_area_px,
-        );
-        stats.min = set.min.map(StatScalar::F64);
-        stats.max = set.max.map(StatScalar::F64);
+        let (valid_percent, masked_out) =
+            weighted_valid_percent_and_masked(totals.count_cov, valid, masked, total_geom_area_px);
+        // `valid > 0` here, so the extrema are set.
+        stats.min = Some(StatScalar::F64(min));
+        stats.max = Some(StatScalar::F64(max));
         if totals.w_total > 0.0 {
-            let anchor = totals.w_anchor.unwrap_or(0.0);
+            let anchor = totals.w_anchor;
             let mean = if totals.v_scale == 0.0 {
                 anchor
             } else {
-                totals.v_scale.mul_add(totals.w_mean, anchor)
+                pow2_mul_add(totals.v_scale, totals.w_mean, anchor)
             };
             let std = totals.v_scale * (totals.w_m2 / totals.w_total).max(0.0).sqrt();
             stats.mean = Some(mean);
             stats.std = Some(std);
         }
         stats.count = StatCount::Float(totals.count_cov);
-        stats.sum = if totals.sum_cov.is_empty() {
-            totals.sum_fast
-        } else {
-            let mut exact = totals.sum_cov.clone();
-            exact.add(totals.sum_fast, 1.0);
-            exact.value()
-        };
+        stats.sum = sum;
         stats.valid_percent = valid_percent;
         stats.masked_pixels = StatCount::Float(masked_out);
-        stats.valid_pixels = StatCount::Float(set.valid as f64);
+        stats.valid_pixels = StatCount::Float(count_f64(valid));
         stats.measure = measure(self.kind, totals.area_m2, totals.length_m);
         stats
     }
