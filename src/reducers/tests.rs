@@ -937,20 +937,53 @@ fn streaming_zonal_acc_is_order_independent_at_large_offset() {
 }
 
 #[test]
+fn moment_scales_are_rounded_up_powers_of_two_with_exact_reciprocals() {
+    // `push_weighted_moment` multiplies by `1 / scale` instead of dividing by `scale`: the same
+    // single rounding only while the reciprocal is exact, as it is for every scale here.
+    for exp in 1..=2046u64 {
+        let scale = f64::from_bits(exp << 52);
+        let above = f64::from_bits((exp + 1).min(2046) << 52);
+        assert_eq!(normal_pow2_scale(-scale), scale);
+        assert_eq!(normal_pow2_scale(scale.next_up()), above);
+        assert_eq!(
+            normal_pow2_scale(scale.next_down()),
+            scale.max(f64::MIN_POSITIVE)
+        );
+        // 2^-1023 (for 2^1023) is subnormal but still exact.
+        let inv = crate::coverage::ldexp_f64(1.0, 1023 - exp as i32);
+        assert_eq!(1.0 / scale, inv);
+        assert_eq!(pow2_inverse(scale), inv);
+    }
+    for tiny in [0.0, -0.0, f64::from_bits(1), f64::MIN_POSITIVE.next_down()] {
+        assert_eq!(normal_pow2_scale(tiny), f64::MIN_POSITIVE);
+    }
+    for huge in [f64::MAX, f64::INFINITY, -f64::INFINITY] {
+        assert_eq!(normal_pow2_scale(huge), 2f64.powi(1023));
+    }
+}
+
+#[test]
 fn streaming_sum_is_exact_in_any_push_or_merge_order() {
     // Naive f64 accumulation loses the 0.5 to cancellation in most orders; the batch reducer
-    // (`zonal_stats_band`) sums exactly, so streaming must too for the two to agree.
-    let cells = [(1e16, 1.0), (1.0, 0.5), (-1e16, 1.0), (3.0, 0.25)];
+    // (`zonal_stats_band`) sums exactly, so streaming must too for the two to agree. The
+    // full-coverage `1.0` cannot join `1e16` in an exact f64 sum, in a push or in a merge.
+    let cells = [
+        (1e16, 1.0),
+        (1.0, 0.5),
+        (-1e16, 1.0),
+        (3.0, 0.25),
+        (1.0, 1.0),
+    ];
     let push = |acc: &mut StreamingZonalAcc, (v, cov): (f64, f64)| {
         acc.push(v, CellWeight::new(cov, cov).with_area_m2(cov), true)
             .unwrap();
     };
     let orders = [
-        [0, 1, 2, 3],
-        [2, 1, 0, 3],
-        [1, 3, 0, 2],
-        [0, 2, 3, 1],
-        [3, 2, 1, 0],
+        [0, 1, 2, 3, 4],
+        [2, 1, 0, 3, 4],
+        [1, 3, 0, 2, 4],
+        [0, 4, 2, 3, 1],
+        [4, 0, 3, 2, 1],
     ];
     for order in orders {
         let mut whole = StreamingZonalAcc::new(GeomKind::Polygon);
@@ -958,7 +991,7 @@ fn streaming_sum_is_exact_in_any_push_or_merge_order() {
             push(&mut whole, cells[i]);
         }
         let sum = whole.finish(None).sum;
-        assert_eq!(sum.to_bits(), 1.25f64.to_bits(), "order {order:?}");
+        assert_eq!(sum.to_bits(), 2.25f64.to_bits(), "order {order:?}");
         for split in 1..order.len() {
             let (mut left, mut right) = (
                 StreamingZonalAcc::new(GeomKind::Polygon),
@@ -1790,5 +1823,84 @@ fn wide_integer_nodata_and_validity_precede_grouping() {
                 (StatScalar::U64(u64::MAX), 1.)
             ]))
         );
+    }
+}
+
+/// `Cells` keeps one extrema pair while every valid cell is in the pixel set, yet must match two
+/// pairs kept apart throughout as 0.3.1 kept them (`f64::min` / `max` from the first value), bit
+/// for bit, after every push and merge. The values tie at `±0` so the order of each call shows.
+#[test]
+fn cell_extrema_match_separate_pairs_in_any_push_and_merge_order() {
+    type Pair = Option<(f64, f64)>;
+    fn add(pair: &mut Pair, (lo, hi): (f64, f64)) {
+        *pair = Some(pair.map_or((lo, hi), |(a, b)| (a.min(lo), b.max(hi))));
+    }
+    struct Model {
+        cells: Cells,
+        all: Pair,
+        inside: Pair,
+    }
+    impl Model {
+        fn check(&self, what: &str) {
+            let bits = |(lo, hi): (f64, f64)| (lo.to_bits(), hi.to_bits());
+            let want = |p: Pair| bits(p.unwrap_or((f64::INFINITY, f64::NEG_INFINITY)));
+            let cells = &self.cells;
+            assert_eq!(bits((cells.min, cells.max)), want(self.all), "{what}: all");
+            assert_eq!(
+                bits(cells.inside_extrema()),
+                want(self.inside),
+                "{what}: set"
+            );
+        }
+        fn push(&mut self, cells: &[(f64, bool)], what: &str) {
+            for (i, &(v, in_set)) in cells.iter().enumerate() {
+                self.cells.push(v, in_set);
+                add(&mut self.all, (v, v));
+                if in_set {
+                    add(&mut self.inside, (v, v));
+                }
+                self.check(&format!("{what}, push {i}"));
+            }
+        }
+    }
+    let built = |cells: &[(f64, bool)], what: &str| {
+        let mut m = Model {
+            cells: Cells::default(),
+            all: None,
+            inside: None,
+        };
+        m.push(cells, what);
+        m
+    };
+    // Cells in (`i`) and out of (`o`) the pixel set.
+    let (i, o) = (true, false);
+    let orders: [(&str, &[(f64, bool)]); 6] = [
+        ("empty", &[]),
+        ("+0", &[(0., i)]),
+        ("-0", &[(-0., i)]),
+        ("inside", &[(0., i), (-0., i), (0., i), (-0., i), (3., i)]),
+        (
+            "outside first",
+            &[(-1., o), (0., i), (-0., i), (1., o), (0., i)],
+        ),
+        (
+            "inside, outside, inside",
+            &[(-0., i), (0., i), (2., o), (-2., o), (0., i), (-0., i)],
+        ),
+    ];
+    for (a, cells_a) in orders {
+        for (b, cells_b) in orders {
+            let what = format!("{a} + {b}");
+            let mut m = built(cells_a, &what);
+            let other = built(cells_b, &what);
+            m.cells.merge(&other.cells);
+            for (pair, theirs) in [(&mut m.all, other.all), (&mut m.inside, other.inside)] {
+                if let Some(theirs) = theirs {
+                    add(pair, theirs);
+                }
+            }
+            m.check(&what);
+            m.push(&[(-0., i), (0., o), (0., i)], &what);
+        }
     }
 }
