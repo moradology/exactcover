@@ -66,24 +66,40 @@ core call timed (single thread, geometry already parsed; AMD Threadripper 3960X)
 
 | Method | Mean abs. error per boundary cell | Time, 6 polygons |
 | --- | ---: | ---: |
-| GDAL rasterize, cell centre | 0.20 | **11.5 ms** |
-| GDAL `all_touched` | 0.50 | 13.8 ms |
-| GDAL 2x2 supersample | 0.074 | 27.3 ms |
-| GDAL 4x4 supersample | 0.026 | 112 ms |
-| GDAL 8x8 supersample | 0.009 | 308 ms |
-| `exactextract` 0.3.0 (C++) | 9e-9 | 46 ms |
-| **`exactcover`** | **1.6e-14** | **27.8 ms** |
+| GDAL rasterize, cell centre | 0.20 | **11.4 ms** |
+| GDAL `all_touched` | 0.50 | 13.7 ms |
+| GDAL 2x2 supersample | 0.074 | 25.1 ms |
+| GDAL 4x4 supersample | 0.026 | 109 ms |
+| GDAL 8x8 supersample | 0.009 | 314 ms |
+| `exactextract` 0.3.0 (C++) | 9e-9 | 44 ms |
+| **`exactcover`** | **1.6e-14** | **29.5 ms** |
 
 ![Coverage accuracy vs time: exactcover, exactextract and GDAL](https://raw.githubusercontent.com/moradology/exactcover/main/benchmarks/coverage_pareto.png)
 
-`exactcover` costs about 2.4x the time of a cell-centre burn here and is more than ten orders of
-magnitude more accurate. Every supersampled GDAL variant is slower and less accurate than the exact
-result, and `exactextract` is about 1.7x slower; its 9e-9 error comes from storing coverage as
-`f32`. On a 256 px grid `exactcover` took 3.5 ms against 8.9 ms for `exactextract`. If you only
-need a rough mask and speed matters most, a binary burn is still the cheaper choice.
+`exactcover` costs about 2.6x the time of a cell-centre burn here and is more than ten orders of
+magnitude more accurate. GDAL's 2x2 supersample is a little faster than the exact result but has an
+error of 0.074; 4x4 and finer are slower and still far less accurate. `exactextract` is about 1.5x
+slower; its 9e-9 error comes from storing coverage as `f32`. On a 256 px grid `exactcover` took
+3.7 ms against 8.7 ms for `exactextract`. If you only need a rough mask and speed matters most, a
+binary burn is still the cheaper choice.
 
 These numbers come from one machine and six shapes. See
 [`benchmarks/coverage`](benchmarks/coverage) to reproduce them.
+
+Zonal statistics are exact too: `StreamingZonalAcc` and `zonal_stats_band` return the correctly
+rounded sum of `coverage * value`, whatever the push order or merge grouping. Even so, 0.3.2 runs
+faster than 0.3.0, which summed in plain `f64`. Across 25 workloads (one big zone, zones of 64 and
+of 4 cells, merged strips, `push_slice`; f32, integer and wide-range `f64` data), the geometric
+mean is 0.78x 0.3.0's time, against 1.88x for 0.3.1. The slowest case, zones of 4 cells, runs at
+up to 1.02x 0.3.0. Batch `zonal_stats_band` takes 31.9 ns per cell against 36.2.
+
+![Zonal statistics: time per cell in exactcover 0.3.0, 0.3.1 and 0.3.2](https://raw.githubusercontent.com/moradology/exactcover/main/benchmarks/zonal_speed.png)
+
+The graph also covers unusual data. Unmasked nodata sentinels cost at most 1.08x 0.3.0's time,
+when every zone of 64 starts with one. The one case where 0.3.2 is far slower than 0.3.0 is random
+`f64` values spread over the whole exponent range, in zones of 4 cells: 64 ns per cell against 16.
+Those terms fall outside the in-register sum, and 0.3.1 takes 70 ns. See
+[`benchmarks/zonal`](benchmarks/zonal) to reproduce.
 
 ## What it does
 
