@@ -37,7 +37,30 @@ impl Normalized<'_> {
 }
 
 pub(crate) fn polygons(input: &[Polygon]) -> Vec<Normalized<'_>> {
-    input.iter().map(|p| polygon(p)).collect()
+    polygons_known(input, &[])
+}
+
+/// [`polygons`], where those that `known_simple` holds for, if it reaches that far, are known to
+/// need no splitting.
+pub(crate) fn polygons_known<'a>(
+    input: &'a [Polygon],
+    known_simple: &[bool],
+) -> Vec<Normalized<'a>> {
+    let known = known_simple.iter().copied().chain(std::iter::repeat(false));
+    input
+        .iter()
+        .zip(known)
+        .map(|(rings, simple)| {
+            if simple {
+                Normalized {
+                    rings: Cow::Borrowed(rings),
+                    additive: 1,
+                }
+            } else {
+                polygon(rings)
+            }
+        })
+        .collect()
 }
 
 pub(crate) fn owned(input: Polygon) -> Normalized<'static> {
@@ -345,6 +368,25 @@ impl Contacts {
             self.levels.push(y);
         }
     }
+}
+
+/// Calls `visit` with every two edges (by their first vertices) of the closed, finite `ring` that
+/// meet without adjoining, where [`repair`] would split it.
+pub(crate) fn for_each_contact(ring: &[Pt], mut visit: impl FnMut(usize, usize)) {
+    let ring = match ring {
+        [rest @ .., last] if rest.first() == Some(last) => rest,
+        _ => ring,
+    };
+    if ring.len() < 4 || star_shaped(ring) {
+        return;
+    }
+    let mut found = Contacts::default();
+    candidate_pairs(ring, |i, j| {
+        found.check(ring, i, j);
+        if found.levels.pop().is_some() {
+            visit(i, j);
+        }
+    });
 }
 
 pub(crate) fn repair(input: &[Pt]) -> Option<Vec<Ring>> {

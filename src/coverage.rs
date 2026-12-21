@@ -4026,6 +4026,27 @@ pub(crate) type IdentityGridFn = fn(f64, f64) -> Option<(f64, f64)>;
 
 type Pt = [f64; 2];
 
+/// A vertex in source, grid and pixel coordinates.
+type Vertex = (Pt, Pt, Pt);
+
+/// A path being refined by [`GridProjector::subdivide`], in grid coordinates.
+#[derive(Default)]
+struct Refined {
+    points: Vec<Pt>,
+    /// About how many more pieces those left as they are because they miss the grid would give.
+    saved: f64,
+}
+
+/// An edge of a path with such pieces.
+struct Coarse {
+    /// The index of its first vertex.
+    from: usize,
+    /// The points it gave: all after its first vertex.
+    points: std::ops::Range<usize>,
+    /// As in [`Refined`].
+    saved: f64,
+}
+
 /// Shared source-to-pixel projector unifying mask projection, all-touched masks, burning, and
 /// zonal statistics. Source coordinates optionally pass through a caller-supplied transform
 /// into the grid's coordinate system, then through the inverse affine into pixel space.
@@ -4142,21 +4163,88 @@ where
     /// tolerance of the chord (probing both halves to catch inflections). Vertices that fail to
     /// transform are dropped. A closed path repeats its first vertex at the end.
     pub(crate) fn densify_target(&self, path: &[[f64; 2]], closed: bool) -> Vec<Pt> {
+        self.densify(path, closed, false).1
+    }
+
+    /// [`Self::densify_target`] for a mask of the grid's cells: pieces of an edge that miss the
+    /// grid are not subdivided. They can affect the mask only through the rows between their
+    /// ends, if at all.
+    ///
+    /// Such a piece can cross another edge of a ring where its curve does not. That matters only
+    /// to [`crate::even_odd`], as splitting the ring there is much slower than refining the edge.
+    /// With `apart`, for a closed path, such edges are refined after all. Then the result also
+    /// says whether the ring is known to need no splitting: it does not cross or touch itself, or
+    /// lies beyond one side of the grid.
+    pub(crate) fn densify_near_grid(
+        &self,
+        path: &[[f64; 2]],
+        closed: bool,
+        apart: bool,
+    ) -> (Vec<Pt>, bool) {
+        let (verts, mut points, mut coarse) = self.densify(path, closed, true);
+        let Some(f) = self.to_grid.as_ref().filter(|_| apart) else {
+            return (points, false);
+        };
+        // A refined edge can meet another coarse one, so the second time all get refined.
+        for last in [false, true] {
+            if coarse.is_empty() {
+                break;
+            }
+            let saved: f64 = coarse.iter().map(|c| c.saved).sum();
+            if saved * 16.0 <= points.len() as f64 {
+                // Less work than looking for crossings.
+                return (self.refine(&verts, f, &points, coarse, |_| true).0, false);
+            }
+            let px: Vec<Pt> = points
+                .iter()
+                .map(|p| self.target_to_pixel(p[0], p[1]))
+                .collect();
+            let beyond = |axis: usize, size: usize| {
+                px.iter().all(|p| p[axis] < 0.0) || px.iter().all(|p| p[axis] > size as f64)
+            };
+            if beyond(1, self.height) || (self.lon_span.is_none() && beyond(0, self.width)) {
+                return (points, true);
+            }
+            let (mut simple, mut met) = (true, vec![false; coarse.len()]);
+            crate::even_odd::for_each_contact(&px, |i, j| {
+                simple = false;
+                // The piece from point `i` to the next came with the latter.
+                for end in [i + 1, j + 1] {
+                    let k = coarse.partition_point(|c| c.points.end <= end);
+                    if coarse.get(k).is_some_and(|c| c.points.contains(&end)) {
+                        met[k] = true;
+                    }
+                }
+            });
+            if !met.contains(&true) {
+                return (points, simple);
+            }
+            (points, coarse) = self.refine(&verts, f, &points, coarse, |k| last || met[k]);
+        }
+        (points, false)
+    }
+
+    /// The vertices of a path, its points for [`Self::densify_target`] or, with `near`, for
+    /// [`Self::densify_near_grid`], and its coarse edges in order.
+    fn densify(
+        &self,
+        path: &[[f64; 2]],
+        closed: bool,
+        near: bool,
+    ) -> (Vec<Vertex>, Vec<Pt>, Vec<Coarse>) {
         let Some(f) = &self.to_grid else {
             // Without a transform, finite vertices map to themselves.
             if path
                 .iter()
                 .fold(true, |ok, &[x, y]| ok & x.is_finite() & y.is_finite())
             {
-                return path.to_vec();
+                return (Vec::new(), path.to_vec(), Vec::new());
             }
-            return path
-                .iter()
-                .filter_map(|&[x, y]| self.map_to_target(x, y))
-                .collect();
+            let mapped = path.iter().filter_map(|&[x, y]| self.map_to_target(x, y));
+            return (Vec::new(), mapped.collect(), Vec::new());
         };
         // Each vertex as (source, grid, pixel) coordinates; edges share their end vertices.
-        let verts: Vec<(Pt, Pt, Pt)> = path
+        let mut verts: Vec<Vertex> = path
             .iter()
             .filter_map(|&[x, y]| {
                 let t = self.map_to_target(x, y)?;
@@ -4164,37 +4252,133 @@ where
             })
             .collect();
         let Some(&first) = verts.first() else {
-            return Vec::new();
+            return Default::default();
         };
-        let mut out = vec![first.1];
-        let closing = (closed && verts.last().map(|v| v.0) != Some(first.0)).then_some(first);
-        let mut prev = first;
-        for &cur in verts[1..].iter().chain(closing.iter()) {
-            self.subdivide(prev, cur, 0, f, &mut out);
-            prev = cur;
+        let mut out = Refined::default();
+        out.points.push(first.1);
+        if closed && verts.last().map(|v| v.0) != Some(first.0) {
+            verts.push(first);
         }
-        out
+        // A turn on a rotated longitude grid crosses rows too, so no piece is surely beyond one.
+        let near = near
+            && (self.lon_span.is_none() || self.grid.lon_period_px().is_some())
+            && !verts.iter().all(|v| self.in_grid(v.2));
+        let mut coarse = Vec::new();
+        for (from, edge) in verts.windows(2).enumerate() {
+            if near {
+                let start = out.points.len();
+                self.subdivide::<true>(edge[0], edge[1], 0, f, &mut out);
+                if out.saved > 0.0 {
+                    coarse.push(Coarse {
+                        from,
+                        points: start..out.points.len(),
+                        saved: std::mem::take(&mut out.saved),
+                    });
+                }
+            } else {
+                self.subdivide::<false>(edge[0], edge[1], 0, f, &mut out);
+            }
+        }
+        (verts, out.points, coarse)
     }
 
-    fn subdivide(
+    /// Refine the edges among `coarse` that `pick` holds for, by index. Returns the new points of
+    /// the path and the edges still coarse.
+    fn refine(
         &self,
-        (a, ta, pa): (Pt, Pt, Pt),
-        (b, tb, pb): (Pt, Pt, Pt),
+        verts: &[Vertex],
+        f: &F,
+        points: &[Pt],
+        coarse: Vec<Coarse>,
+        pick: impl Fn(usize) -> bool,
+    ) -> (Vec<Pt>, Vec<Coarse>) {
+        let (mut out, mut rest) = (Refined::default(), Vec::new());
+        let mut done = 0;
+        for (k, edge) in coarse.into_iter().enumerate() {
+            out.points
+                .extend_from_slice(&points[done..edge.points.start]);
+            done = edge.points.end;
+            let start = out.points.len();
+            if pick(k) {
+                let (a, b) = (verts[edge.from], verts[edge.from + 1]);
+                self.subdivide::<false>(a, b, 0, f, &mut out);
+            } else {
+                out.points.extend_from_slice(&points[edge.points.clone()]);
+                rest.push(Coarse {
+                    points: start..out.points.len(),
+                    ..edge
+                });
+            }
+        }
+        out.points.extend_from_slice(&points[done..]);
+        (out.points, rest)
+    }
+
+    fn subdivide<const NEAR: bool>(
+        &self,
+        (a, ta, pa): Vertex,
+        (b, tb, pb): Vertex,
         depth: u32,
         f: &F,
-        out: &mut Vec<Pt>,
+        out: &mut Refined,
     ) {
         let m = [a[0].midpoint(b[0]), a[1].midpoint(b[1])];
         let mapped = f(m[0], m[1]).filter(|t| t.0.is_finite() && t.1.is_finite());
         if let Some((tmx, tmy)) = mapped.filter(|_| depth < 16) {
             let (tm, pm) = ([tmx, tmy], self.target_to_pixel(tmx, tmy));
-            if bends(pa, pb, pm, depth == 0) {
-                self.subdivide((a, ta, pa), (m, tm, pm), depth + 1, f, out);
-                self.subdivide((m, tm, pm), (b, tb, pb), depth + 1, f, out);
+            if bends(pa, pb, pm, depth == 0)
+                && (depth == 0
+                    || !NEAR
+                    || self.in_grid(pa)
+                    || !self.misses_grid(pa, pm, pb, &mut out.saved))
+            {
+                self.subdivide::<NEAR>((a, ta, pa), (m, tm, pm), depth + 1, f, out);
+                self.subdivide::<NEAR>((m, tm, pm), (b, tb, pb), depth + 1, f, out);
                 return;
             }
         }
-        out.push(tb);
+        out.points.push(tb);
+    }
+
+    /// Whether pixel point `p` lies in the grid.
+    #[inline]
+    fn in_grid(&self, p: Pt) -> bool {
+        p[0] >= 0.0 && p[0] <= self.width as f64 && p[1] >= 0.0 && p[1] <= self.height as f64
+    }
+
+    /// Whether the piece of an edge with ends `pa` and `pb` and midpoint `pm`, in pixels, stays
+    /// beyond one side of the grid: all three lie there, farther away than the piece is long. A
+    /// curve that strays farther than that from its samples is not one that sampling can follow.
+    /// Pieces shrink towards the grid, so the number of them grows only with the logarithm of an
+    /// edge's length.
+    ///
+    /// On a longitude grid a piece may also show a turn away, so there only its rows count.
+    ///
+    /// Adds to `saved` about how many pieces it would give. Out of line, as merged into
+    /// [`Self::subdivide`] it slows the pieces that never get here.
+    #[inline(never)]
+    fn misses_grid(&self, pa: Pt, pm: Pt, pb: Pt, saved: &mut f64) -> bool {
+        // How far beyond the side nearest to them all three points lie, if positive.
+        let gap = |axis: usize, size: usize| {
+            let (a, m, b) = (pa[axis], pm[axis], pb[axis]);
+            if a < 0.0 {
+                let highest = if m > b { m } else { b };
+                -(if a > highest { a } else { highest })
+            } else {
+                let lowest = if m < b { m } else { b };
+                (if a < lowest { a } else { lowest }) - size as f64
+            }
+        };
+        let beyond = |gap: f64| {
+            let step = |a: Pt, b: Pt| (b[0] - a[0]).abs() + (b[1] - a[1]).abs();
+            gap > 1.0 && gap > 1.0 + step(pa, pm) + step(pm, pb)
+        };
+        let misses =
+            beyond(gap(1, self.height)) || (self.lon_span.is_none() && beyond(gap(0, self.width)));
+        if misses {
+            *saved += pieces(pa, pb, pm);
+        }
+        misses
     }
 
     /// Convert a grid-coordinate path to pixels, applying a longitude `shift` (degrees) and
@@ -4247,6 +4431,22 @@ where
             .into_iter()
             .map(|s| self.project_to_pixels(&t, s, snap, closed))
             .collect()
+    }
+}
+
+/// About how many pieces refining an edge with pixel chord `pa -> pb` whose source midpoint lands
+/// on `pm` gives, at least one: halving a piece quarters its deviation, until [`bends`] tolerates
+/// it.
+fn pieces(pa: Pt, pb: Pt, pm: Pt) -> f64 {
+    let (dx, dy) = (pb[0] - pa[0], pb[1] - pa[1]);
+    let chord = dx.hypot(dy);
+    let deviation = (dx * (pm[1] - pa[1]) - dy * (pm[0] - pa[0])).abs() / chord;
+    let pieces = (deviation / (chord * 1e-6)).max((deviation / 0.01).sqrt());
+    // Refining stops at 16 levels. Without a chord there is no estimate.
+    if pieces > 1.0 {
+        pieces.min(65536.0)
+    } else {
+        1.0
     }
 }
 
@@ -4393,7 +4593,8 @@ impl<F: TouchSink> TouchedRasterizer<F> {
         }
     }
 
-    pub(crate) fn polygons(&mut self, polys_px: &[Polygon]) {
+    /// `known_simple` as for [`crate::even_odd::polygons_known`].
+    pub(crate) fn polygons(&mut self, polys_px: &[Polygon], known_simple: &[bool]) {
         if polys_px.is_empty() {
             return;
         }
@@ -4407,7 +4608,7 @@ impl<F: TouchSink> TouchedRasterizer<F> {
         let emit = &mut self.emit;
         // Tiling keeps each coverage plane under the cap; tiles stitch to the whole-window result.
         // Ignore sub-`COV_EPS` floating-point residue along aligned boundaries.
-        let normalized = crate::even_odd::polygons(polys_px);
+        let normalized = crate::even_odd::polygons_known(polys_px, known_simple);
         for_each_covered_run(&normalized, (c0, r0, win_w, win_h), |row, cols| {
             emit.run(row, cols)
         });
@@ -4927,9 +5128,12 @@ impl PolygonMask {
 
         if !self.polygons().is_empty() {
             let mut polys_px: Vec<Polygon> = Vec::with_capacity(self.polygons().len());
+            let mut known_simple = Vec::with_capacity(self.polygons().len());
             for poly in self.polygons() {
-                let targets: Vec<Vec<Pt>> =
-                    poly.iter().map(|r| proj.densify_target(r, true)).collect();
+                let (targets, simple): (Vec<Vec<Pt>>, Vec<bool>) = poly
+                    .iter()
+                    .map(|r| proj.densify_near_grid(r, true, true))
+                    .unzip();
                 let shifts = targets
                     .first()
                     .map(|outer| proj.lon_shifts(outer))
@@ -4952,12 +5156,13 @@ impl PolygonMask {
                         .collect()
                     },
                 );
+                known_simple.resize(polys_px.len(), simple.iter().all(|&s| s));
             }
-            rast.polygons(&polys_px);
+            rast.polygons(&polys_px, &known_simple);
         }
 
         for line in self.lines() {
-            let t = proj.densify_target(line, false);
+            let (t, _) = proj.densify_near_grid(line, false, false);
             for shift in proj.lon_shifts(&t) {
                 let px = proj.project_to_pixels(&t, shift, false, false);
                 rast.line(&px);

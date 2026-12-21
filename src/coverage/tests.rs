@@ -524,6 +524,58 @@ fn antimeridian_rule_uses_a_half_pixel_tolerance() {
     assert!((c - 1444.5).abs() < 1e-9, "{c}");
 }
 
+/// A mask refines edges only near its grid, and matches the coverage of the projection that
+/// refines them everywhere, wherever a small grid lies on a large polygon.
+#[test]
+fn masks_refine_edges_near_the_grid_only() {
+    let star = |t: f64, i: usize| {
+        let (sin, cos) = (std::f64::consts::TAU * t).sin_cos();
+        [
+            10.0 + [20.0, 5.0][i % 2] * cos,
+            45.0 + [20.0, 5.0][i % 2] * sin,
+        ]
+    };
+    // A coast and the long edge that closes it. They part at so small an angle that pieces of the
+    // edge left unrefined would cross the coast, and get refined for that.
+    let coast = |t: f64, _| {
+        let away = 0.3 * (std::f64::consts::PI * t).sin().powi(2);
+        [20.0 * t - away, 40.0 + 20.0 * t + away]
+    };
+    const N: usize = 14;
+    let ring = |at: &dyn Fn(f64, usize) -> Pt| -> Ring {
+        (0..N).map(|i| at(i as f64 / N as f64, i)).collect()
+    };
+    for (ring, fewer) in [(ring(&star), 100), (ring(&coast), 2)] {
+        let mask = PolygonMask::from_geometry(&ZoneGeometry::Polygon(vec![ring.clone()])).unwrap();
+        let (mut near, mut full, mut partial) = (0, 0, 0);
+        for i in 0..N {
+            // A grid of 32 pixels a side, about 3 km each, around the middle of an edge.
+            let [a, b] = [ring[i], ring[(i + 1) % N]];
+            let (x, y) = web_mercator_xy(a[0].midpoint(b[0]), a[1].midpoint(b[1]));
+            let bbox = [x - 5e4, y - 5e4, x + 5e4, y + 5e4];
+            let grid = Grid::from_bbox(bbox, 32, 32, GridKind::Planar).unwrap();
+            let merc = |lon: f64, lat: f64| Some(web_mercator_xy(lon, lat));
+            let proj = GridProjector::with_transform(&grid, merc);
+            let some = proj.densify_near_grid(&ring, true, true).0;
+            let all = proj.densify_target(&ring, true);
+            let mut rest = all.iter();
+            assert!(some.iter().all(|p| rest.any(|q| p == q)), "edge {i}");
+            (near, full) = (near + some.len(), full + all.len());
+            let cells = mask.rasterize_all_touched_with(&grid, merc).unwrap();
+            let whole = Window::new(0, 0, 32, 32);
+            let cov = mask.project_with(&grid, merc).coverage_in(whole).unwrap();
+            let same = cells
+                .iter()
+                .zip(cov.as_slice())
+                .all(|(&t, &c)| t == (c > COV_EPS));
+            assert!(same, "edge {i}");
+            partial += usize::from(cells.contains(&true) && cells.contains(&false));
+        }
+        assert!(near * fewer < full, "{near} of {full} points");
+        assert_eq!(partial, N, "grids that hold an edge");
+    }
+}
+
 #[test]
 fn densify_target_with_transform_matches_cog_grids() {
     // 1. Projected Web Mercator grid: straight lon/lat edges are densified in grid space.

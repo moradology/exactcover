@@ -617,7 +617,8 @@ where
                     return Ok(());
                 }
                 let plane_offset = class_idx * (width * height);
-                let polygons = crate::even_odd::polygons(&projected.polys_px);
+                let polygons =
+                    crate::even_odd::polygons_known(&projected.polys_px, &projected.known_simple);
                 for_each_polygon_coverage_tile(
                     &polygons,
                     (window.c0, window.r0, window.win_w, window.win_h),
@@ -754,8 +755,11 @@ fn project_polygon<F>(
     F: Fn(f64, f64) -> Option<(f64, f64)>,
 {
     let mut targets: Vec<Ring> = Vec::with_capacity(rings.len());
+    let mut known_simple = true;
     for (ring_idx, ring) in rings.iter().enumerate() {
-        let mut t = proj.densify_target(ring, true);
+        // Only the even-odd passes need rings apart from themselves.
+        let (mut t, simple) = proj.densify_near_grid(ring, true, !center_fill);
+        known_simple &= simple;
         if t.len() < 3 {
             if ring_idx == 0 {
                 return;
@@ -791,6 +795,7 @@ fn project_polygon<F>(
                 .collect()
         },
     );
+    out.known_simple.resize(out.polys_px.len(), known_simple);
 }
 
 fn project_line<F>(proj: &GridProjector<F>, pts: &[[f64; 2]], out: &mut ProjectedFeature)
@@ -800,7 +805,7 @@ where
     if pts.len() < 2 {
         return;
     }
-    let t = proj.densify_target(pts, false);
+    let (t, _) = proj.densify_near_grid(pts, false, false);
     if t.len() < 2 {
         return;
     }
@@ -836,6 +841,8 @@ where
 #[derive(Default)]
 struct ProjectedFeature {
     polys_px: Vec<Polygon>,
+    /// For each of them, as for [`crate::even_odd::polygons_known`].
+    known_simple: Vec<bool>,
     lines_px: Vec<Ring>,
     pts_px: Vec<[f64; 2]>,
     bounds: PixelBoundsAcc,
@@ -883,7 +890,7 @@ fn rasterize_discrete(
 
     let mut rast = TouchedRasterizer::new(window, TouchedPolicy::Burn, emit);
     if all_touched {
-        rast.polygons(&projected.polys_px);
+        rast.polygons(&projected.polys_px, &projected.known_simple);
     }
     for line in &projected.lines_px {
         rast.line(line);
