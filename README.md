@@ -151,9 +151,10 @@ statistics with a `CrsMapping` reject such zones with `Error::InvalidGeometry`.
   `from_lonlat_geojson`) and emission (`ZoneGeometry::to_geojson`, `ZoneValue::to_json`) via
   `serde_json`. Build with `default-features = false` for a `serde_json`-free, single-threaded
   crate; everything else is available.
-- `parallel` *(default)*: multi-threaded scanline fan-out for large coverage windows and histogram
-  binning (automatically disabled on `wasm32`). Disable with `default-features = false` to avoid
-  internal `std::thread::scope` spawning under concurrent server workloads.
+- `parallel` *(default)*: histogram binning of large unsorted inputs fans out over a few threads
+  when no other binning runs in the process (automatically disabled on `wasm32`). Coverage and
+  masks always run on the calling thread. Disable with `default-features = false` to avoid any
+  internal `std::thread::scope` spawning.
 - `geo-types`: `From<geo_types::*>` conversions for `ZoneGeometry` (`Polygon`, `MultiPolygon`,
   `LineString`, `MultiLineString`, `Point`, `MultiPoint`, `Rect`, `Geometry`) and
   `TryFrom<geo_types::*>` conversions directly into `PolygonMask`.
@@ -166,7 +167,7 @@ statistics with a `CrsMapping` reject such zones with `Error::InvalidGeometry`.
 
 Exactcover uses `pure-proj-core` 0.2 for affine conversions and WGS84 calculations. Only tests depend on the full `pure-proj` engine.
 
-No GeoTIFF reader, no FlatGeobuf/GeoParquet reader, and no built-in CRS database (pair with `pure-proj` or `proj` via the `*_with` closures if you need reprojection). Multi-threaded scanline fan-out is disabled on `wasm32`.
+No GeoTIFF reader, no FlatGeobuf/GeoParquet reader, and no built-in CRS database (pair with `pure-proj` or `proj` via the `*_with` closures if you need reprojection). Threaded histogram binning is disabled on `wasm32`.
 
 ## Correctness
 

@@ -6,8 +6,6 @@ publish = false
 
 # Standalone: keeps the benchmark out of the library build.
 [workspace]
-[features]
-par = ["exactcover/parallel"]
 [dependencies]
 exactcover = { path = "../../..", default-features = false }
 [profile.release]

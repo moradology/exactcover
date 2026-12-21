@@ -7,7 +7,7 @@
 //! * integer-cell translation invariance (geometry and window shifted together);
 //! * whole-window result == stitched subwindow results;
 //! * sum of coverage == polygon area (the window contains the polygon);
-//! * serial == threaded scanline results;
+//! * single-row windows == the rows of a larger window;
 //! * hostile window dimensions are rejected by the allocation guard.
 
 #![no_main]
@@ -21,8 +21,8 @@ type Polys = Vec<Vec<Ring>>;
 
 /// Absolute per-cell tolerance for metamorphic comparisons.
 const TOL: f64 = 1e-9;
-/// Side of the window that takes the multi-threaded scanline path.
-const THREADED_SIDE: usize = 256;
+/// Side of the larger window.
+const LARGE_SIDE: usize = 256;
 
 #[derive(Debug, Arbitrary)]
 struct Case {
@@ -39,9 +39,9 @@ struct Case {
     shift: (i8, i8),
     /// Subwindow split point (fraction of the window, 0..=255).
     split: (u8, u8),
-    /// Scale the polygon to fill a window large enough for the threaded path.
-    threaded: bool,
-    /// Rows compared between threaded and serial rasterization.
+    /// Scale the polygon to fill the larger window.
+    large: bool,
+    /// Rows of the larger window compared with windows of a single row.
     rows: [u8; 3],
     /// Hostile window dimensions.
     hostile: (u64, u64),
@@ -117,7 +117,7 @@ fuzz_target!(|case: Case| {
     angles.sort_unstable();
     angles.dedup();
 
-    let max_r = if case.threaded { 110.0 } else { 40.0 };
+    let max_r = if case.large { 110.0 } else { 40.0 };
     let radii: Vec<f64> = (0..angles.len())
         .map(|i| {
             let sel = case.radii.get(i).copied().unwrap_or(0);
@@ -127,8 +127,8 @@ fuzz_target!(|case: Case| {
     let min_r = radii.iter().copied().fold(f64::INFINITY, f64::min);
 
     let margin = max_r + 2.0;
-    let base = if case.threaded {
-        (THREADED_SIDE / 2) as f64
+    let base = if case.large {
+        (LARGE_SIDE / 2) as f64
     } else {
         margin + 64.0
     };
@@ -150,8 +150,8 @@ fuzz_target!(|case: Case| {
     let polys: Polys = vec![poly];
 
     // Window that strictly contains the polygon.
-    let (c0, r0, w, h) = if case.threaded {
-        (0, 0, THREADED_SIDE, THREADED_SIDE)
+    let (c0, r0, w, h) = if case.large {
+        (0, 0, LARGE_SIDE, LARGE_SIDE)
     } else {
         let c0 = (centre.0 - margin).floor() as usize;
         let r0 = (centre.1 - margin).floor() as usize;
@@ -202,15 +202,14 @@ fuzz_target!(|case: Case| {
     }
     assert_close(&whole, &stitched, "stitched");
 
-    // Serial == threaded: single-row windows never take the threaded path.
-    if case.threaded {
+    if case.large {
         for &r in &case.rows {
             let row = usize::from(r) % h;
-            let serial = plane(&polys, c0, r0 + row, w, 1);
+            let single = plane(&polys, c0, r0 + row, w, 1);
             assert_close(
                 &whole[row * w..(row + 1) * w],
-                &serial,
-                "serial vs threaded",
+                &single,
+                "single row vs window",
             );
         }
     }

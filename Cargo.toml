@@ -1,6 +1,6 @@
 [package]
 name = "exactcover"
-version = "0.3.2"
+version = "0.3.3"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
@@ -41,7 +41,7 @@ default = ["geojson", "parallel"]
 geojson = ["dep:serde_json"]
 # Conversions between `geo_types` geometries and `ZoneGeometry` / `PolygonMask`.
 geo-types = ["dep:geo-types"]
-# Multi-threaded scanline fan-out for large coverage windows and histogram binning (no-op on wasm32).
+# Threads for histogram binning of large unsorted inputs while no other binning runs (no-op on wasm32).
 parallel = []
 
 [lints.rust]

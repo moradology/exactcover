@@ -129,6 +129,29 @@ fn sorted_ranges_match_bin_of() {
 }
 
 #[test]
+fn large_unsorted_counts_match_a_serial_count() {
+    // Long enough to share with helper threads; concurrent callers count on their own.
+    let values: Vec<f32> = (0..300_001u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761) % 10_007) as f32 / 64.0 - 1.0)
+        .chain([f32::NAN, f32::INFINITY])
+        .collect();
+    let wide: Vec<f64> = values.iter().map(|&v| v as f64).collect();
+    let few = vec![0.0, 0.5, 2.0, 7.0, 7.25, 100.0];
+    // Uneven and many enough to search by guess, some of them equal to values.
+    let many: Vec<f64> = (0..=450).map(|i| (i * i) as f64 / 2048.0).collect();
+    assert!(Binner::new(&many).edges_below().is_some());
+    for edges in [few, many] {
+        let expected = np_counts(&wide, &edges);
+        assert_eq!(unsorted_counts(&values, &edges), expected);
+        std::thread::scope(|s| {
+            for _ in 0..3 {
+                s.spawn(|| assert_eq!(unsorted_counts(&values, &edges), expected));
+            }
+        });
+    }
+}
+
+#[test]
 fn dtype_inference() {
     assert_eq!(HistDtype::infer([1.0, 2.0, f32::NAN]), HistDtype::Float64);
     assert_eq!(HistDtype::infer([1.0, 2.5]), HistDtype::Float32);
@@ -249,6 +272,12 @@ fn all_binners_skip_non_finite_values_even_with_infinite_edges() {
         assert_eq!(bin_of(&edges, v), expected);
         assert_eq!(binner.bin_of(v), expected);
         assert_eq!(asc.bin_of(v), expected);
+    }
+
+    for edges in [[f64::NEG_INFINITY; 2], [f64::INFINITY; 2]] {
+        for v in [f64::NEG_INFINITY, f64::MIN, 0.0, f64::MAX, f64::INFINITY] {
+            assert_eq!(Binner::new(&edges).bin_of(v), None, "{v} in {edges:?}");
+        }
     }
 
     let ranges = sorted_bin_ranges(&vals, &edges, |v| *v);
