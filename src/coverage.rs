@@ -16,25 +16,18 @@ use pure_proj_core::geodesic::{WGS84_A, WGS84_E2, distance_m};
 
 /// WGS84 semi-minor axis squared (m²).
 const WGS84_B2: f64 = WGS84_A * WGS84_A * (1.0 - WGS84_E2);
-/// Reusable thread-local scratch buffers so repeated zonal statistics calls avoid re-allocating.
+/// Reusable thread-local scratch for polygon coverage, so repeated calls avoid re-allocating.
+#[derive(Default)]
 struct ZonalScratch {
+    /// One band's plane rows of cell areas and run deltas, and a bit per entry marking the
+    /// set ones.
     area: Vec<f64>,
     run_delta: Vec<f64>,
-    t_breaks: Vec<f64>,
-}
-
-impl ZonalScratch {
-    fn new() -> Self {
-        Self {
-            area: Vec::new(),
-            run_delta: Vec::new(),
-            t_breaks: Vec::with_capacity(64),
-        }
-    }
+    touched: Vec<u64>,
 }
 
 thread_local! {
-    static ZONAL_SCRATCH: RefCell<ZonalScratch> = RefCell::new(ZonalScratch::new());
+    static ZONAL_SCRATCH: RefCell<ZonalScratch> = RefCell::default();
 }
 
 /// WGS84 authalic zone integral `q(phi)` where `phi` is geodetic latitude in radians.
@@ -1034,11 +1027,12 @@ pub fn ring_lon_shifts_tol(ring: &[[f64; 2]], x_span: (f64, f64), eps: f64) -> S
     } else {
         (x_span.1, x_span.0)
     };
+    // Plain comparisons: which of two equal zeros is kept cannot change the overlap tests.
     let (mut r_lo, mut r_hi) = (f64::INFINITY, f64::NEG_INFINITY);
     for &[lon, _] in ring {
         if lon.is_finite() {
-            r_lo = r_lo.min(lon);
-            r_hi = r_hi.max(lon);
+            r_lo = if lon < r_lo { lon } else { r_lo };
+            r_hi = if lon > r_hi { lon } else { r_hi };
         }
     }
     if !r_lo.is_finite() {
@@ -1126,63 +1120,62 @@ pub fn ring_signed_area(ring: &[[f64; 2]]) -> f64 {
     // Subtracting a huge outlier vertex (e.g. `(2^54, 2^54)` in `[(2^54, 2^54), (0, 0), (1, 0)]`)
     // rounds small coordinates identically and zeroes out valid rings, whereas the min-magnitude
     // coordinate preserves both near-zero vertices and tightly clustered large-offset rings.
-    let mut ox = ring[0][0];
-    let mut oy = ring[0][1];
+    let [mut ox, mut oy] = ring[0];
+    let [mut abs_ox, mut abs_oy] = [ox.abs(), oy.abs()];
     for &[x, y] in &ring[1..] {
-        if x.abs() < ox.abs() {
-            ox = x;
+        if x.abs() < abs_ox {
+            (ox, abs_ox) = (x, x.abs());
         }
-        if y.abs() < oy.abs() {
-            oy = y;
+        if y.abs() < abs_oy {
+            (oy, abs_oy) = (y, y.abs());
         }
     }
-    let mut max_abs = 0.0_f64;
-    for &[x, y] in ring {
-        max_abs = max_abs.max((x - ox).abs()).max((y - oy).abs());
-    }
+    // The plain offsets serve unless their largest magnitude is outside [1e-150, 1e150].
+    let (twice_area, max_abs) = shoelace(ring, |[x, y]| [x - ox, y - oy]);
     if max_abs == 0.0 || !max_abs.is_finite() {
         return if max_abs == 0.0 { 0.0 } else { f64::NAN };
     }
-    let scale_exp = if !(1e-150..=1e150).contains(&max_abs) {
-        f64_ilogb_pos(max_abs)
-    } else {
-        0
-    };
-    let mut sum = 0.0_f64;
-    let mut comp = 0.0_f64;
-    for i in 0..n {
-        let [ax0, ay0] = ring[i];
-        let [bx0, by0] = ring[(i + 1) % n];
-        let (ax, ay, bx, by) = if scale_exp == 0 {
-            (ax0 - ox, ay0 - oy, bx0 - ox, by0 - oy)
-        } else {
-            (
-                ldexp_f64(ax0 - ox, -scale_exp),
-                ldexp_f64(ay0 - oy, -scale_exp),
-                ldexp_f64(bx0 - ox, -scale_exp),
-                ldexp_f64(by0 - oy, -scale_exp),
-            )
-        };
+    if (1e-150..=1e150).contains(&max_abs) {
+        return 0.5 * twice_area;
+    }
+    let scale_exp = f64_ilogb_pos(max_abs);
+    let scaled = |[x, y]: [f64; 2]| [ldexp_f64(x - ox, -scale_exp), ldexp_f64(y - oy, -scale_exp)];
+    ldexp_f64(0.5 * shoelace(ring, scaled).0, 2 * scale_exp)
+}
+
+/// Twice the signed area of `ring` after mapping each vertex through `offset`, summed with
+/// compensation, and the largest offset coordinate magnitude (NaN offsets are skipped).
+#[inline(always)]
+fn shoelace(ring: &[[f64; 2]], offset: impl Fn([f64; 2]) -> [f64; 2]) -> (f64, f64) {
+    let (mut sum, mut comp, mut max_abs) = (0.0_f64, 0.0_f64, 0.0_f64);
+    let [mut ax, mut ay] = offset(ring[0]);
+    let mut edge_to = |b: [f64; 2]| {
+        let [bx, by] = offset(b);
+        for d in [bx.abs(), by.abs()] {
+            max_abs = if d > max_abs { d } else { max_abs };
+        }
         let term = diff_of_products(ax, by, bx, ay);
         let t = sum + term;
-        if t.is_finite() {
-            if sum.abs() >= term.abs() {
-                comp += (sum - t) + term;
-            } else {
-                comp += (term - t) + sum;
-            }
-            sum = t;
+        let (big, small) = if sum.abs() >= term.abs() {
+            (sum, term)
         } else {
-            sum = t;
-            comp = 0.0;
-        }
+            (term, sum)
+        };
+        comp += (big - t) + small;
+        sum = t;
+        [ax, ay] = [bx, by];
+    };
+    for &b in &ring[1..] {
+        edge_to(b);
     }
-    let area = 0.5 * (sum + comp);
-    if scale_exp == 0 {
-        area
+    edge_to(ring[0]);
+    // A sum that overflows stays non-finite, and the compensation is dropped.
+    let total = if sum.is_finite() {
+        sum + comp
     } else {
-        ldexp_f64(area, 2 * scale_exp)
-    }
+        sum + 0.0
+    };
+    (total, max_abs)
 }
 
 #[derive(Clone, Copy)]
@@ -1196,12 +1189,50 @@ struct EdgeGridWindow {
 /// Traverse one directed edge `[x0, y0] -> [x1, y1]` across the pixel grid `[c0..c1) × [r0..r1)`
 /// and accumulate exact Green's-theorem per-cell area and scanline run deltas.
 fn accumulate_edge_exact(
-    [x0, y0]: [f64; 2],
-    [x1, y1]: [f64; 2],
+    p0: [f64; 2],
+    p1: [f64; 2],
     window: EdgeGridWindow,
     area: &mut [f64],
     run_delta: &mut [f64],
-    t_breaks: &mut Vec<f64>,
+) {
+    let (win_w, stride_delta) = (window.win_w, window.win_w + 1);
+    edge_pieces(
+        p0,
+        p1,
+        window,
+        0..window.win_h,
+        |row, slot, cell_area, delta| {
+            // A piece left of the window (slot zero) shifts every cell in its row.
+            if slot > 0 {
+                area[row * win_w + slot - 1] += cell_area;
+            }
+            run_delta[row * stride_delta + slot] += delta;
+        },
+    );
+}
+
+/// Split one directed edge `[x0, y0] -> [x1, y1]` at the row and column lines of the pixel grid
+/// `[c0..c1) × [r0..r1)` and report each piece within the window `rows`, in order along the
+/// edge, as `piece(row, slot, area, delta)`: its window row; `slot` zero for a piece left of the
+/// window and `col + 1` for one in window column `col`, whose cell gains the exact
+/// Green's-theorem `area`; and the scanline run delta it adds to every cell right of it. Pieces
+/// right of the window add nothing and are skipped.
+///
+/// Restricting to `rows` only drops pieces: the edge is clipped to the whole window's rows
+/// first, which fixes the column lines it crosses, and it is split at every row line anyway, so
+/// the pieces within `rows` start and end where the whole window's do. Clipping to `rows` alone
+/// would not do: the rounded x at their first row line can lie past a column line that the edge
+/// crosses just inside, and that crossing would be missed.
+///
+/// Kept out of the loop over a band's edges natively, where inlining it there measured 5-10%
+/// slower; on wasm32 inlining measured up to 7% faster.
+#[cfg_attr(not(target_arch = "wasm32"), inline(never))]
+fn edge_pieces(
+    [x0, y0]: [f64; 2],
+    [x1, y1]: [f64; 2],
+    window: EdgeGridWindow,
+    rows: Range<usize>,
+    mut piece: impl FnMut(usize, usize, f64, f64),
 ) {
     let EdgeGridWindow {
         c0,
@@ -1216,11 +1247,41 @@ fn accumulate_edge_exact(
     let c1 = c0 + win_w as i64;
     let r0_f = r0 as f64;
     let r1_f = r1 as f64;
+    let (b0, b1) = (r0 + rows.start as i64, r0 + rows.end as i64);
+    let (b0_f, b1_f) = (b0 as f64, b1 as f64);
 
-    // Quick vertical reject if edge is completely outside [r0, r1].
-    let y_min = y0.min(y1);
-    let y_max = y0.max(y1);
-    if y_max <= r0_f || y_min >= r1_f {
+    // Quick vertical reject if edge is completely outside the rows to visit. (The coordinates
+    // are finite, so plain comparisons serve; `f64::min` and `max` cost more on wasm32.)
+    let ascending_y = y1 > y0;
+    let (y_min, y_max) = if ascending_y { (y0, y1) } else { (y1, y0) };
+    if y_max <= b0_f || y_min >= b1_f {
+        return;
+    }
+    // Pieces end at every row line they meet, so each lies in the row of its lower end (which
+    // is what `containing_cell` gives for it).
+    let mut emit = |ay: f64, by: f64, ax: f64, bx: f64| {
+        let seg_dy = by - ay;
+        let r = (if ascending_y { ay } else { by }).floor() as i64;
+        if r >= b0 && r < b1 {
+            let row = (r - r0) as usize;
+            let c = containing_cell(ax, bx);
+            if c < c0 {
+                piece(row, 0, 0.0, -seg_dy);
+            } else if c < c1 {
+                // Average offsets so a half-cell survives even when the ULP at c is 1.
+                let right = c as f64 + 1.0;
+                let area = (ax - right).midpoint(bx - right) * seg_dy;
+                piece(row, (c - c0) as usize + 1, area, -seg_dy);
+            }
+        }
+    };
+    let (x_lo, x_hi) = if x0 <= x1 { (x0, x1) } else { (x1, x0) };
+    // An edge within the rows that crosses no row or column line is a single piece between its
+    // own ends, as the walk below would find. Densified and finely detailed rings consist
+    // mostly of such edges.
+    if y_min >= b0_f && y_max <= b1_f && y_min.floor() + 1.0 >= y_max && x_lo.ceil() > x_hi.floor()
+    {
+        emit(y0, y1, x0, x1);
         return;
     }
 
@@ -1233,10 +1294,12 @@ fn accumulate_edge_exact(
     };
     let sx = axis_scale(x0, x1);
     let sy = axis_scale(y0, y1);
-    let x0s = x0 / sx;
-    let x1s = x1 / sx;
-    let y0s = y0 / sy;
-    let y1s = y1 / sy;
+    // Dividing by an exact power of two equals multiplying by its exact inverse.
+    let (inv_sx, inv_sy) = (1.0 / sx, 1.0 / sy);
+    let x0s = x0 * inv_sx;
+    let x1s = x1 * inv_sx;
+    let y0s = y0 * inv_sy;
+    let y1s = y1 * inv_sy;
     let dxs = x1s - x0s;
     let dys = y1s - y0s;
     if dys == 0.0 {
@@ -1244,17 +1307,17 @@ fn accumulate_edge_exact(
     }
     let prod = x1s * y0s;
     let cross = x0s.mul_add(y1s, -prod) - x1s.mul_add(y0s, -prod);
-    let (x_lo, x_hi) = if x0 <= x1 { (x0, x1) } else { (x1, x0) };
     let x_at = |y: f64| -> f64 {
         if dxs == 0.0 {
             x0
         } else {
-            (sx * ((y / sy).mul_add(dxs, cross) / dys)).clamp(x_lo, x_hi)
+            (sx * ((y * inv_sy).mul_add(dxs, cross) / dys)).clamp(x_lo, x_hi)
         }
     };
+    // The height at which the edge's line crosses the column line `cx`.
+    let y_at = |cx: i64| sy * ((cx as f64 * inv_sx).mul_add(dys, -cross) / dxs);
 
     // Clip segment directly to y ∈ [r0, r1].
-    let ascending_y = y1 > y0;
     let (sy0, sx0, sy1, sx1) = if ascending_y {
         let sy0 = if y0 < r0_f { r0_f } else { y0 };
         let sx0 = if y0 < r0_f { x_at(r0_f) } else { x0 };
@@ -1272,71 +1335,104 @@ fn accumulate_edge_exact(
     if sy_hi <= sy_lo || !sx0.is_finite() || !sx1.is_finite() {
         return;
     }
-
-    t_breaks.clear();
-    t_breaks.push(sy0);
-    t_breaks.push(sy1);
-
-    // Collect all horizontal grid-line crossings y = ry strictly inside (sy_lo, sy_hi).
-    let ry_lo = sy_lo.ceil() as i64;
-    let ry_hi = sy_hi.floor() as i64;
-    for ry in ry_lo.max(r0)..=ry_hi.min(r1) {
-        let yf = ry as f64;
-        if yf > sy_lo && yf < sy_hi {
-            t_breaks.push(yf);
-        }
-    }
-
-    // Collect all vertical grid-line crossings x = cx within [c0, c1] strictly inside (sy_lo, sy_hi).
-    if dxs != 0.0 {
-        let sx_lo = sx0.min(sx1);
-        let sx_hi = sx0.max(sx1);
-        let cx_lo = sx_lo.ceil() as i64;
-        let cx_hi = sx_hi.floor() as i64;
-        for cx in cx_lo.max(c0)..=cx_hi.min(c1) {
-            let yf = sy * ((cx as f64 / sx).mul_add(dys, -cross) / dxs);
-            if yf > sy_lo && yf < sy_hi {
-                t_breaks.push(yf);
-            }
-        }
-    }
-
-    if ascending_y {
-        t_breaks.sort_unstable_by(f64::total_cmp);
+    // The column lines within [c0, c1] the clipped edge may cross, in order along the edge.
+    let (sx_lo, sx_hi) = if sx0 <= sx1 { (sx0, sx1) } else { (sx1, sx0) };
+    let (first, last) = (
+        (sx_lo.ceil() as i64).max(c0),
+        (sx_hi.floor() as i64).min(c1),
+    );
+    let (mut cx, cx_end, col_step) = if dxs == 0.0 || first > last {
+        (0, 0, 1)
+    } else if dxs > 0.0 {
+        (first, last + 1, 1)
     } else {
-        t_breaks.sort_unstable_by(|a, b| b.total_cmp(a));
-    }
+        (last, first - 1, -1)
+    };
 
-    let stride_delta = win_w + 1;
-    let mut ax = sx0;
-    for k in 0..t_breaks.len() - 1 {
-        let ay = t_breaks[k];
-        let by = t_breaks[k + 1];
-        let seg_dy = by - ay;
-        if seg_dy == 0.0 {
-            continue;
-        }
-        let bx = if k + 2 == t_breaks.len() {
-            sx1
+    // Clip again to the rows to visit, at row lines where the edge is split anyway.
+    let (ay0, ax0) = if sy0 < b0_f {
+        (b0_f, x_at(b0_f))
+    } else if sy0 > b1_f {
+        (b1_f, x_at(b1_f))
+    } else {
+        (sy0, sx0)
+    };
+    let (ay1, ax1) = if sy1 < b0_f {
+        (b0_f, x_at(b0_f))
+    } else if sy1 > b1_f {
+        (b1_f, x_at(b1_f))
+    } else {
+        (sy1, sx1)
+    };
+    let (lo_y, hi_y) = if ascending_y { (ay0, ay1) } else { (ay1, ay0) };
+    // Column crossings move along the edge as the column steps toward its end (rounding is
+    // monotone), so those inside (lo_y, hi_y) are consecutive.
+    let before = |y: f64| if ascending_y { y <= lo_y } else { y >= hi_y };
+    if ay0 != sy0 && cx != cx_end {
+        // The start moved to a row line: begin at the column line next to it, and step to the
+        // first crossing past it.
+        let start = cx;
+        cx = if col_step > 0 {
+            (ax0.ceil() as i64).clamp(first, last + 1)
         } else {
-            x_at(by)
+            (ax0.floor() as i64).clamp(first - 1, last)
         };
-        let r = containing_cell(ay, by);
-        if r >= r0 && r < r1 {
-            let row_idx = (r - r0) as usize;
-            let c = containing_cell(ax, bx);
-            if c < c0 {
-                // Segment lies strictly to the left of the window: contributes -seg_dy to every cell in this row.
-                run_delta[row_idx * stride_delta] += -seg_dy;
-            } else if c < c1 {
-                let col_idx = (c - c0) as usize;
-                // Average offsets so a half-cell survives even when the ULP at c is 1.
-                let right = c as f64 + 1.0;
-                area[row_idx * win_w + col_idx] += (ax - right).midpoint(bx - right) * seg_dy;
-                run_delta[row_idx * stride_delta + col_idx + 1] += -seg_dy;
+        while cx != start && !before(y_at(cx - col_step)) {
+            cx -= col_step;
+        }
+        while cx != cx_end && before(y_at(cx)) {
+            cx += col_step;
+        }
+    }
+    // Row lines strictly inside (lo_y, hi_y), in order along the edge.
+    let (mut ry, ry_end, row_step) = if ascending_y {
+        (lo_y.floor() as i64 + 1, hi_y.ceil() as i64, 1)
+    } else {
+        (hi_y.ceil() as i64 - 1, lo_y.floor() as i64, -1)
+    };
+
+    // Break the edge at the row lines and column crossings strictly inside (lo_y, hi_y). Each
+    // kind arrives in order along the edge, so merging the two visits the breaks in the order
+    // sorting them would; equal breaks only bound empty pieces.
+    let (mut ay, mut ax) = (ay0, ax0);
+    let mut col_y = None;
+    loop {
+        // The next column crossing inside, unless one is waiting.
+        while col_y.is_none() && cx != cx_end {
+            let y = y_at(cx);
+            cx += col_step;
+            if y > lo_y && y < hi_y {
+                col_y = Some(y);
+            } else if !before(y) {
+                // Past the end, and so are the rest.
+                cx = cx_end;
             }
         }
-        ax = bx;
+        let row_y = (ry != ry_end).then_some(ry as f64);
+        let by = match (row_y, col_y) {
+            (Some(a), Some(b)) if (a <= b) == ascending_y || a == b => {
+                ry += row_step;
+                a
+            }
+            (Some(a), None) => {
+                ry += row_step;
+                a
+            }
+            (_, Some(b)) => {
+                col_y = None;
+                b
+            }
+            (None, None) => break,
+        };
+        if by != ay {
+            let bx = x_at(by);
+            emit(ay, by, ax, bx);
+            ax = bx;
+        }
+        ay = by;
+    }
+    if ay1 != ay {
+        emit(ay, ay1, ax, ax1);
     }
 }
 
@@ -1353,9 +1449,10 @@ fn containing_cell(a: f64, b: f64) -> i64 {
 /// Default cap on the number of cells in one [`try_rasterize_exact_coverage`] window
 /// (`8192 × 8192`).
 ///
-/// Polygon coverage needs three `f64` planes per window (the output plus two scratch planes), so
-/// this bounds the transient allocation at roughly 1.5 GiB. Larger areas should be processed as
-/// stitched subwindows, which produce bit-identical results.
+/// The coverage is one `f64` plane, 512 MiB at the cap. Queries through the edge index
+/// ([`ProjectedMask::coverage_in`] and its relatives) need two scratch planes as large, about
+/// 1.5 GiB in all. Larger areas should be processed as stitched subwindows, which produce
+/// bit-identical results.
 pub(crate) const MAX_COVERAGE_WINDOW_CELLS: usize = 1 << 26;
 
 /// Cap on the number of cells in an all-touched mask (one byte per cell, `2^32` ≈ 4 GiB).
@@ -1466,24 +1563,10 @@ fn polygon_has_area(poly: &[Ring]) -> bool {
     poly.iter().any(|ring| ring.len() >= 3)
 }
 
-/// Fold one row of `run_delta` prefix sums plus boundary-cell area into `cov_row`, using capped
-/// addition. Shared by the serial and threaded scans so both produce identical results.
-#[inline]
-fn scan_coverage_row(delta_row: &[f64], area_row: &[f64], cov_row: &mut [f64]) {
-    let mut prefix = 0.0_f64;
-    for ((cov, &delta), &area) in cov_row.iter_mut().zip(delta_row).zip(area_row) {
-        prefix += delta;
-        let v = (prefix + area).clamp(0.0, 1.0);
-        if v > 0.0 {
-            *cov = (*cov + v).min(1.0);
-        }
-    }
-}
-
-/// First-polygon variant of [`scan_coverage_row`] that overwrites `cov_row` directly (avoiding a
-/// prior `cov.fill(0.0)` pass) and clears any non-zero entries of `delta_row` and `area_row` back
-/// to `0.0` in-place so the next strip/polygon never needs `area.fill(0.0)` or
-/// `run_delta.fill(0.0)`.
+/// Fold one row of `run_delta` prefix sums plus boundary-cell area into `cov_row` for the first
+/// polygon, overwriting `cov_row` directly (avoiding a prior `cov.fill(0.0)` pass) and clearing
+/// any non-zero entries of `delta_row` and `area_row` back to `0.0` in-place so the next
+/// strip/polygon never needs `area.fill(0.0)` or `run_delta.fill(0.0)`.
 #[inline]
 fn scan_coverage_row_first_and_clear(
     delta_row: &mut [f64],
@@ -1558,8 +1641,8 @@ fn scan_coverage_row_first_and_clear(
     }
 }
 
-/// Subsequent-polygon variant of [`scan_coverage_row`] that accumulates with capped addition and
-/// clears non-zero `delta_row` / `area_row` entries back to `0.0` in-place.
+/// Subsequent-polygon variant of [`scan_coverage_row_first_and_clear`] that accumulates with
+/// capped addition and clears non-zero `delta_row` / `area_row` entries back to `0.0` in-place.
 #[inline]
 fn scan_coverage_row_add_and_clear(
     delta_row: &mut [f64],
@@ -1630,32 +1713,6 @@ fn scan_coverage_row_add_and_clear(
     }
 }
 
-/// Minimum window size (cells) for the multi-threaded scanline pass.
-#[cfg(any(test, all(feature = "parallel", not(target_arch = "wasm32"))))]
-const THREADED_SCAN_MIN_CELLS: usize = 65_536;
-/// Minimum window height (rows) for the multi-threaded scanline pass.
-#[cfg(any(test, all(feature = "parallel", not(target_arch = "wasm32"))))]
-const THREADED_SCAN_MIN_ROWS: usize = 16;
-
-/// Window-relative row span `[lo, hi)` that a polygon's finite vertices can touch.
-fn polygon_row_span(poly: &[Ring], r0: i64, win_h: usize) -> (usize, usize) {
-    let (mut y_min, mut y_max) = (f64::INFINITY, f64::NEG_INFINITY);
-    for &[x, y] in poly.iter().flatten() {
-        if x.is_finite() && y.is_finite() {
-            y_min = y_min.min(y);
-            y_max = y_max.max(y);
-        }
-    }
-    if y_min > y_max {
-        return (0, 0);
-    }
-    let h = win_h as i64;
-    let lo = ((y_min.floor() - r0 as f64).max(0.0) as i64).min(h);
-    // One spare row guards against float rounding at the bottom edge.
-    let hi = ((y_max.ceil() - r0 as f64 + 1.0).max(0.0) as i64).min(h);
-    (lo as usize, hi.max(lo) as usize)
-}
-
 /// Accumulate exact polygon coverage into `cov` (length `win_w * win_h`, already validated).
 fn rasterize_polygons_into<P: RasterPolygon>(
     polygons_px: &[P],
@@ -1665,153 +1722,348 @@ fn rasterize_polygons_into<P: RasterPolygon>(
     win_h: usize,
     cov: &mut [f64],
 ) {
-    // Skip the two scratch planes entirely when no polygon can contribute coverage.
-    if !polygons_px
-        .iter()
-        .any(|poly| polygon_has_area(poly.as_ref()))
-    {
+    for poly in polygons_px {
+        polygon_coverage_runs(poly, (c0, r0, win_w, win_h), |row, cols, v| {
+            let start = row * win_w;
+            for c in &mut cov[start + cols.start..start + cols.end] {
+                *c = (*c + v).min(1.0);
+            }
+        });
+    }
+}
+
+/// Exact coverage of one polygon over `[c0..c0+win_w) × [r0..r0+win_h)`, visited as
+/// `visit(row, cols, v)`: window-relative runs of cells within one row that share coverage
+/// `v > 0`, in row-major order.
+///
+/// Each cell's coverage is `clamp(prefix + area, 0, 1)`: the areas of its pieces summed in edge
+/// order, and its row's run deltas summed left to right into `prefix`, as whole-window planes
+/// would sum them. Only a cell holding a piece can differ from its left neighbour, so the scan
+/// visits just the marked cells. The planes hold a band of the polygon's rows at a time, filled
+/// from the edges that reach those rows in ring and edge order; [`edge_pieces`] makes the same
+/// pieces in a band as in the whole window.
+fn polygon_coverage_runs<P: RasterPolygon>(
+    source: &P,
+    (c0, r0, win_w, win_h): (usize, usize, usize, usize),
+    visit: impl FnMut(usize, Range<usize>, f64),
+) {
+    let poly = source.as_ref();
+    let window = EdgeGridWindow {
+        c0: c0 as i64,
+        r0: r0 as i64,
+        win_w,
+        win_h,
+    };
+    if !polygon_has_area(poly) {
         return;
     }
-    let n_px = cov.len();
-    let c0_i = c0 as i64;
-    let r0_i = r0 as i64;
-    let stride_delta = win_w + 1;
-    let n_delta = win_h * stride_delta;
-
-    ZONAL_SCRATCH.with(|cell| {
-        let mut st = cell.borrow_mut();
-        st.area.resize(n_px, 0.0);
-        st.run_delta.resize(n_delta, 0.0);
-
-        for source in polygons_px {
-            let poly = source.as_ref();
-            if !polygon_has_area(poly) {
-                continue;
-            }
-            // Only this polygon's own row span (clamped to the window) is zeroed and scanned.
-            let (lo, hi) = polygon_row_span(poly, r0_i, win_h);
-            if lo >= hi {
-                continue;
-            }
-            st.area[lo * win_w..hi * win_w].fill(0.0);
-            st.run_delta[lo * stride_delta..hi * stride_delta].fill(0.0);
-
-            for (ring_idx, ring) in poly.iter().enumerate() {
-                if ring.len() < 3 {
-                    continue;
-                }
-                // Filter out non-finite projected vertices (e.g. poles/far-antimeridian vertices
-                // outside a projected CRS domain) so the ring remains closed instead of leaking
-                // unmatched `run_delta` across scanlines. Zero-alloc on the all-finite hot path.
-                let finite_ring: Vec<[f64; 2]>;
-                let eff_ring: &[[f64; 2]] =
-                    if ring.iter().all(|&[x, y]| x.is_finite() && y.is_finite()) {
-                        ring
-                    } else {
-                        finite_ring = ring
-                            .iter()
-                            .copied()
-                            .filter(|&[x, y]| x.is_finite() && y.is_finite())
-                            .collect();
-                        if finite_ring.len() < 3 {
-                            continue;
-                        }
-                        &finite_ring
-                    };
-                let sa = ring_signed_area(eff_ring);
-                if !sa.is_finite() || sa == 0.0 {
-                    continue;
-                }
-                let need_reverse = source.is_hole(ring_idx) == (sa > 0.0);
-                let n = eff_ring.len();
-                let window = EdgeGridWindow {
-                    c0: c0_i,
-                    r0: r0_i,
-                    win_w,
-                    win_h,
-                };
-                let ZonalScratch {
-                    area,
-                    run_delta,
-                    t_breaks,
-                } = &mut *st;
-                if need_reverse {
-                    for i in 0..n {
-                        accumulate_edge_exact(
-                            eff_ring[(i + 1) % n],
-                            eff_ring[i],
-                            window,
-                            &mut area[..n_px],
-                            &mut run_delta[..n_delta],
-                            t_breaks,
-                        );
-                    }
-                } else {
-                    for i in 0..n {
-                        accumulate_edge_exact(
-                            eff_ring[i],
-                            eff_ring[(i + 1) % n],
-                            window,
-                            &mut area[..n_px],
-                            &mut run_delta[..n_delta],
-                            t_breaks,
-                        );
-                    }
-                }
-            }
-
-            // Single linear scanline pass per row: combine prefix run with boundary cell area.
-            let area_slice = &st.area[..n_px];
-            let delta_slice = &st.run_delta[..n_delta];
-            let scan_rows = |row_start: usize, cov_rows: &mut [f64]| {
-                for (r, cov_row) in cov_rows.chunks_exact_mut(win_w).enumerate() {
-                    let row = row_start + r;
-                    scan_coverage_row(
-                        &delta_slice[row * stride_delta..row * stride_delta + win_w],
-                        &area_slice[row * win_w..(row + 1) * win_w],
-                        cov_row,
-                    );
-                }
+    let Some(span) = plane_span(poly, window) else {
+        return;
+    };
+    // Filter out non-finite projected vertices (e.g. poles/far-antimeridian vertices outside a
+    // projected CRS domain) so each ring remains closed instead of leaking unmatched run deltas
+    // across scanlines.
+    let finite = |&&[x, y]: &&[f64; 2]| x.is_finite() && y.is_finite();
+    let clean: Vec<Ring>;
+    let rings = if poly.iter().flatten().all(|p| finite(&p)) {
+        poly
+    } else {
+        clean = poly
+            .iter()
+            .map(|ring| ring.iter().filter(finite).copied().collect())
+            .collect();
+        &clean
+    };
+    // Walk the rings with area so that exteriors add and holes subtract.
+    let backwards = rings
+        .iter()
+        .enumerate()
+        .map(|(i, ring)| {
+            let area = if ring.len() < 3 {
+                0.0
+            } else {
+                ring_signed_area(ring)
             };
-            #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-            {
-                let span_rows = hi - lo;
-                if span_rows * win_w >= THREADED_SCAN_MIN_CELLS
-                    && span_rows >= THREADED_SCAN_MIN_ROWS
-                {
-                    let threads = std::thread::available_parallelism()
-                        .map(|p| p.get().clamp(2, 8))
-                        .unwrap_or(4);
-                    let rows_per = span_rows.div_ceil(threads);
-                    std::thread::scope(|s| {
-                        for (ci, cov_chunk) in cov[lo * win_w..hi * win_w]
-                            .chunks_mut(rows_per * win_w)
-                            .enumerate()
-                        {
-                            s.spawn(move || scan_rows(lo + ci * rows_per, cov_chunk));
-                        }
-                    });
-                } else {
-                    scan_rows(lo, &mut cov[lo * win_w..hi * win_w]);
-                }
-            }
-            #[cfg(not(all(feature = "parallel", not(target_arch = "wasm32"))))]
-            scan_rows(lo, &mut cov[lo * win_w..hi * win_w]);
-        }
-
-        // Shrink oversized thread-local scratch buffers so blocking pool threads never retain
-        // hundreds of MiB after a large 4096×4096 polygon request.
-        const MAX_RETAINED_ELEMS: usize = 512 * 512;
-        if st.area.capacity() > MAX_RETAINED_ELEMS {
-            st.area = Vec::new();
-        }
-        if st.run_delta.capacity() > MAX_RETAINED_ELEMS {
-            st.run_delta = Vec::new();
-        }
-        if st.t_breaks.capacity() > 4096 {
-            st.t_breaks = Vec::new();
+            (area.is_finite() && area != 0.0).then(|| source.is_hole(i) == (area > 0.0))
+        })
+        .collect();
+    let polygon = DirectedRings { rings, backwards };
+    ZONAL_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        sum_bands(&mut scratch, &polygon, window, span, visit);
+        // Keep at most 4 MiB on threads that once rasterized a large window.
+        if scratch.area.capacity() > 4 * BAND_CELLS {
+            *scratch = ZonalScratch::default();
         }
     });
+}
+
+/// A polygon's closed rings, each with whether to walk it backwards (`None`: leave it out).
+struct DirectedRings<'a> {
+    rings: &'a [Ring],
+    backwards: Vec<Option<bool>>,
+}
+
+/// Consecutive edges of [`DirectedRings`], numbering those of all rings in turn: edges
+/// `start..end`, the first of them from vertex `vertex` of ring `ring`.
+#[derive(Clone)]
+struct EdgeRun {
+    ring: usize,
+    vertex: usize,
+    start: usize,
+    end: usize,
+}
+
+/// Most runs of edges listed for one band by [`DirectedRings::band_runs`].
+const MAX_BAND_RUNS: usize = 1 << 13;
+
+impl DirectedRings<'_> {
+    /// Visit the edges of `run` as `edge(from, to)`, in its rings' directions.
+    #[inline]
+    fn visit_edges(&self, run: &EdgeRun, mut edge: impl FnMut([f64; 2], [f64; 2])) {
+        let (mut ring, mut vertex, mut left) = (run.ring, run.vertex, run.end - run.start);
+        while left > 0 {
+            let pts = &self.rings[ring];
+            let n = left.min(pts.len() - vertex);
+            if let Some(backwards) = self.backwards[ring] {
+                for i in vertex..vertex + n {
+                    let (a, b) = (pts[i], pts[if i + 1 < pts.len() { i + 1 } else { 0 }]);
+                    let (from, to) = if backwards { (b, a) } else { (a, b) };
+                    edge(from, to);
+                }
+            }
+            (ring, vertex, left) = (ring + 1, 0, left - n);
+        }
+    }
+
+    /// The runs of edges to walk for each of `bands` bands of `height` rows, the first from the
+    /// row line `base` up: every edge with an end in the band or ends on both sides of it, in
+    /// ring and edge order. The outer bands also take the edges beyond them.
+    ///
+    /// A run bridges gaps of up to `edges / MAX_BAND_RUNS` edges, which bounds the lists for any
+    /// polygon: two runs of a band start more than `edges / MAX_BAND_RUNS + 1` edges apart, so
+    /// it has at most [`MAX_BAND_RUNS`]. That is 256 KiB for a band of at least 2^15 cells
+    /// (see [`BAND_CELLS`]), or 8 bytes per cell. A bridged edge has no piece in the band, so
+    /// it only costs the comparisons that turn it away.
+    fn band_runs(&self, base: f64, height: usize, bands: usize) -> Vec<Vec<EdgeRun>> {
+        let edges = self.rings.iter().map(Vec::len).sum();
+        if bands == 1 {
+            return vec![vec![EdgeRun {
+                ring: 0,
+                vertex: 0,
+                start: 0,
+                end: edges,
+            }]];
+        }
+        let gap = edges / MAX_BAND_RUNS;
+        let mut runs: Vec<Vec<EdgeRun>> = vec![Vec::new(); bands];
+        let mut list = |band: usize, run: EdgeRun| match runs[band].last_mut() {
+            Some(last) if run.start <= last.end + gap => last.end = run.end,
+            _ => runs[band].push(run),
+        };
+        let band_of = |y: f64| {
+            let row = if y > base { (y - base) as usize } else { 0 };
+            (row / height).min(bands - 1)
+        };
+        let line = |band: usize| match band {
+            0 => f64::NEG_INFINITY,
+            b if b == bands => f64::INFINITY,
+            b => base + (b * height) as f64,
+        };
+        let heights = |band: usize| line(band)..line(band + 1);
+        let mut start = 0;
+        for (ring, pts) in self.rings.iter().enumerate() {
+            let run = |vertex: usize, end: usize| EdgeRun {
+                ring,
+                vertex,
+                start: start + vertex,
+                end: start + end,
+            };
+            if self.backwards[ring].is_some() {
+                // Follow the ring from band to band: most vertices stay in the band of the one
+                // before. `since` is the edge that came into this band (or the ring's first).
+                let (mut here, mut since) = (band_of(pts[0][1]), 0);
+                let mut within = heights(here);
+                for i in 0..pts.len() {
+                    let y = pts[if i + 1 < pts.len() { i + 1 } else { 0 }][1];
+                    if within.contains(&y) {
+                        continue;
+                    }
+                    let next = band_of(y);
+                    list(here, run(since, i + 1));
+                    (here.min(next) + 1..here.max(next)).for_each(|b| list(b, run(i, i + 1)));
+                    (here, since, within) = (next, i, heights(next));
+                }
+                list(here, run(since, pts.len()));
+            }
+            start += pts.len();
+        }
+        runs
+    }
+}
+
+/// Sum the pieces of a polygon for [`polygon_coverage_runs`], all within the window's `rows` and
+/// `slots`, one band of rows at a time.
+fn sum_bands(
+    scratch: &mut ZonalScratch,
+    polygon: &DirectedRings<'_>,
+    window: EdgeGridWindow,
+    (rows, slots): (Range<usize>, Range<usize>),
+    mut visit: impl FnMut(usize, Range<usize>, f64),
+) {
+    // A row wider than a band is filled in two parts.
+    let width = if slots.len() > BAND_CELLS {
+        slots.len().div_ceil(2)
+    } else {
+        slots.len()
+    };
+    let band = (BAND_CELLS / width).clamp(1, rows.len());
+    let (bands, words) = (rows.len().div_ceil(band), width.div_ceil(64));
+    let ZonalScratch {
+        area,
+        run_delta,
+        touched,
+    } = scratch;
+    // The planes are zero between uses, as each scan clears what it reads.
+    if area.len() < band * width {
+        area.resize(band * width, 0.0);
+        run_delta.resize(band * width, 0.0);
+    }
+    if touched.len() < band * words {
+        touched.resize(band * words, 0);
+    }
+    let base = (window.r0 as usize + rows.start) as f64;
+    let runs = polygon.band_runs(base, band, bands);
+    for (b, runs) in runs.iter().enumerate() {
+        let first = rows.start + b * band;
+        let band_rows = first..rows.end.min(first + band);
+        let line = |row: usize| (window.r0 + row as i64) as f64;
+        let (low, high) = (line(band_rows.start), line(band_rows.end));
+        let mut prefix = 0.0;
+        for start in slots.clone().step_by(width) {
+            let end = slots.end.min(start + width);
+            let column = |slot: usize| (window.c0 + slot as i64 - 1) as f64;
+            let (left, right) = (column(start), column(end));
+            let mut add = |from: [f64; 2], to: [f64; 2]| {
+                // A band of one wide row can hold far more bridged edges than edges that reach
+                // it, so turn those away without a call. (`edge_pieces` is inlined on wasm32, and
+                // checking twice costs narrower windows 1-5%.)
+                if cfg!(not(target_arch = "wasm32"))
+                    && band == 1
+                    && ((from[1] <= low && to[1] <= low) || (from[1] >= high && to[1] >= high))
+                {
+                    return;
+                }
+                // An edge's pieces lie in the columns it spans, or left of the window (slot 0).
+                if (from[0] >= right && to[0] >= right)
+                    || (start > 0 && from[0] < left && to[0] < left)
+                {
+                    return;
+                }
+                edge_pieces(from, to, window, band_rows.clone(), |row, slot, a, d| {
+                    let slot = slot.wrapping_sub(start);
+                    if slot < width {
+                        let (cell, word) = ((row - first) * width, (row - first) * words);
+                        area[cell + slot] += a;
+                        run_delta[cell + slot] += d;
+                        touched[word + slot / 64] |= 1 << (slot % 64);
+                    }
+                })
+            };
+            runs.iter()
+                .for_each(|run| polygon.visit_edges(run, &mut add));
+            // Past the last slot the row's prefix (perhaps a rounding residue) runs on.
+            let until = if end == slots.end {
+                window.win_w
+            } else {
+                end - 1
+            };
+            for (r, row) in band_rows.clone().enumerate() {
+                prefix = scan_coverage_runs(
+                    (
+                        &mut area[r * width..][..width],
+                        &mut run_delta[r * width..][..width],
+                    ),
+                    &mut touched[r * words..][..words],
+                    (start, if start == slots.start { 0.0 } else { prefix }),
+                    until,
+                    |cols, v| visit(row, cols, v),
+                );
+            }
+        }
+    }
+}
+
+/// Plane cells (areas and run deltas, 1 MiB) in one band of [`polygon_coverage_runs`]: few enough
+/// to stay in each core's own cache while every core rasterizes. A band has more than half as
+/// many, or a whole wider row, unless the polygon has fewer rows left.
+const BAND_CELLS: usize = 1 << 16;
+
+/// The window rows and slots (zero for the cells left of the window, `col + 1` for column
+/// `col`) between the outermost vertices of `poly`, if any. (Plain comparisons pass over NaN,
+/// and `f64::min` and `max` cost more on wasm32.)
+fn plane_span(poly: &[Ring], window: EdgeGridWindow) -> Option<(Range<usize>, Range<usize>)> {
+    let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+    for p in poly.iter().flatten() {
+        for k in 0..2 {
+            lo[k] = if p[k] < lo[k] { p[k] } else { lo[k] };
+            hi[k] = if p[k] > hi[k] { p[k] } else { hi[k] };
+        }
+    }
+    // The cells of `first..first + len` from the floor of `lo` to that of `hi`.
+    let span = |lo: f64, hi: f64, first: i64, len: usize| {
+        let (first, last) = (first as f64, (first + len as i64 - 1) as f64);
+        let lo = (if lo > first { lo } else { first }).floor() - first;
+        let hi = (if hi < last { hi } else { last }).floor() - first;
+        (lo <= hi).then(|| lo as usize..hi as usize + 1)
+    };
+    let rows = span(lo[1], hi[1], window.r0, window.win_h)?;
+    // Slot zero gathers every column left of the window.
+    let left = window.c0 as f64 - 1.0;
+    let x_hi = if hi[0] > left { hi[0] } else { left };
+    let slots = span(lo[0], x_hi, window.c0 - 1, window.win_w + 1)?;
+    Some((rows, slots))
+}
+
+/// Visit the coverage of a plane row (areas and run deltas) as `visit(cols, v)` runs with
+/// `v > 0` up to column `until`, clearing the entries it reads. Slot zero of the window's row
+/// holds the pieces left of the window and slot `col + 1` those in column `col`; the plane row
+/// begins at slot `start`, past run deltas that sum to `prefix`. `touched` marks the set
+/// entries, and no other entry is set. Returns the prefix past the row.
+fn scan_coverage_runs(
+    (area, run_delta): (&mut [f64], &mut [f64]),
+    touched: &mut [u64],
+    (start, mut prefix): (usize, f64),
+    until: usize,
+    mut visit: impl FnMut(Range<usize>, f64),
+) -> f64 {
+    // Between set slots every cell has the same coverage, from the prefix alone.
+    let mut next = start.saturating_sub(1);
+    for (word, bits) in touched.iter_mut().enumerate() {
+        let mut bits = std::mem::take(bits);
+        while bits != 0 {
+            let i = word * 64 + bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            let a = std::mem::take(&mut area[i]);
+            if let Some(col) = (start + i).checked_sub(1) {
+                let v = prefix.clamp(0.0, 1.0);
+                if next < col && v > 0.0 {
+                    visit(next..col, v);
+                }
+                let v = (prefix + a).clamp(0.0, 1.0);
+                if v > 0.0 {
+                    visit(col..col + 1, v);
+                }
+                next = col + 1;
+            }
+            prefix += std::mem::take(&mut run_delta[i]);
+        }
+    }
+    let v = prefix.clamp(0.0, 1.0);
+    if next < until && v > 0.0 {
+        visit(next..until, v);
+    }
+    prefix
 }
 
 /// Accumulate exact polygon coverage from a pre-oriented [`EdgeIndex`] into `cov` using
@@ -1832,7 +2084,6 @@ fn rasterize_indexed_polygons_into(
     cov: &mut [f64],
     area: &mut Vec<f64>,
     run_delta: &mut Vec<f64>,
-    t_breaks: &mut Vec<f64>,
     active_edges: &mut Vec<u32>,
 ) -> bool {
     if index.polygons().is_empty() || cov.is_empty() {
@@ -1869,7 +2120,7 @@ fn rasterize_indexed_polygons_into(
         let mut any_edge = false;
         poly.visit_edges_in_rows(r0_i, r1_i, active_edges, |p0, p1| {
             any_edge = true;
-            accumulate_edge_exact(p0, p1, window, area_buf, delta_buf, t_breaks);
+            accumulate_edge_exact(p0, p1, window, area_buf, delta_buf);
         });
 
         if !any_edge {
@@ -1915,26 +2166,98 @@ pub(crate) fn for_each_polygon_coverage_tile(
     if win_w == 0 || win_h == 0 || !polygons_px.iter().any(|p| polygon_has_area(p.as_ref())) {
         return Ok(());
     }
-    let max_tile_cells = max_tile_cells.max(1);
-    let cols = win_w.min(max_tile_cells);
-    let rows = (max_tile_cells / cols).clamp(1, win_h);
-    for ty in (0..win_h).step_by(rows) {
-        for tx in (0..win_w).step_by(cols) {
-            let (tw, th) = (cols.min(win_w - tx), rows.min(win_h - ty));
-            let cov = try_rasterize_exact_coverage_with_limit(
-                polygons_px,
-                &[],
-                &[],
-                c0 + tx,
-                r0 + ty,
-                tw,
-                th,
-                max_tile_cells,
-            )?;
-            visit(c0 + tx, r0 + ty, tw, th, &cov);
-        }
+    for (tc0, tr0, tw, th) in coverage_tiles((c0, r0, win_w, win_h), max_tile_cells) {
+        let cov = try_rasterize_exact_coverage_with_limit(
+            polygons_px,
+            &[],
+            &[],
+            tc0,
+            tr0,
+            tw,
+            th,
+            max_tile_cells,
+        )?;
+        visit(tc0, tr0, tw, th, &cov);
     }
     Ok(())
+}
+
+/// Row-major tiles `(c0, r0, width, height)` of at most `max_tile_cells` cells covering a window.
+fn coverage_tiles(
+    (c0, r0, win_w, win_h): (usize, usize, usize, usize),
+    max_tile_cells: usize,
+) -> impl Iterator<Item = (usize, usize, usize, usize)> {
+    let max_tile_cells = max_tile_cells.max(1);
+    let cols = win_w.min(max_tile_cells).max(1);
+    let rows = (max_tile_cells / cols).clamp(1, win_h.max(1));
+    (0..win_h).step_by(rows).flat_map(move |ty| {
+        (0..win_w)
+            .step_by(cols)
+            .map(move |tx| (c0 + tx, r0 + ty, cols.min(win_w - tx), rows.min(win_h - ty)))
+    })
+}
+
+/// Visit the cells of `[c0..c0+win_w) × [r0..r0+win_h)` whose exact polygon coverage, as
+/// [`for_each_polygon_coverage_tile`] computes it (polygons combined by capped addition),
+/// exceeds [`COV_EPS`], as row runs `visit(row, cols)` (absolute indices, a cell possibly more
+/// than once).
+///
+/// Capped addition never lowers a cell, so a polygon whose own coverage exceeds `COV_EPS` marks
+/// the cell whatever the others add. Fainter values matter only where several polygons add up:
+/// those are kept and summed per cell in polygon order, as the coverage plane would sum them.
+pub(crate) fn for_each_covered_run(
+    polygons_px: &[impl RasterPolygon],
+    window: (usize, usize, usize, usize),
+    mut visit: impl FnMut(usize, Range<usize>),
+) {
+    let with_area = || polygons_px.iter().filter(|p| polygon_has_area(p.as_ref()));
+    let several = with_area().nth(1).is_some();
+    let mut faint: Vec<(usize, Range<usize>, f64, usize)> = Vec::new();
+    for (tc0, tr0, tw, th) in coverage_tiles(window, MAX_COVERAGE_WINDOW_CELLS) {
+        for (index, poly) in with_area().enumerate() {
+            polygon_coverage_runs(poly, (tc0, tr0, tw, th), |row, cols, v| {
+                if v > COV_EPS {
+                    visit(tr0 + row, tc0 + cols.start..tc0 + cols.end);
+                } else if several {
+                    faint.push((row, cols, v, index));
+                }
+            });
+        }
+        // Group the faint values by row, each row's in polygon order.
+        faint.sort_by_key(|f| f.0);
+        let mut sums = Vec::new();
+        for group in faint.chunk_by(|a, b| a.0 == b.0) {
+            // One polygon's faint values never overlap. Every cell's sum is at most the row
+            // total, plus rounding far below 2x, so a row total of at most COV_EPS / 2 marks
+            // nothing.
+            if group.iter().all(|f| f.3 == group[0].3)
+                || group.iter().map(|f| f.2).sum::<f64>() <= COV_EPS / 2.0
+            {
+                continue;
+            }
+            let lo = group.iter().map(|f| f.1.start).min().unwrap_or(0);
+            let hi = group.iter().map(|f| f.1.end).max().unwrap_or(0);
+            sums.clear();
+            sums.resize(hi - lo, 0.0_f64);
+            for (_, cols, v, _) in group {
+                for sum in &mut sums[cols.start - lo..cols.end - lo] {
+                    *sum += v;
+                }
+            }
+            let mut col = 0;
+            while col < sums.len() {
+                let start = col;
+                while col < sums.len() && sums[col] > COV_EPS {
+                    col += 1;
+                }
+                if col > start {
+                    visit(tr0 + group[0].0, tc0 + lo + start..tc0 + lo + col);
+                }
+                col += 1;
+            }
+        }
+        faint.clear();
+    }
 }
 
 /// Rasterize pixel-space polylines and points into an existing `cov` buffer over
@@ -2592,7 +2915,6 @@ impl ProjectedMask {
             values,
             area,
             run_delta,
-            t_breaks,
             active_edges,
             ..
         } = scratch;
@@ -2605,7 +2927,6 @@ impl ProjectedMask {
             values,
             area,
             run_delta,
-            t_breaks,
             active_edges,
         );
         if !initialized {
@@ -2716,7 +3037,6 @@ impl ProjectedMask {
             values,
             area,
             run_delta,
-            t_breaks,
             active_edges,
             covered_areas,
             row_areas,
@@ -2732,7 +3052,6 @@ impl ProjectedMask {
             values,
             area,
             run_delta,
-            t_breaks,
             active_edges,
         );
         if !initialized {
@@ -3129,9 +3448,11 @@ pub struct Coverage {
 impl Coverage {
     /// Default cap on the number of cells in one coverage window (`8192 × 8192`).
     ///
-    /// Polygon coverage needs three `f64` planes per window (the output plus two scratch planes),
-    /// so this bounds the transient allocation at roughly 1.5 GiB. Larger areas should be
-    /// processed as stitched subwindows, which produce bit-identical results.
+    /// The coverage is one `f64` plane, 512 MiB at the cap. [`ProjectedMask::coverage_in`],
+    /// [`ProjectedMask::coverage_into`] and [`ProjectedMask::coverage_and_area_into`] need two
+    /// scratch planes as large, about 1.5 GiB in all.
+    /// Larger areas should be processed as stitched subwindows, which produce bit-identical
+    /// results.
     pub const DEFAULT_MAX_CELLS: usize = MAX_COVERAGE_WINDOW_CELLS;
 
     /// Wrap externally computed coverage (e.g. from a GPU). Fails unless `window` has valid
@@ -3369,7 +3690,6 @@ pub struct CoverageScratch {
     values: Vec<f64>,
     area: Vec<f64>,
     run_delta: Vec<f64>,
-    t_breaks: Vec<f64>,
     active_edges: Vec<u32>,
     covered_areas: Vec<f64>,
     row_areas: Vec<f64>,
@@ -3385,7 +3705,6 @@ impl CoverageScratch {
             values: Vec::new(),
             area: Vec::new(),
             run_delta: Vec::new(),
-            t_breaks: Vec::new(),
             active_edges: Vec::new(),
             covered_areas: Vec::new(),
             row_areas: Vec::new(),
@@ -3400,7 +3719,6 @@ impl CoverageScratch {
             values: Vec::with_capacity(cells),
             area: Vec::with_capacity(cells),
             run_delta: Vec::with_capacity(cells.saturating_add(cells / 16).max(cells)),
-            t_breaks: Vec::with_capacity(64),
             active_edges: Vec::with_capacity(256),
             covered_areas: Vec::new(),
             row_areas: Vec::new(),
@@ -3418,7 +3736,6 @@ impl CoverageScratch {
             values: Vec::with_capacity(cells),
             area: Vec::with_capacity(cells),
             run_delta: Vec::with_capacity(delta_cells),
-            t_breaks: Vec::with_capacity(64),
             active_edges: Vec::with_capacity(256),
             covered_areas: Vec::new(),
             row_areas: Vec::new(),
@@ -3439,7 +3756,6 @@ impl CoverageScratch {
         self.values.clear();
         self.area.clear();
         self.run_delta.clear();
-        self.t_breaks.clear();
         self.active_edges.clear();
         self.covered_areas.clear();
         self.row_areas.clear();
@@ -3453,7 +3769,6 @@ impl CoverageScratch {
         self.values.shrink_to(min_cells);
         self.area.shrink_to(min_cells);
         self.run_delta.shrink_to(min_cells);
-        self.t_breaks.shrink_to(min_cells.min(64));
         self.active_edges.shrink_to(min_cells.min(256));
         self.covered_areas.shrink_to(min_cells);
         self.row_areas.shrink_to(min_cells.min(256));
@@ -3465,7 +3780,6 @@ impl CoverageScratch {
         self.values.shrink_to_fit();
         self.area.shrink_to_fit();
         self.run_delta.shrink_to_fit();
-        self.t_breaks.shrink_to_fit();
         self.active_edges.shrink_to_fit();
         self.covered_areas.shrink_to_fit();
         self.row_areas.shrink_to_fit();
@@ -3828,20 +4142,33 @@ where
     /// tolerance of the chord (probing both halves to catch inflections). Vertices that fail to
     /// transform are dropped. A closed path repeats its first vertex at the end.
     pub(crate) fn densify_target(&self, path: &[[f64; 2]], closed: bool) -> Vec<Pt> {
-        let verts: Vec<(Pt, Pt)> = path
-            .iter()
-            .filter_map(|&[x, y]| self.map_to_target(x, y).map(|t| ([x, y], t)))
-            .collect();
-        let Some(ref f) = self.to_grid else {
-            return verts.into_iter().map(|(_, t)| t).collect();
+        let Some(f) = &self.to_grid else {
+            // Without a transform, finite vertices map to themselves.
+            if path
+                .iter()
+                .fold(true, |ok, &[x, y]| ok & x.is_finite() & y.is_finite())
+            {
+                return path.to_vec();
+            }
+            return path
+                .iter()
+                .filter_map(|&[x, y]| self.map_to_target(x, y))
+                .collect();
         };
-        let Some(&(first_src, first_t)) = verts.first() else {
+        // Each vertex as (source, grid, pixel) coordinates; edges share their end vertices.
+        let verts: Vec<(Pt, Pt, Pt)> = path
+            .iter()
+            .filter_map(|&[x, y]| {
+                let t = self.map_to_target(x, y)?;
+                Some(([x, y], t, self.target_to_pixel(t[0], t[1])))
+            })
+            .collect();
+        let Some(&first) = verts.first() else {
             return Vec::new();
         };
-        let mut out = vec![first_t];
-        let closing = (closed && verts.last().map(|v| v.0) != Some(first_src))
-            .then_some((first_src, first_t));
-        let mut prev = (first_src, first_t);
+        let mut out = vec![first.1];
+        let closing = (closed && verts.last().map(|v| v.0) != Some(first.0)).then_some(first);
+        let mut prev = first;
         for &cur in verts[1..].iter().chain(closing.iter()) {
             self.subdivide(prev, cur, 0, f, &mut out);
             prev = cur;
@@ -3851,32 +4178,19 @@ where
 
     fn subdivide(
         &self,
-        (a, ta): (Pt, Pt),
-        (b, tb): (Pt, Pt),
+        (a, ta, pa): (Pt, Pt, Pt),
+        (b, tb, pb): (Pt, Pt, Pt),
         depth: u32,
         f: &F,
         out: &mut Vec<Pt>,
     ) {
         let m = [a[0].midpoint(b[0]), a[1].midpoint(b[1])];
-        if let Some((tmx, tmy)) = f(m[0], m[1]).filter(|t| t.0.is_finite() && t.1.is_finite()) {
-            let tm = [tmx, tmy];
-            let pa = self.target_to_pixel(ta[0], ta[1]);
-            let pb = self.target_to_pixel(tb[0], tb[1]);
-            let pm = self.target_to_pixel(tm[0], tm[1]);
-            let (dx, dy) = (pb[0] - pa[0], pb[1] - pa[1]);
-            let length = dx.hypot(dy);
-            let (x, y) = (pm[0] - pa[0], pm[1] - pa[1]);
-            let error = if length > 0.0 {
-                let (ux, uy) = (dx / length, dy / length);
-                let along = (x * ux + y * uy).clamp(0.0, length);
-                (x - along * ux).hypot(y - along * uy)
-            } else {
-                x.hypot(y)
-            };
-            let tolerance = (length * 1e-6).clamp(1e-6, 0.01);
-            if depth < 16 && error.is_finite() && (depth == 0 || error > tolerance) {
-                self.subdivide((a, ta), (m, tm), depth + 1, f, out);
-                self.subdivide((m, tm), (b, tb), depth + 1, f, out);
+        let mapped = f(m[0], m[1]).filter(|t| t.0.is_finite() && t.1.is_finite());
+        if let Some((tmx, tmy)) = mapped.filter(|_| depth < 16) {
+            let (tm, pm) = ([tmx, tmy], self.target_to_pixel(tmx, tmy));
+            if bends(pa, pb, pm, depth == 0) {
+                self.subdivide((a, ta, pa), (m, tm, pm), depth + 1, f, out);
+                self.subdivide((m, tm, pm), (b, tb, pb), depth + 1, f, out);
                 return;
             }
         }
@@ -3936,6 +4250,67 @@ where
     }
 }
 
+/// Whether [`GridProjector::subdivide`] splits an edge with pixel chord `pa -> pb` whose source
+/// midpoint lands on `pm`: on the `first` level whenever the midpoint's deviation from the chord
+/// is finite, and below it while the deviation exceeds a tolerance relative to the chord length.
+fn bends(pa: Pt, pb: Pt, pm: Pt, first: bool) -> bool {
+    let (dx, dy) = (pb[0] - pa[0], pb[1] - pa[1]);
+    let (x, y) = (pm[0] - pa[0], pm[1] - pa[1]);
+    // With moderate offsets every quantity below stays finite, so the first level always splits.
+    // Below it, compare the squared deviation (to the chord, or to its nearer end beyond it) with
+    // the squared tolerance, without the square roots and divisions. For chords shorter than
+    // 1e5 pixels both deviations agree to within 1e-7 of the tolerance, so a margin of 1e-6
+    // decides the same way; nearer ties take the exact path.
+    if [dx, dy, x, y].iter().all(|v| v.abs() < 1e100) {
+        if first {
+            return true;
+        }
+        let chord = dx * dx + dy * dy;
+        if chord > 1e-100 && chord < 1e10 {
+            let along = dx * x + dy * y;
+            let squared = if along <= 0.0 {
+                x * x + y * y
+            } else if along >= chord {
+                (x - dx) * (x - dx) + (y - dy) * (y - dy)
+            } else {
+                let cross = dx * y - dy * x;
+                cross * cross / chord
+            };
+            let limit = (chord * 1e-12).clamp(1e-12, 1e-4);
+            if squared > limit * (1.0 + 1e-6) {
+                return true;
+            }
+            if squared < limit * (1.0 - 1e-6) {
+                return false;
+            }
+        }
+    }
+    let length = dx.hypot(dy);
+    let (ex, ey) = if length > 0.0 {
+        let (ux, uy) = (dx / length, dy / length);
+        let along = (x * ux + y * uy).clamp(0.0, length);
+        (x - along * ux, y - along * uy)
+    } else {
+        (x, y)
+    };
+    let tolerance = (length * 1e-6).clamp(1e-6, 0.01);
+    // The deviation is `ex.hypot(ey)`. A finite square decides unless it lies within 1e-9 of the
+    // squared tolerance, a margin millions of ulps wider than the error of hypot or of the
+    // square, so the hypot call is only needed on such near ties.
+    let squared = ex * ex + ey * ey;
+    let limit = tolerance * tolerance;
+    if !squared.is_finite() {
+        let error = ex.hypot(ey);
+        error.is_finite() && (first || error > tolerance)
+    } else if first || squared > limit * (1.0 + 1e-9) {
+        true
+    } else if squared < limit * (1.0 - 1e-9) {
+        false
+    } else {
+        ex.hypot(ey) > tolerance
+    }
+}
+
 /// Preserve nonzero spans that would snap entirely onto a single grid line.
 /// A constant coordinate can still snap without changing the path's extent.
 fn collapsed_axes(path: &[Pt], snap: impl Fn(f64) -> f64) -> [bool; 2] {
@@ -3984,13 +4359,31 @@ pub(crate) enum TouchedPolicy {
     Burn,
 }
 
+/// Receives the `(col, row)` cells an all-touched pass marks, singly or as runs along a row.
+pub(crate) trait TouchSink {
+    fn cell(&mut self, col: usize, row: usize);
+
+    fn run(&mut self, row: usize, cols: Range<usize>) {
+        for col in cols {
+            self.cell(col, row);
+        }
+    }
+}
+
+impl<F: FnMut(usize, usize)> TouchSink for F {
+    #[inline]
+    fn cell(&mut self, col: usize, row: usize) {
+        self(col, row)
+    }
+}
+
 pub(crate) struct TouchedRasterizer<F> {
     window: RasterWindow,
     policy: TouchedPolicy,
     emit: F,
 }
 
-impl<F: FnMut(usize, usize)> TouchedRasterizer<F> {
+impl<F: TouchSink> TouchedRasterizer<F> {
     #[inline]
     pub(crate) fn new(window: RasterWindow, policy: TouchedPolicy, emit: F) -> Self {
         Self {
@@ -4015,20 +4408,9 @@ impl<F: FnMut(usize, usize)> TouchedRasterizer<F> {
         // Tiling keeps each coverage plane under the cap; tiles stitch to the whole-window result.
         // Ignore sub-`COV_EPS` floating-point residue along aligned boundaries.
         let normalized = crate::even_odd::polygons(polys_px);
-        let _ = for_each_polygon_coverage_tile(
-            &normalized,
-            (c0, r0, win_w, win_h),
-            MAX_COVERAGE_WINDOW_CELLS,
-            |tc0, tr0, tw, _th, cov| {
-                for (lr, cov_row) in cov.chunks_exact(tw).enumerate() {
-                    for (lc, &c) in cov_row.iter().enumerate() {
-                        if c > COV_EPS {
-                            emit(tc0 + lc, tr0 + lr);
-                        }
-                    }
-                }
-            },
-        );
+        for_each_covered_run(&normalized, (c0, r0, win_w, win_h), |row, cols| {
+            emit.run(row, cols)
+        });
         if matches!(self.policy, TouchedPolicy::Burn) {
             // Keep slivers below COV_EPS and spikes that enter a cell. PositiveLength
             // excludes corner-only contacts, but still assigns grid-aligned spans to
@@ -4081,7 +4463,7 @@ impl<F: FnMut(usize, usize)> TouchedRasterizer<F> {
                                     && row >= r0 as f64
                                     && row < (r0 + win_h) as f64
                                 {
-                                    emit(col, row as usize);
+                                    emit.cell(col, row as usize);
                                 }
                             }
                         }
@@ -4091,7 +4473,7 @@ impl<F: FnMut(usize, usize)> TouchedRasterizer<F> {
                         from,
                         to,
                         SegmentBoundary::PositiveLength,
-                        |col, row, _, _| emit(col, row),
+                        |col, row, _, _| emit.cell(col, row),
                     );
                 }
             }
@@ -4105,7 +4487,7 @@ impl<F: FnMut(usize, usize)> TouchedRasterizer<F> {
             from,
             to,
             SegmentBoundary::FloorEndpoints,
-            |col, row, _, _| (self.emit)(col, row),
+            |col, row, _, _| self.emit.cell(col, row),
         );
     }
 
@@ -4132,7 +4514,7 @@ impl<F: FnMut(usize, usize)> TouchedRasterizer<F> {
                 {
                     let ix = (fx.floor() as isize).clamp(0, (w as isize) - 1);
                     let iy = (fy.floor() as isize).clamp(0, (h as isize) - 1);
-                    (self.emit)(ix as usize, iy as usize);
+                    self.emit.cell(ix as usize, iy as usize);
                     true
                 } else {
                     false
@@ -4142,7 +4524,7 @@ impl<F: FnMut(usize, usize)> TouchedRasterizer<F> {
                 let col = fx.floor() as isize;
                 let row = fy.floor() as isize;
                 if col >= 0 && col < w as isize && row >= 0 && row < h as isize {
-                    (self.emit)(col as usize, row as usize);
+                    self.emit.cell(col as usize, row as usize);
                     true
                 } else {
                     false
@@ -4190,6 +4572,23 @@ impl PixelBoundsAcc {
     #[inline]
     pub(crate) fn include_pt(&mut self, c: f64, r: f64) {
         self.include_padded(c, r, 0.0);
+    }
+
+    /// [`Self::include_pt`] for every point of `pts`. Tracking the negated maxima makes all four
+    /// bounds one vector minimum. (Which of two equal zeros is kept cannot change the window.)
+    #[inline]
+    pub(crate) fn include_pts(&mut self, pts: &[Pt]) {
+        let mut acc = [self.min_c, self.min_r, -self.max_c, -self.max_r];
+        for &[c, r] in pts {
+            if c.is_finite() & r.is_finite() {
+                let v = [c, r, -c, -r];
+                for k in 0..4 {
+                    acc[k] = if v[k] < acc[k] { v[k] } else { acc[k] };
+                }
+            }
+        }
+        [self.min_c, self.min_r] = [acc[0], acc[1]];
+        [self.max_c, self.max_r] = [-acc[2], -acc[3]];
     }
 
     #[inline]
@@ -4275,49 +4674,82 @@ pub struct BitMask {
     pub covered: usize,
 }
 
-fn pack_bool_mask_to_u32(bools: &[bool]) -> BitMask {
-    let n = bools.len();
-    let n_words = n.div_ceil(32);
-    let mut words = vec![0u32; n_words];
-    let pack_chunk = |word_start: usize, dst: &mut [u32]| -> usize {
-        let mut covered = 0usize;
-        for (i, w_out) in dst.iter_mut().enumerate() {
-            let base = (word_start + i) * 32;
-            let end = (base + 32).min(n);
-            let mut acc = 0u32;
-            for (bit, &b) in bools[base..end].iter().enumerate() {
-                if b {
-                    acc |= 1u32 << bit;
-                }
-            }
-            *w_out = acc;
-            covered += acc.count_ones() as usize;
+/// A row-major all-touched mask of `bool` cells.
+struct BoolCells {
+    cells: Vec<bool>,
+    width: usize,
+}
+
+impl BoolCells {
+    fn new(width: usize, height: usize) -> Self {
+        Self {
+            cells: vec![false; width * height],
+            width,
         }
-        covered
-    };
-    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-    let covered = if n_words >= 4096 {
-        let threads = std::thread::available_parallelism()
-            .map(|p| p.get().clamp(2, 8))
-            .unwrap_or(4);
-        let words_per = n_words.div_ceil(threads);
-        std::thread::scope(|s| {
-            let handles: Vec<_> = words
-                .chunks_mut(words_per)
-                .enumerate()
-                .map(|(ci, chunk)| {
-                    let w0 = ci * words_per;
-                    s.spawn(move || pack_chunk(w0, chunk))
-                })
-                .collect();
-            handles.into_iter().map(|h| h.join().unwrap_or(0)).sum()
-        })
-    } else {
-        pack_chunk(0, &mut words)
-    };
-    #[cfg(not(all(feature = "parallel", not(target_arch = "wasm32"))))]
-    let covered = pack_chunk(0, &mut words);
-    BitMask { words, covered }
+    }
+}
+
+impl TouchSink for BoolCells {
+    #[inline]
+    fn cell(&mut self, col: usize, row: usize) {
+        self.cells[row * self.width + col] = true;
+    }
+
+    fn run(&mut self, row: usize, cols: Range<usize>) {
+        let start = row * self.width;
+        self.cells[start + cols.start..start + cols.end].fill(true);
+    }
+}
+
+/// A row-major all-touched mask packed like [`BitMask::words`].
+struct BitCells {
+    words: Vec<u32>,
+    width: usize,
+}
+
+impl BitCells {
+    fn new(width: usize, height: usize) -> Self {
+        Self {
+            words: vec![0; (width * height).div_ceil(32)],
+            width,
+        }
+    }
+
+    fn into_bit_mask(self) -> BitMask {
+        let covered = self.words.iter().map(|w| w.count_ones() as usize).sum();
+        BitMask {
+            words: self.words,
+            covered,
+        }
+    }
+}
+
+impl TouchSink for BitCells {
+    #[inline]
+    fn cell(&mut self, col: usize, row: usize) {
+        let i = row * self.width + col;
+        self.words[i / 32] |= 1 << (i % 32);
+    }
+
+    fn run(&mut self, row: usize, cols: Range<usize>) {
+        if cols.is_empty() {
+            return;
+        }
+        let (start, last) = (
+            row * self.width + cols.start,
+            row * self.width + cols.end - 1,
+        );
+        let (first_word, last_word) = (start / 32, last / 32);
+        let head = u32::MAX << (start % 32);
+        let tail = u32::MAX >> (31 - last % 32);
+        if first_word == last_word {
+            self.words[first_word] |= head & tail;
+        } else {
+            self.words[first_word] |= head;
+            self.words[first_word + 1..last_word].fill(u32::MAX);
+            self.words[last_word] |= tail;
+        }
+    }
 }
 
 impl PolygonMask {
@@ -4369,10 +4801,8 @@ impl PolygonMask {
                 .iter()
                 .map(|&shift| (shift, project_poly(shift)))
                 .collect();
-            for (_, copy) in &copies {
-                for &[c, r] in copy.iter().flatten() {
-                    bounds.include_pt(c, r);
-                }
+            for ring in copies.iter().flat_map(|(_, copy)| copy) {
+                bounds.include_pts(ring);
             }
             planar.add(&copies, project_poly);
             for (i, (_, copy)) in copies.into_iter().enumerate() {
@@ -4454,7 +4884,8 @@ impl PolygonMask {
     /// Mask coordinates are taken to already be in the grid's coordinate system. Fails with
     /// [`Error::WindowTooLarge`] when the grid has more than `2^32` pixels.
     pub fn rasterize_all_touched(&self, grid: &Grid) -> Result<Vec<bool>> {
-        self.touched_impl(grid, GridProjector::identity(grid))
+        let mask = self.touched_impl(grid, GridProjector::identity(grid), BoolCells::new)?;
+        Ok(mask.cells)
     }
 
     /// [`Self::rasterize_all_touched`] with a mask-to-grid coordinate transform; edges are
@@ -4464,10 +4895,17 @@ impl PolygonMask {
         grid: &Grid,
         to_grid: impl Fn(f64, f64) -> Option<(f64, f64)>,
     ) -> Result<Vec<bool>> {
-        self.touched_impl(grid, GridProjector::with_transform(grid, to_grid))
+        let proj = GridProjector::with_transform(grid, to_grid);
+        Ok(self.touched_impl(grid, proj, BoolCells::new)?.cells)
     }
 
-    fn touched_impl<F>(&self, grid: &Grid, proj: GridProjector<F>) -> Result<Vec<bool>>
+    /// Mark the touched cells of a `w × h` grid in the mask `new_mask(w, h)` allocates.
+    fn touched_impl<F, M: TouchSink>(
+        &self,
+        grid: &Grid,
+        proj: GridProjector<F>,
+        new_mask: impl FnOnce(usize, usize) -> M,
+    ) -> Result<M>
     where
         F: Fn(f64, f64) -> Option<(f64, f64)>,
     {
@@ -4481,11 +4919,11 @@ impl PolygonMask {
         if n > MAX_TOUCHED_MASK_CELLS {
             return Err(too_large());
         }
-        let mut mask = vec![false; n];
-        let mut rast =
-            TouchedRasterizer::new(RasterWindow::full(w, h), TouchedPolicy::Mask, |col, row| {
-                mask[row * w + col] = true
-            });
+        let mut rast = TouchedRasterizer::new(
+            RasterWindow::full(w, h),
+            TouchedPolicy::Mask,
+            new_mask(w, h),
+        );
 
         if !self.polygons().is_empty() {
             let mut polys_px: Vec<Polygon> = Vec::with_capacity(self.polygons().len());
@@ -4532,14 +4970,14 @@ impl PolygonMask {
             }
         }
 
-        Ok(mask)
+        Ok(rast.emit)
     }
 
     /// [`Self::rasterize_all_touched`] packed into a 1-bit-per-pixel `Vec<u32>` (bit `i % 32` of
     /// word `i / 32` is row-major pixel `i`), with the number of touched pixels.
     pub fn rasterize_all_touched_bits(&self, grid: &Grid) -> Result<BitMask> {
-        let bools = self.rasterize_all_touched(grid)?;
-        Ok(pack_bool_mask_to_u32(&bools))
+        let mask = self.touched_impl(grid, GridProjector::identity(grid), BitCells::new)?;
+        Ok(mask.into_bit_mask())
     }
 
     /// [`Self::rasterize_all_touched_with`] packed into a 1-bit-per-pixel `Vec<u32>` (bit `i % 32`
@@ -4549,8 +4987,10 @@ impl PolygonMask {
         grid: &Grid,
         to_grid: impl Fn(f64, f64) -> Option<(f64, f64)>,
     ) -> Result<BitMask> {
-        let bools = self.rasterize_all_touched_with(grid, to_grid)?;
-        Ok(pack_bool_mask_to_u32(&bools))
+        let proj = GridProjector::with_transform(grid, to_grid);
+        Ok(self
+            .touched_impl(grid, proj, BitCells::new)?
+            .into_bit_mask())
     }
 }
 

@@ -834,7 +834,7 @@ fn geodesic_line_lengths_reject_hostile_window() {
 
 #[test]
 fn empty_geometry_skips_scratch_planes() {
-    ZONAL_SCRATCH.with(|c| *c.borrow_mut() = ZonalScratch::new());
+    ZONAL_SCRATCH.with(|c| *c.borrow_mut() = ZonalScratch::default());
     let cov = try_rasterize_exact_coverage::<Polygon>(&[], &[], &[], 0, 0, 300, 300).unwrap();
     assert_eq!(cov.len(), 300 * 300);
     assert!(cov.iter().all(|&v| v == 0.0));
@@ -872,51 +872,191 @@ fn tiled_coverage_matches_whole_window() {
     assert_eq!(whole, stitched);
 }
 
-// ---- Issue #1 regressions: no small-coverage cutoff; serial == threaded ----
+// ---- Issue #1 regressions: no small-coverage cutoff; small window == large window ----
 
 #[test]
-fn tiny_polygon_keeps_exact_coverage_in_serial_and_threaded_paths() {
+fn tiny_polygon_keeps_exact_coverage_in_small_and_large_windows() {
     let side = 2.0_f64.powi(-20);
     let expected = side * side; // 2^-40 ≈ 9.09e-13
     let poly = vec![sq(2.25, 3.5, 2.25 + side, 3.5 + side)];
 
-    // Serial: small window.
-    let serial = polys_only(&poly, (0, 0, 8, 8));
-    // Threaded: window large enough to take the multi-threaded scanline path.
+    let small = polys_only(&poly, (0, 0, 8, 8));
     let (w, h) = (256, 256);
-    assert!(w * h >= THREADED_SCAN_MIN_CELLS && h >= THREADED_SCAN_MIN_ROWS);
-    let threaded = polys_only(&poly, (0, 0, w, h));
+    let large = polys_only(&poly, (0, 0, w, h));
 
-    let s = serial[3 * 8 + 2];
-    let t = threaded[3 * w + 2];
-    assert!((s - expected).abs() <= expected * 1e-9, "serial {s:e}");
-    assert!((t - expected).abs() <= expected * 1e-9, "threaded {t:e}");
+    let s = small[3 * 8 + 2];
+    let t = large[3 * w + 2];
+    assert!((s - expected).abs() <= expected * 1e-9, "small {s:e}");
+    assert!((t - expected).abs() <= expected * 1e-9, "large {t:e}");
     assert_eq!(s.to_bits(), t.to_bits());
-    assert!((serial.iter().sum::<f64>() - expected).abs() <= expected * 1e-9);
-    assert!((threaded.iter().sum::<f64>() - expected).abs() <= expected * 1e-9);
+    assert!((small.iter().sum::<f64>() - expected).abs() <= expected * 1e-9);
+    assert!((large.iter().sum::<f64>() - expected).abs() <= expected * 1e-9);
 }
 
 #[test]
-fn serial_and_threaded_scans_agree_on_a_large_window() {
-    let poly = vec![vec![
-        [3.3, 2.1],
-        [250.7, 17.9],
-        [201.2, 240.4],
-        [12.6, 199.5],
-        [3.3, 2.1],
-    ]];
-    let polys = vec![poly];
-    let (w, h) = (256, 256);
-    let threaded = polys_only(&polys, (0, 0, w, h));
-    // Rows rasterized one at a time never take the threaded path.
-    for row in [0usize, 1, 17, 100, 199, 240, 255] {
-        let serial_row = polys_only(&polys, (0, row, w, 1));
-        assert_eq!(
-            &threaded[row * w..(row + 1) * w],
-            &serial_row[..],
-            "row {row}"
-        );
+fn small_windows_match_the_whole_window() {
+    let quad = vec![
+        vec![
+            [3.3, 2.1],
+            [250.7, 17.9],
+            [201.2, 240.4],
+            [12.6, 199.5],
+            [3.3, 2.1],
+        ],
+        vec![[60.5, 50.2], [170.1, 70.9], [80.7, 180.3], [60.5, 50.2]],
+    ];
+    // Slanted teeth across every row: the whole window takes several bands of plane rows, the
+    // small windows one.
+    let mut comb: Ring = (0..=40)
+        .map(|i| [300.37 + 30.0 * i as f64, [-1.5, 257.5][i % 2]])
+        .collect();
+    comb.extend([[1510.0, -3.0], [290.0, -3.0]]);
+    let polys = vec![quad, vec![comb]];
+    let (w, h) = (2047, 256);
+    // Small windows first, in shapes that make the reused planes grow in turn.
+    let mut windows: Vec<_> = [0usize, 1, 17, 100, 199, 240, 255]
+        .iter()
+        .flat_map(|&row| [5, 60, w].map(|cols| (row, cols, 1)))
+        .collect();
+    windows.extend([(0, 3, 40), (30, 70, 200), (17, 400, 40), (100, 640, 56)]);
+    let parts: Vec<_> = windows
+        .iter()
+        .map(|&(row, cols, rows)| polys_only(&polys, (0, row, cols, rows)))
+        .collect();
+    let whole = polys_only(&polys, (0, 0, w, h));
+    for (&(row, cols, rows), part) in windows.iter().zip(&parts) {
+        for r in 0..rows {
+            let got = &part[r * cols..][..cols];
+            assert_eq!(&whole[(row + r) * w..][..cols], got, "row {}", row + r);
+        }
     }
+}
+
+/// However often rings cross the bands, each lists a bounded number of runs, which visit every
+/// edge that reaches the band, in order, and none of a ring that is left out.
+#[test]
+fn band_runs_are_bounded_and_hold_every_edge() {
+    let (n, base, height, bands) = (100_000, 7.0, 10, 4);
+    // Every `period`-th vertex lies in the last band and the others in the first.
+    for period in [2, 3, 14, 15, 16] {
+        let ring = |from: usize, len: usize| -> Ring {
+            (from..from + len)
+                .map(|i| [i as f64, if i % period == 0 { 45.5 } else { 8.5 }])
+                .collect()
+        };
+        // The ring left out is short enough for a run to bridge it.
+        let polygon = DirectedRings {
+            rings: &[ring(0, n / 2), ring(n / 2, 10), ring(n / 2 + 10, n / 2)],
+            backwards: vec![Some(false), None, Some(false)],
+        };
+        for (band, runs) in polygon.band_runs(base, height, bands).iter().enumerate() {
+            assert!(runs.len() <= MAX_BAND_RUNS, "{period}: {}", runs.len());
+            assert!(runs.windows(2).all(|r| r[0].end < r[1].start));
+            let low = base + (band * height) as f64;
+            let reaches = |a: [f64; 2], b: [f64; 2]| {
+                a[1].max(b[1]) > low && a[1].min(b[1]) < low + height as f64
+            };
+            let mut visited = Vec::new();
+            for run in runs {
+                polygon.visit_edges(run, |a, b| visited.extend(reaches(a, b).then_some((a, b))));
+            }
+            let expected: Vec<_> = [&polygon.rings[0], &polygon.rings[2]]
+                .into_iter()
+                .flat_map(|ring| ring.iter().zip(ring.iter().cycle().skip(1)))
+                .map(|(&a, &b)| (a, b))
+                .filter(|&(a, b)| reaches(a, b))
+                .collect();
+            assert!(visited == expected, "period {period}, band {band}");
+        }
+    }
+}
+
+/// Rows wider than a band of planes, filled in two parts, match narrower windows (which sum
+/// each row from the same left edge) across the seam.
+#[test]
+fn wide_rows_match_narrower_windows() {
+    let w = BAND_CELLS + 1000;
+    // Teeth through the rows around the seam, and long edges across all of them.
+    let mut ring: Ring = (0..400)
+        .map(|i| [w as f64 / 2.0 - 1000.3 + 5.0 * i as f64, [-0.5, 2.5][i % 2]])
+        .collect();
+    ring.extend([[w as f64 + 7.0, 3.0], [-9.0, 0.25], [-9.0, -2.0]]);
+    let polys = vec![vec![ring]];
+    let whole = polys_only(&polys, (0, 0, w, 2));
+    for (row, cols, rows) in [(0, BAND_CELLS - 1, 2), (1, w / 2 + 3, 1)] {
+        let part = polys_only(&polys, (0, row, cols, rows));
+        for r in 0..rows {
+            let got = &part[r * cols..][..cols];
+            assert_eq!(&whole[(row + r) * w..][..cols], got, "row {}", row + r);
+        }
+    }
+}
+
+/// An edge visited in a band of rows makes the pieces it makes there in the whole window, even
+/// where its x at the band's row line rounds past a column whose crossing lies just inside the
+/// band (such edges are searched for near the crossings of row and column lines).
+#[test]
+fn edge_pieces_in_a_band_are_the_whole_windows() {
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut next = |n: i64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n as u64) as i64
+    };
+    let window = EdgeGridWindow {
+        c0: 3,
+        r0: 5,
+        win_w: 60,
+        win_h: 50,
+    };
+    let pieces = |a, b, rows: Range<usize>| {
+        let mut out = vec![];
+        edge_pieces(a, b, window, rows, |row, slot, area: f64, delta: f64| {
+            out.push((row, slot, area.to_bits(), delta.to_bits()))
+        });
+        out
+    };
+    let nudge = |v: f64, k: i64| f64::from_bits(v.to_bits().wrapping_add_signed(k));
+    let mut slivers = 0;
+    for _ in 0..20_000 {
+        // Through a column line `cx` near a row line `b`, its ends moved by a few ulps.
+        let (b, cx) = (10 + next(40), 5 + next(56));
+        let (p, q) = (next(19) - 9, 1 + next(9));
+        let (t0, t1) = (1 + next(20), 1 + next(20));
+        let mut ends = [
+            [(cx - p * t0) as f64, (b - q * t0) as f64],
+            [(cx + p * t1) as f64, (b + q * t1) as f64],
+        ];
+        for v in ends.as_flattened_mut() {
+            *v = nudge(*v, next(7) - 3);
+        }
+        if next(2) == 0 {
+            ends.reverse();
+        }
+        let [a, e] = ends;
+        let whole = pieces(a, e, 0..50);
+        let line = (b - 5) as usize;
+        for rows in [line..50, line.saturating_sub(7)..line, line - 1..line + 1] {
+            let expected: Vec<_> = whole
+                .iter()
+                .filter(|p| rows.contains(&p.0))
+                .copied()
+                .collect();
+            assert_eq!(pieces(a, e, rows), expected, "{a:?} {e:?}");
+        }
+        // Count the edges with a sliver piece (a column crossing within ulps of `b`) next to
+        // the row line.
+        let sliver = |p: &&(usize, usize, u64, u64)| f64::from_bits(p.3).abs() < 1e-9;
+        if whole
+            .iter()
+            .filter(|p| p.0 + 1 == line || p.0 == line)
+            .any(|p| sliver(&p))
+        {
+            slivers += 1;
+        }
+    }
+    assert!(slivers > 500, "{slivers}");
 }
 
 // ---- Issue #1 regressions: overlapping polygons use capped addition ----
@@ -1752,7 +1892,6 @@ fn pinched_staircases_share_one_scan() {
             &mut indexed,
             &mut scratch.area,
             &mut scratch.run_delta,
-            &mut scratch.t_breaks,
             &mut scratch.active_edges,
         ));
         assert_eq!(indexed, cov.as_slice());
@@ -1767,4 +1906,107 @@ fn pinched_staircases_share_one_scan() {
             right.reverse();
         }
     }
+}
+
+#[test]
+fn bends_matches_direct_deviation() {
+    let direct = |pa: Pt, pb: Pt, pm: Pt, first: bool| {
+        let (dx, dy) = (pb[0] - pa[0], pb[1] - pa[1]);
+        let length = dx.hypot(dy);
+        let (x, y) = (pm[0] - pa[0], pm[1] - pa[1]);
+        let error = if length > 0.0 {
+            let (ux, uy) = (dx / length, dy / length);
+            let along = (x * ux + y * uy).clamp(0.0, length);
+            (x - along * ux).hypot(y - along * uy)
+        } else {
+            x.hypot(y)
+        };
+        let tolerance = (length * 1e-6).clamp(1e-6, 0.01);
+        error.is_finite() && (first || error > tolerance)
+    };
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut random = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 11) as f64 / (1u64 << 53) as f64
+    };
+    for i in 0..20_000u64 {
+        let scale = [1e-9, 1e-3, 1.0, 1e2, 1e5, 1e6, 1e12, 1e200][(i % 8) as usize];
+        let origin = [1.0, 1e6][(i / 8 % 2) as usize] * (random() - 0.5);
+        let pa = [origin + random() * scale, origin + random() * scale];
+        let pb = match i % 13 {
+            0 => [pa[0] + (random() - 0.5) * scale, pa[1]],
+            1 => pa,
+            _ => [
+                pa[0] + (random() - 0.5) * scale,
+                pa[1] + (random() - 0.5) * scale,
+            ],
+        };
+        let (dx, dy) = (pb[0] - pa[0], pb[1] - pa[1]);
+        let length = dx.hypot(dy);
+        let tolerance = (length * 1e-6).clamp(1e-6, 0.01);
+        let t = [
+            0.0,
+            1.0,
+            -1e-7,
+            1.0 + 1e-7,
+            -random(),
+            1.0 + random(),
+            random(),
+        ][(i % 7) as usize];
+        let near = [1e-5, 1e-6, 1e-7, 1e-9, 1e-15, 0.0][(i % 6) as usize];
+        let offset =
+            tolerance * (1.0 + (random() - 0.5) * near) * [1.0, 0.5, 2.0][(i % 3) as usize];
+        let (nx, ny) = if length > 0.0 {
+            (-dy / length, dx / length)
+        } else {
+            (1.0, 0.0)
+        };
+        let pm = [pa[0] + dx * t + nx * offset, pa[1] + dy * t + ny * offset];
+        let first = i % 5 == 0;
+        assert_eq!(
+            bends(pa, pb, pm, first),
+            direct(pa, pb, pm, first),
+            "{pa:?} {pb:?} {pm:?}"
+        );
+    }
+}
+
+#[test]
+fn covered_runs_of_several_polygons_match_the_coverage_plane() {
+    // Slivers below COV_EPS that add up across polygons (or stay below), and overlaps.
+    let sliver = |x: f64, y: f64, t: f64| {
+        vec![vec![
+            [x, y],
+            [x + 3.0, y],
+            [x + 3.0, y + t],
+            [x, y + t],
+            [x, y],
+        ]]
+    };
+    let polys: Vec<Polygon> = vec![
+        sliver(41.0, 7.25, 0.6e-12),
+        sliver(41.5, 7.25, 0.6e-12),
+        sliver(41.0, 20.5, 0.4e-12),
+        sliver(41.0, 20.5, 0.4e-12),
+        vec![vec![
+            [1.3, 0.7],
+            [37.9, 4.2],
+            [30.1, 29.8],
+            [6.4, 21.5],
+            [1.3, 0.7],
+        ]],
+        vec![vec![[10.0, 10.0], [25.0, 12.0], [18.0, 26.0], [10.0, 10.0]]],
+    ];
+    let (w, h) = (50, 30);
+    let cov = try_rasterize_exact_coverage(&polys, &[], &[], 0, 0, w, h).unwrap();
+    let expected: Vec<bool> = cov.iter().map(|&v| v > COV_EPS).collect();
+    let mut marked = vec![false; w * h];
+    for_each_covered_run(&polys, (0, 0, w, h), |row, cols| {
+        marked[row * w + cols.start..row * w + cols.end].fill(true);
+    });
+    assert_eq!(marked, expected);
+    // The slivers' cells: marked only where two of them add up past COV_EPS.
+    assert!(marked[7 * w + 42] && !marked[7 * w + 41] && !marked[20 * w + 42]);
 }

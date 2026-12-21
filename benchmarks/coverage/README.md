@@ -28,7 +28,7 @@ cd benchmarks/coverage
 ./fetch_data.sh                                              # Natural Earth, public domain
 uv run --no-project --python 3.12 prepare.py                 # work/cases.bin + work/truth.npz
 
-# exactcover (single thread; add --features par for the parallel build)
+# exactcover (coverage always runs on one thread)
 mkdir -p work/rust && (cd rust && cargo run --release -- ../work/cases.bin ../work/rust) > work/rust/rust_times.json
 
 # exactextract (build libexactextract with -DBUILD_CLI=OFF -DBUILD_TEST=OFF -DBUILD_PYTHON=OFF)

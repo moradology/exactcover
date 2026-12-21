@@ -230,6 +230,10 @@ pub struct Binner<'a> {
     edges: &'a [f64],
     n: usize,
     scale: f64,
+    /// The outer edges, cut to finite values (NaN without bins): one range test then also drops
+    /// NaN and infinities.
+    first: f64,
+    last: f64,
 }
 
 impl<'a> Binner<'a> {
@@ -242,7 +246,35 @@ impl<'a> Binner<'a> {
         } else {
             0.0
         };
-        Self { edges, n, scale }
+        let (first, last) = if n > 0 {
+            (edges[0], edges[n])
+        } else {
+            (f64::NAN, f64::NAN)
+        };
+        Self {
+            edges,
+            n,
+            scale,
+            first: if first == f64::NEG_INFINITY {
+                f64::MIN
+            } else {
+                first
+            },
+            last: if last == f64::INFINITY {
+                f64::MAX
+            } else {
+                last
+            },
+        }
+    }
+
+    /// The bin that `v`, within the edges, would be in if they were even. It never falls as `v`
+    /// rises.
+    #[inline]
+    fn guess(&self, v: f64) -> usize {
+        // The scaled offset is never negative, so the cheaper signed conversion saturates to
+        // the same bin.
+        (((v - self.first) * self.scale) as i64 as usize).min(self.n - 1)
     }
 
     /// The bin of `v` with numpy semantics (last bin closed), or `None` when `v` is non-finite or
@@ -250,51 +282,144 @@ impl<'a> Binner<'a> {
     #[inline]
     pub fn bin_of(&self, v: f64) -> Option<usize> {
         let (e, n) = (self.edges, self.n);
-        if n == 0 || !(v.is_finite() && v >= e[0] && v <= e[n]) {
+        if !(v >= self.first && v <= self.last) {
             return None;
         }
-        let i = (((v - e[0]) * self.scale) as usize).min(n - 1);
+        let i = self.guess(v);
         if e[i] <= v && (i + 1 == n || v < e[i + 1]) {
             Some(i)
         } else {
             bin_of(e, v)
         }
     }
+
+    /// For uneven edges, whose bins the guess misses: how many of the edges between bins have a
+    /// lower guess than each bin (and all of them, last), for [`Self::count_among`]. `None` where
+    /// a plain search is as fast: for even or few edges, and when most edges share one guess.
+    fn edges_below(&self) -> Option<Vec<usize>> {
+        let (e, n) = (self.edges, self.n);
+        let even = |i: usize| self.guess(e[i]).abs_diff(i) < 2;
+        if n < 16 || (1..8).all(|k| even(k * (n / 8))) {
+            return None;
+        }
+        let mut below = vec![0; n + 1];
+        for &e in &e[1..n] {
+            below[self.guess(e) + 1] += 1;
+        }
+        if below.iter().any(|&same| same > n / 4 * 3) {
+            return None;
+        }
+        for i in 0..n {
+            below[i + 1] += below[i];
+        }
+        Some(below)
+    }
+
+    /// Add `values` to the `counts` of their bins, searching only the few edges with the same
+    /// guess: guesses never fall, so edges with a lower one lie below the value and those with a
+    /// higher one above it.
+    ///
+    /// Out of line, as beside the loop for even edges it cost that one an instruction per value.
+    #[inline(never)]
+    fn count_among(&self, below: &[usize], values: &[f32], counts: &mut [u64]) {
+        for v in values.iter().map(|&v| v as f64) {
+            if v >= self.first && v <= self.last {
+                let i = self.guess(v);
+                let (lo, hi) = (below[i], below[i + 1]);
+                let edges = &self.edges[1 + lo..1 + hi];
+                counts[lo + edges.partition_point(|&e| e <= v)] += 1;
+            }
+        }
+    }
 }
 
-/// numpy's histogram counts of `values` in any order (non-finite values skipped), split over a
-/// few threads when there are many.
+/// numpy's histogram counts of `values` in any order (non-finite values skipped), shared with a
+/// few threads when there are many. `edges` must ascend.
 pub fn unsorted_counts(values: &[f32], edges: &[f64]) -> Vec<u64> {
     let n = edges.len().saturating_sub(1);
-    let count = |chunk: &[f32]| {
+    // Fewer than about four values per bin do not repay the table.
+    let below = if values.len() / 4 < n {
+        None
+    } else {
+        Binner::new(edges).edges_below()
+    };
+    let count = |counts: &mut [u64], values: &[f32]| {
+        // Of a length known to hold every bin, which spares a check per value.
+        let counts = &mut counts[..n];
         let binner = Binner::new(edges);
-        let mut counts = vec![0u64; n];
-        for &v in chunk {
+        if let Some(below) = &below {
+            return binner.count_among(below, values, counts);
+        }
+        for &v in values {
             if let Some(b) = binner.bin_of(v as f64) {
                 counts[b] += 1;
             }
         }
-        counts
     };
     #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
     if values.len() >= 1 << 18 {
-        let threads = std::thread::available_parallelism().map_or(4, |p| p.get().clamp(2, 8));
-        let chunk = values.len().div_ceil(threads);
-        return std::thread::scope(|s| {
-            let parts: Vec<_> = values
-                .chunks(chunk)
-                .map(|c| s.spawn(move || count(c)))
-                .collect();
-            let mut total = vec![0u64; n];
-            for p in parts {
-                for (t, c) in total.iter_mut().zip(p.join().unwrap_or_default()) {
-                    *t += c;
-                }
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        // Threads only pay while CPUs sit idle. Another count already running in this process
+        // holds a CPU and would want threads of its own, so then (or when the process may use
+        // just one CPU) this call counts alone.
+        static RUNNING: AtomicUsize = AtomicUsize::new(0);
+        struct Running;
+        impl Drop for Running {
+            fn drop(&mut self) {
+                RUNNING.fetch_sub(1, Relaxed);
             }
-            total
-        });
+        }
+        let alone = RUNNING.fetch_add(1, Relaxed) == 0;
+        let _running = Running;
+        // A helper has a count per bin to clear and add up, which few values do not repay.
+        let most = match values.len() / n.max(1) {
+            0 => 0,
+            1..16 if values.len() < 1 << 20 => 4,
+            _ => 7,
+        };
+        let spare = || std::thread::available_parallelism().map_or(0, |cpus| cpus.get() - 1);
+        let helpers = if alone && most > 0 {
+            most.min(spare())
+        } else {
+            0
+        };
+        if helpers > 0 {
+            // The calling thread and its helpers claim chunks of 2^14 values until none are
+            // left, so a helper that waits for a CPU (or cannot start) leaves its share to the
+            // others. Counts are integers, so the order they are added in does not matter.
+            //
+            // Each counts into a vector of its own, whose ends keep the counts out of cache
+            // lines (pairs of them on some CPUs) that the others read, such as those of `edges`.
+            const ENDS: usize = 128 / size_of::<u64>();
+            let bins = ENDS..ENDS + n;
+            let next = AtomicUsize::new(0);
+            let claim = || {
+                let mut counts = vec![0u64; bins.end + ENDS];
+                while let Some(chunk) = values.chunks(1 << 14).nth(next.fetch_add(1, Relaxed)) {
+                    count(&mut counts[bins.clone()], chunk);
+                }
+                counts
+            };
+            let mut counts = std::thread::scope(|s| {
+                let start = |_| std::thread::Builder::new().spawn_scoped(s, claim).ok();
+                let helpers: Vec<_> = (0..helpers).map_while(start).collect();
+                let mut counts = claim();
+                for helper in helpers {
+                    let more = helper
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+                    counts.iter_mut().zip(more).for_each(|(c, m)| *c += m);
+                }
+                counts
+            });
+            counts.truncate(bins.end);
+            counts.drain(..bins.start);
+            return counts;
+        }
     }
-    count(values)
+    let mut counts = vec![0u64; n];
+    count(&mut counts, values);
+    counts
 }
 
 /// [`unsorted_counts`] with each value counted by its weight, values whose weight is not above

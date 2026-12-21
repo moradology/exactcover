@@ -38,9 +38,10 @@
 //! * `geojson` *(default)* — GeoJSON parsing ([`PolygonMask::from_geojson`], [`PolygonMask::from_lonlat_geojson`]) and emission
 //!   ([`ZoneGeometry::to_geojson`], [`ZoneValue::to_json`]) via `serde_json`. Everything else
 //!   works with `default-features = false`.
-//! * `parallel` *(default)* — multi-threaded scanline fan-out for large coverage windows and
-//!   histogram binning (no-op on `wasm32`). Disable with `default-features = false` in
-//!   multi-tenant servers that manage their own thread pools.
+//! * `parallel` *(default)* — histogram binning of large unsorted inputs fans out over a few
+//!   threads when no other binning runs in the process (no-op on `wasm32`); coverage and masks
+//!   always run on the calling thread. Disable with `default-features = false` to avoid any
+//!   internal thread spawning.
 //! * `geo-types` — `From<geo_types::*>` conversions for [`ZoneGeometry`] and `TryFrom<geo_types::*>`
 //!   conversions for [`PolygonMask`].
 //!
